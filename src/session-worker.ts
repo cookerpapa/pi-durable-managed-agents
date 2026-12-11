@@ -2,14 +2,14 @@ import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
-import { createRegistry, Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
+import { createRegistry, GenerationTask, Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
 import type { KafkaSessionStorage } from "./kafka-storage.ts";
 import { withCompleteToolCalls } from "./complete-tool-calls.ts";
 import { EntryHistoryCache } from "./entry-history-cache.ts";
-import { PlatformMailbox, platformMailRequestId } from "./platform-mailbox.ts";
+import { PlatformMailbox } from "./platform-mailbox.ts";
 import { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH, SessionLeaseLost, SessionLeases, type TurnClaim } from "./session-leases.ts";
@@ -175,34 +175,35 @@ export function startSessionWorker(options: WorkerOptions) {
                     events.emit("progress");
                 }
             });
-            await current.root(context, { agent: { ...options.agent, model: lease.turn.model } });
+            const root = await current.root(context, { agent: { ...options.agent, model: lease.turn.model } });
 
+            let activeTurnId = lease.turn.id;
             async function startTurn(turn: PlatformTurn): Promise<void> {
-                const requestId = platformMailRequestId(turn.openingMessageId);
-                const receipt = kafkaStorage
-                    ? await storage.submissionByRequest(turn.conversationId, requestId, context)
-                    : await turns.openingReceipt(turn);
-                if (!receipt) {
-                    const conversation = await current.conversation(turn.conversationId, context);
-                    if (!conversation) throw new Error("The Turn's Pi Conversation does not exist");
-                    await conversation.configure({ model: turn.model, cwd: turn.workspace?.cwd ?? null }, context);
-                    await conversation.submit({
-                        type: "input", whenBusy: "reject", content: turn.openingContent,
-                        requestId,
-                    }, context);
+                activeTurnId = turn.id;
+                if ((await current.inspect(context)).tasks.some(({ record }) => record.kind === GenerationTask.definition.name)) {
+                    await delivery.deliverSessionIdle(activeTurnId, context, true);
+                    return;
                 }
-                await kafkaStorage?.waitUntilProjected(abort.signal);
-                await turns.markOpeningHandedOff(turn, lease);
+
+                await root.configure({ model: turn.model, cwd: turn.workspace?.cwd ?? null }, context);
+                while (!abort.signal.aborted) {
+                    if (await delivery.deliverSessionIdle(turn.id, context) !== undefined) return;
+                    if (await turns.finishEmpty(lease, turn.id)) return;
+                    if ((await current.inspect(context)).tasks.length > 0) return;
+                }
             }
 
-            for (const turn of await turns.running(lease.sessionId)) await startTurn(turn);
+            await startTurn(lease.turn);
             harness.resume();
             while (!abort.signal.aborted) {
                 const observed = progress;
                 for (const turn of await turns.claimOwned(lease)) await startTurn(turn);
-                if ((await harness.inspect(context)).tasks.length === 0 && !await turns.hasActive(lease.sessionId)) {
-                    recover = false;
-                    break;
+                if ((await harness.inspect(context)).tasks.length === 0) {
+                    if (!await turns.hasActive(lease.sessionId)) {
+                        recover = false;
+                        break;
+                    }
+                    await delivery.deliverSessionIdle(activeTurnId, context, true);
                 }
                 if (observed === progress) await waitForProgress(events, abort.signal, cadenceMs);
             }

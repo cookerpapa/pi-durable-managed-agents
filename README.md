@@ -46,7 +46,7 @@ The same extension registers `send_message`. It accepts a target Conversation ID
 
 ## Platform mailbox
 
-Use `PlatformMailbox.accept()` at the platform ingress. PostgreSQL acknowledges the message before any Worker needs to open the Session. Use the reserved root Conversation ID for a cold root session. A scheduled producer uses `source: "schedule"`, the plan ID as `senderId`, and the scheduled occurrence as `requestKey`.
+Use `PlatformMailbox.accept()` at the platform ingress. PostgreSQL acknowledges the message before any Worker needs to open the Session. A message names the physical Session and its recipient Conversation. Use the reserved root Conversation ID when the root has not been created yet. A scheduled producer uses `source: "schedule"`, the plan ID as `senderId`, and the scheduled occurrence as `requestKey`.
 
 ```ts
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -67,9 +67,9 @@ const accepted = await mail.accept(target, {
 
 User, Agent, and schedule mail choose `steer` or `followUp`. The choice is stored when the mail arrives.
 
-Admission normally uses one PostgreSQL function call with synchronous commit. An idle Conversation commits the first eligible mail as the opener with a queued Turn and frozen model and Workspace. An opening receipt includes `turnId`. A Turn is the unit a Worker claims for scheduling. Pending mail can be edited until selected as the opener. The Worker passes the Turn's frozen model and working directory to Pi.
+Admission uses one PostgreSQL function call with synchronous commit. A Session with pending mail can have one queued or running Turn, with its model and Workspace frozen at admission. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker reserves the oldest available mail and submits it to the named Conversation. Previously reserved mail is retried first. Pending mail remains editable until reserved.
 
-The delivery extension offers a steer in `afterTools` and a follow-up in `onYield`, one platform message per boundary. The Worker checks an in-memory hint before opening a PostgreSQL mailbox transaction for steer. It loads existing steers when it claims Sessions and repairs missed hints in batches. Pi can finish an answer and start a follow-up in one commit under the same Turn. Changes to desired settings apply at the next Turn admission. See [the steer delivery decision](docs/adr/0003-owner-steer-hints.md).
+The delivery extension offers a steer in `afterTools` and a follow-up in `onYield`, one platform message per boundary. The Worker checks an in-memory hint before opening a PostgreSQL mailbox transaction for steer. It loads existing steers when it claims Sessions and repairs missed hints in batches. Pi can finish an answer and start a follow-up in one commit under the same Turn. Changes to desired Session settings apply to the root Conversation at the next Turn admission. A child Conversation uses its native Pi settings. See [the steer delivery decision](docs/adr/0003-owner-steer-hints.md).
 
 Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID, whether it is pinned as the active opener, and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.
 
@@ -77,7 +77,7 @@ Native `Submission.entry` determines whether a message has been placed in histor
 
 Run one wake scheduler and any number of Worker replicas. A shared notifier merges wake requests for 25 ms per sender process and publishes them on a separate PostgreSQL connection. Close it with `await wake.close()` on API shutdown. A committed queued Turn can wake an available Worker. Steer hints go to the current owner. The scheduler also checks PostgreSQL once a second for reconciliation. The selected Worker claims a Turn and the physical Session lease in one transaction.
 
-A deferred PostgreSQL trigger checks the committed native input state when a platform submission reaches `done` or `unanswered`. It checks the opening receipt, generation tasks, and `pi.live.run` after all writes in the transaction. An idle Turn becomes `completed`, and the same transaction can open a successor for waiting mail. The Turn states are `queued`, `running`, and `completed`. Pi's submission retains its native outcome. The scheduler reacts to the commit notification and also checks for available work periodically.
+A deferred PostgreSQL trigger checks the committed native input state when a platform submission reaches `done` or `unanswered`. A matching native receipt marks the platform message handed off in the same commit. The deferred triggers settle the Session Turn after its native generation tasks and outstanding mail reservations have finished. The same transaction can open a successor for waiting mail. The Turn states are `queued`, `running`, and `completed`. Pi's submission retains its native outcome. The scheduler reacts to the commit notification and also checks for available work periodically.
 
 Build the Worker image with `docker build -t pma-session-worker .`. The image starts a Worker by default. Pass `scheduler` as the container argument to start the wake scheduler with the same image. The scheduler initializes the PostgreSQL schema on startup. Both roles use `PMA_DATABASE_URL` and a mounted `PMA_WORKER_SECRET_FILE`.
 

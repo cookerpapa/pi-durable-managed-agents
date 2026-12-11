@@ -164,14 +164,14 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
         }
     }, 30_000);
 
-    it("recovers a native receipt committed before the platform recorded handoff", async () => {
+    it("records the native receipt and platform handoff atomically", async () => {
         const address = target();
         const accepted = await mailbox.accept(address, user("send", "DELIVER_ONCE"));
         const firstWorker = await openHarness(await PostgresStorage.open(pool, address.sessionId));
         let originalId: number;
         try {
             expect((await mailbox.reserve(address))?.id).toBe(accepted.id);
-            await expect(mailbox.confirmDelivery(address, accepted.id)).rejects.toThrow("not committed");
+            expect(await mailbox.status(address, accepted.id)).toMatchObject({ state: "sending", submissionId: undefined });
             expect(await mailbox.withdrawUser(address, "alice", accepted.id)).toEqual({ status: "not_pending" });
             firstWorker.faux.setResponses([fauxAssistantMessage("Read the message")]);
             const native = await firstWorker.root.submit({
@@ -179,8 +179,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
             }, context);
             originalId = native.id;
             await firstWorker.root.waitForIdle(context);
-            // Simulate loss of the Worker after native commit, before its platform acknowledgment.
-            expect(await mailbox.status(address, accepted.id)).toMatchObject({ state: "sending", submissionId: originalId });
+            expect(await mailbox.status(address, accepted.id)).toMatchObject({ state: "handed_off", submissionId: originalId });
             expect((await mailbox.status(address, accepted.id))?.entryId).toBeTypeOf("number");
             expect(await mailbox.pendingUser(address, "alice")).toEqual([]);
         } finally {
@@ -189,7 +188,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
 
         const worker = await openWorker(address);
         try {
-            expect(await worker.delivery.deliverIdle(worker.root.id, context)).toBe(originalId);
+            expect(await worker.delivery.deliverIdle(worker.root.id, context)).toBeUndefined();
             expect((await mailbox.status(address, accepted.id))?.state).toBe("handed_off");
             const history = await worker.root.entries({}, 50, undefined, context);
             expect(history.items.filter((entry) => entry.kind === "pi.user" && JSON.stringify(entry).includes("DELIVER_ONCE")))

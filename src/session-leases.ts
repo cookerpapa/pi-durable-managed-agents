@@ -152,9 +152,8 @@ export class SessionLeases {
                     FROM candidate c JOIN claimed USING (session_id) WHERE t.id=c.id
                     RETURNING t.*,claimed.epoch,claimed.lease_id,claimed.kafka_partition,claimed.kafka_offset
                 )
-                SELECT t.*,m.content AS opening_content FROM started t
+                SELECT t.* FROM started t
                 JOIN candidate c USING (session_id)
-                JOIN pma_platform.user_or_agent_messages m ON m.id=t.opening_message_id
                 ORDER BY c.position
             `, [this.durationMs, locked.rows.map((row) => row.session_id), this.kafkaTopic ?? null]);
             return rows.map((claimed) => ({

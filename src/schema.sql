@@ -155,8 +155,6 @@ CREATE TABLE IF NOT EXISTS pma_platform.conversation_settings (
 CREATE TABLE IF NOT EXISTS pma_platform.turns (
     id uuid PRIMARY KEY,
     session_id uuid NOT NULL,
-    conversation_id bigint NOT NULL CHECK (conversation_id > 0),
-    opening_message_id uuid NOT NULL REFERENCES pma_platform.user_or_agent_messages (id),
     model_snapshot jsonb NOT NULL,
     workspace_snapshot jsonb,
     state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'completed', 'unanswered')),
@@ -164,6 +162,6 @@ CREATE TABLE IF NOT EXISTS pma_platform.turns (
     finished_at timestamptz
 );
 CREATE UNIQUE INDEX IF NOT EXISTS platform_turns_one_active
-    ON pma_platform.turns (session_id, conversation_id) WHERE state IN ('queued', 'running');
+    ON pma_platform.turns (session_id) WHERE state IN ('queued', 'running');
 CREATE INDEX IF NOT EXISTS platform_turns_claimable
     ON pma_platform.turns (session_id, created_at, id) WHERE state IN ('queued', 'running');

@@ -21,7 +21,7 @@ export function createPlatformMailDelivery(
     lease?: SessionLease,
     steerHints?: SteerHints,
 ) {
-    async function deliver(conversationId: ConversationId, context: Context, boundary?: UserMailMode) {
+    async function deliver(conversationId: ConversationId, context: Context, boundary?: UserMailMode, reservedOnly = false, turnId?: string) {
         const hints = boundary === "steer" ? steerHints : undefined;
         const observed = hints?.get(conversationId);
         if (hints && !observed) return;
@@ -32,7 +32,7 @@ export function createPlatformMailDelivery(
         if (boundary === undefined && (await harness.snapshot(LiveDoc, conversationId, context))?.run) return;
 
         const target = { sessionId, conversationId };
-        const mail = await mailbox.reserve(target, boundary, lease);
+        const mail = await mailbox.reserve(target, boundary, lease, reservedOnly, turnId);
         if (!mail) {
             if (observed) hints?.clear(conversationId, observed);
             return;
@@ -44,7 +44,6 @@ export function createPlatformMailDelivery(
                 whenBusy: boundary === undefined ? "reject" : mail.mode,
                 requestId: platformMailRequestId(mail.id),
             }, context);
-            await mailbox.confirmDelivery(target, mail.id, lease);
             if (observed && !mail.hasMore) hints?.clear(conversationId, observed);
             return submission.id;
         } catch (error) {
@@ -68,5 +67,11 @@ export function createPlatformMailDelivery(
             })],
         }),
         deliverIdle: (conversationId: ConversationId, context: Context) => deliver(conversationId, context),
+        async deliverSessionIdle(turnId: string, context: Context, reservedOnly = false) {
+            for (const conversationId of await mailbox.idleTargets(sessionId, reservedOnly)) {
+                const submission = await deliver(conversationId, context, undefined, reservedOnly, turnId);
+                if (submission !== undefined) return submission;
+            }
+        },
     };
 }

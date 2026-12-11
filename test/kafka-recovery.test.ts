@@ -293,7 +293,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
             signal.throwIfAborted();
             const { rows: [state] } = await pool.query<{ state: string; mail_state: string }>(
                 `SELECT t.state,m.state AS mail_state FROM pma_platform.turns t JOIN pma_platform.user_or_agent_messages m
-                   ON m.id=t.opening_message_id WHERE t.id=$1`, [mail.turnId],
+                   ON m.session_id=t.session_id WHERE t.session_id=$1 AND m.id=$2`, [sessionId, mail.id],
             );
             if (state?.state === "completed") {
                 expect(state.mail_state).toBe("handed_off");
@@ -312,8 +312,9 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         const next = await new PlatformMailbox(pool).accept(input, {
             source: "user", senderId: "test", requestKey: "next", mode: "followUp", content: "another turn",
         });
-        await expect.poll(async () => (await pool.query("SELECT state FROM pma_platform.turns WHERE id=$1", [next.turnId])).rows[0])
-            .toEqual({ state: "completed" });
+        await expect.poll(async () => (await pool.query("SELECT state FROM pma_platform.turns WHERE session_id=$1 ORDER BY created_at", [sessionId])).rows)
+            .toEqual([{ state: "completed" }, { state: "completed" }]);
+        expect(await new PlatformMailbox(pool).status(input, next.id)).toMatchObject({ submissionStatus: "done" });
         expect((await lease()).epoch).toBe("1");
 
     } finally {
@@ -442,7 +443,8 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
             source: "user", senderId: "test", requestKey: "first", mode: "followUp", content: "first",
         });
         const leases = new SessionLeases(pool, 30_000, undefined, topic);
-        const turnState = async () => (await pool.query("SELECT state FROM pma_platform.turns WHERE id=$1", [mail.turnId])).rows[0].state;
+        const turnId = (await pool.query<{ id: string }>("SELECT id FROM pma_platform.turns WHERE session_id=$1", [sessionId])).rows[0].id;
+        const turnState = async () => (await pool.query("SELECT state FROM pma_platform.turns WHERE id=$1", [turnId])).rows[0].state;
         const reserve = async (epoch: string) => {
             const fences = await prepareKafkaFences(pool, 128);
             expect(fences).toContainEqual({ kind: "fence", sessionId, epoch });
@@ -453,7 +455,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         expect(await leases.claimNext()).toBeUndefined();
         await projector.apply([{ offset: 0n, record: firstFence }]);
         const first = (await leases.claimNext())!;
-        expect(first.turn.id).toBe(mail.turnId);
+        expect(first.turn.id).toBe(turnId);
         expect(await turnState()).toBe("running");
 
         await pool.query("UPDATE pma_platform.session_leases SET lease_until=clock_timestamp() WHERE session_id=$1", [sessionId]);
@@ -463,7 +465,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         await projector.apply([{ offset: 1n, record: recovery }]);
         expect(await turnState()).toBe("queued");
         const recovered = (await leases.claimNext())!;
-        expect(recovered).toMatchObject({ epoch: "2", position: { partition: 0, offset: 1n }, turn: { id: mail.turnId } });
+        expect(recovered).toMatchObject({ epoch: "2", position: { partition: 0, offset: 1n }, turn: { id: turnId } });
         expect(await turnState()).toBe("running");
         expect(await leases.renew(first)).toBe(false);
         await projector.apply([{ offset: 2n, record: recovery }]);

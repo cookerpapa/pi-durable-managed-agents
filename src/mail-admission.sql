@@ -1,21 +1,13 @@
 CREATE OR REPLACE FUNCTION pma_platform.accept_mail(
     target_session uuid, target_conversation bigint, mail_source text, sender text, client_key text,
-    mail_mode text, mail_content text, proposed_id uuid, owner_lease uuid, live_busy boolean
+    mail_mode text, mail_content text, proposed_id uuid, owner_lease uuid
 )
-RETURNS TABLE (
-    mail pma_platform.user_or_agent_messages, turn_id uuid, opened boolean,
-    created boolean, needs_live_read boolean
-)
+RETURNS TABLE (mail pma_platform.user_or_agent_messages, opened boolean)
 LANGUAGE plpgsql VOLATILE
 AS $$
 DECLARE
     held record;
     accepted pma_platform.user_or_agent_messages%ROWTYPE;
-    next_turn record;
-    existing_turn uuid;
-    configured boolean;
-    busy boolean;
-    live record;
 BEGIN
     PERFORM set_config('synchronous_commit', 'on', true);
     IF owner_lease IS NULL THEN
@@ -37,58 +29,27 @@ BEGIN
     WHERE m.session_id = target_session AND m.conversation_id = target_conversation
       AND m.source = mail_source AND m.sender_id = sender AND m.request_key = client_key;
     IF FOUND THEN
-        SELECT t.id INTO existing_turn FROM pma_platform.turns t WHERE t.opening_message_id = accepted.id
-        ORDER BY t.created_at, t.id LIMIT 1;
-        RETURN QUERY SELECT accepted, existing_turn, false, false, false;
+        RETURN QUERY SELECT accepted, false;
         RETURN;
     END IF;
 
-    SELECT EXISTS (SELECT 1 FROM pma_platform.conversation_settings c
-                    WHERE c.session_id = target_session AND c.conversation_id = target_conversation),
-        EXISTS (SELECT 1 FROM pma_platform.turns t WHERE t.session_id = target_session
-                    AND t.conversation_id = target_conversation AND t.state IN ('queued', 'running'))
-    INTO configured, busy;
-
-    IF configured AND NOT busy THEN
-        IF live_busy IS NOT NULL THEN
-            busy := live_busy;
-        ELSE
-            SELECT revision.kind, revision.content INTO live
-            FROM pi_durable.documents d
-            LEFT JOIN LATERAL (
-                SELECT r.kind, r.content FROM pi_durable.document_revisions r
-                WHERE r.session_id = d.session_id AND r.document_id = d.id
-                ORDER BY r.seq DESC LIMIT 1
-            ) revision ON true
-            WHERE d.session_id = target_session AND d.scope_kind = 'conversation'
-              AND d.owner_id = target_conversation AND d.kind = '"pi.live"'
-              AND NOT d.family AND d.key_value = '""' AND d.retired_at IS NULL;
-            IF FOUND THEN
-                IF live.kind IS DISTINCT FROM 'base' THEN
-                    RETURN QUERY SELECT NULL::pma_platform.user_or_agent_messages, NULL::uuid, false, false, true;
-                    RETURN;
-                END IF;
-                busy := live.content::jsonb ? 'run';
-            END IF;
-        END IF;
+    IF owner_lease IS NULL AND target_conversation <> 1 AND NOT EXISTS (
+        SELECT 1 FROM pi_durable.conversations WHERE session_id = target_session AND id = target_conversation
+    ) THEN
+        RAISE EXCEPTION 'The target Pi Conversation does not exist' USING ERRCODE = '23503';
     END IF;
 
     INSERT INTO pma_platform.user_or_agent_messages
-        (session_id, conversation_id, source, sender_id, request_key, id, mode, content)
-    VALUES (target_session, target_conversation, mail_source, sender, client_key, proposed_id, mail_mode, mail_content)
+        (id, session_id, conversation_id, source, sender_id, request_key, mode, content)
+    VALUES (proposed_id, target_session, target_conversation, mail_source, sender, client_key, mail_mode, mail_content)
     RETURNING * INTO accepted;
-    IF configured AND NOT busy THEN
-        SELECT t.* INTO next_turn
-        FROM pma_platform.open_next_turns(ARRAY[target_session], ARRAY[target_conversation]) t;
-        IF FOUND THEN
-            RETURN QUERY SELECT accepted,
-                CASE WHEN next_turn.opening_message_id = accepted.id THEN next_turn.turn_id ELSE NULL END,
-                true, true, false;
-            RETURN;
-        END IF;
+    IF NOT EXISTS (SELECT 1 FROM pma_platform.turns WHERE session_id=target_session AND state IN ('queued','running')) THEN
+        RETURN QUERY SELECT accepted, pma_platform.open_next_turn(target_session) IS NOT NULL;
+    ELSE
+        RETURN QUERY SELECT accepted, false;
     END IF;
-    RETURN QUERY SELECT accepted, NULL::uuid, false, true, false;
 END
 $$;
 
+DROP FUNCTION IF EXISTS pma_platform.accept_mail(uuid,bigint,text,text,text,text,text,uuid,uuid,boolean);
 DROP FUNCTION IF EXISTS pma_platform.accept_mail(uuid,bigint,text,text,text,text,text,uuid,bigint,boolean);
