@@ -5,7 +5,7 @@ import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { turnFromRow, type PlatformTurn, type TurnRow } from "./turn-record.ts";
 
 export type SessionLease = Readonly<{ sessionId: string; epoch: string; leaseId: string }>;
-export type TurnClaim = SessionLease & { turn: PlatformTurn; position?: LogPosition };
+export type TurnClaim = SessionLease & { turn: PlatformTurn };
 
 export class SessionLeaseLost extends Error {
     constructor(sessionId: string) {
@@ -37,7 +37,7 @@ export async function assertSessionWrite(client: PoolClient, sessionId: string, 
 }
 
 export const claimableKafkaLease = `
-    NOT l.epoch_reserved AND s.projected_open AND s.projected_epoch = l.epoch AND s.fence_offset IS NOT NULL
+    NOT l.epoch_reserved AND s.projected_open AND s.projected_epoch = l.epoch AND l.kafka_partition IS NOT NULL
     AND (l.kafka_offset IS NULL OR p.next_offset > l.kafka_offset)
     AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL)
 `;
@@ -60,12 +60,12 @@ export async function prepareKafkaFences(pool: Pool, limit: number, retryPending
                 LEFT JOIN pi_durable.sessions s USING (session_id)
                 WHERE t.state='queued' AND NOT l.epoch_reserved
                   AND (s.projected_open IS DISTINCT FROM true OR s.projected_epoch IS DISTINCT FROM l.epoch
-                       OR s.fence_offset IS NULL)
+                       OR l.kafka_partition IS NULL)
                   AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL)
                 ORDER BY l.session_id FOR UPDATE OF l SKIP LOCKED LIMIT $1
             )
             UPDATE pma_platform.session_fencing l
-            SET epoch=l.epoch+1, epoch_reserved=true, kafka_partition=NULL, kafka_offset=NULL
+            SET epoch=l.epoch+1, epoch_reserved=true, kafka_offset=NULL
             FROM candidates c WHERE l.session_id=c.session_id
             RETURNING l.session_id,l.epoch
         `, [limit]);
@@ -141,12 +141,10 @@ export class SessionLeases {
             }
             await client.query("SELECT set_config('pma.lease_ms',$1,true)", [String(this.durationMs)]);
             const { rows } = await client.query<TurnRow & {
-                epoch: string; lease_id: string; kafka_partition: number | null; kafka_offset: string | null;
+                epoch: string; lease_id: string;
             }>(`
                 WITH candidate AS MATERIALIZED (
-                    SELECT l.session_id,c.position,t.id,l.epoch,
-                        coalesce(l.kafka_partition,s.fence_partition) AS kafka_partition,
-                        coalesce(l.kafka_offset,s.fence_offset) AS kafka_offset
+                    SELECT l.session_id,c.position,t.id,l.epoch
                     FROM unnest($1::uuid[]) WITH ORDINALITY c(session_id,position)
                     JOIN pma_platform.session_fencing l USING (session_id)
                     ${kafkaLeaseProjection("$2")}
@@ -155,7 +153,7 @@ export class SessionLeases {
                 ), started AS (
                     UPDATE pma_platform.turns t SET state='running'
                     FROM candidate c WHERE t.id=c.id
-                    RETURNING t.*,c.epoch,c.kafka_partition,c.kafka_offset
+                    RETURNING t.*,c.epoch
                 )
                 SELECT t.* FROM started t JOIN candidate c USING (session_id)
                 ORDER BY c.position
@@ -165,8 +163,6 @@ export class SessionLeases {
                 epoch: claimed.epoch,
                 leaseId: claimed.lease_id,
                 turn: turnFromRow(claimed),
-                position: claimed.kafka_partition === null || claimed.kafka_offset === null ? undefined
-                    : { partition: claimed.kafka_partition, offset: BigInt(claimed.kafka_offset) },
             }));
         });
     }
@@ -176,8 +172,7 @@ export class SessionLeases {
     }
 
     async finish(lease: SessionLease, recover: boolean, position?: LogPosition): Promise<boolean> {
-        if (this.kafkaTopic && !recover && !position) throw new Error("Clean Kafka release requires a committed position");
-        const finished = await this.updateCurrent(lease, recover ? "clock_timestamp()" : "NULL", [], position);
+        const finished = await this.updateCurrent(lease, recover ? "clock_timestamp()" : "NULL", [], recover ? undefined : position);
         if (finished) this.wake?.markDirty();
         return finished;
     }
@@ -185,8 +180,9 @@ export class SessionLeases {
     private updateCurrent(lease: SessionLease, deadline: string, params: number[] = [], position?: LogPosition): Promise<boolean> {
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query(`
-                SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 AND NOT epoch_reserved FOR UPDATE
-            `, [lease.sessionId]);
+                SELECT 1 FROM pma_platform.session_fencing
+                WHERE session_id=$1 AND NOT epoch_reserved AND ($2::integer IS NULL OR kafka_partition=$2) FOR UPDATE
+            `, [lease.sessionId, position?.partition ?? null]);
             if (locked.rowCount !== 1) return false;
             const release = deadline === "NULL";
             const changed = await client.query(`
@@ -196,8 +192,8 @@ export class SessionLeases {
             `, [lease.sessionId, lease.leaseId, ...params]);
             if (changed.rowCount !== 1) return false;
             if (release && position) await client.query(`
-                UPDATE pma_platform.session_fencing SET kafka_partition=$2,kafka_offset=$3 WHERE session_id=$1
-            `, [lease.sessionId, position.partition, position.offset.toString()]);
+                UPDATE pma_platform.session_fencing SET kafka_offset=$2 WHERE session_id=$1
+            `, [lease.sessionId, position.offset.toString()]);
             return true;
         });
     }

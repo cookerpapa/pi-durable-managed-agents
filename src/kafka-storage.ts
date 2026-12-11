@@ -21,30 +21,34 @@ export class KafkaSessionStorage extends MemoryStorage {
     private readonly writer: KafkaWriter;
     private readonly lease: SessionLease;
     private nextObjectId: number;
-    private lastPosition: LogPosition;
+    private lastPosition?: LogPosition;
     private pending: Promise<unknown> = Promise.resolve();
     private failed: unknown;
     private closing: Promise<void> | undefined;
 
-    private constructor(pool: Pool, writer: KafkaWriter, lease: SessionLease, after: LogPosition, nextId: number) {
+    private constructor(pool: Pool, writer: KafkaWriter, lease: SessionLease, nextId: number) {
         super();
         this.pool = pool;
         this.writer = writer;
         this.lease = lease;
-        this.lastPosition = after;
         this.nextObjectId = nextId;
     }
 
-    static async open(pool: Pool, writer: KafkaWriter, lease: SessionLease, after: LogPosition, signal: AbortSignal): Promise<KafkaSessionStorage> {
+    static async open(pool: Pool, writer: KafkaWriter, lease: SessionLease, signal: AbortSignal): Promise<KafkaSessionStorage> {
         signal.throwIfAborted();
-        const { nextId, nextSeq, snapshot } = await inTransaction(pool, "snapshot", async (client) => {
+        const { nextId, nextSeq, snapshot, before } = await inTransaction(pool, "snapshot", async (client) => {
             const db = new SessionQueries(client, lease.sessionId);
             const state = await db.get<{ next_id: string; next_seq: string; projected_epoch: string; projected_open: boolean }>(
                 "SELECT next_id,next_seq,projected_epoch,projected_open FROM pi_durable.sessions WHERE session_id=$1",
             );
-            const grant = await db.get<{ epoch: string; lease_id: string }>(
-                `SELECT f.epoch,t.lease_id FROM pma_platform.session_fencing f JOIN pma_platform.turns t USING (session_id)
+            const grant = await db.get<{
+                epoch: string; lease_id: string; kafka_partition: number; next_offset: string;
+            }>(
+                `SELECT f.epoch,t.lease_id,f.kafka_partition,p.next_offset
+                 FROM pma_platform.session_fencing f JOIN pma_platform.turns t USING (session_id)
+                 JOIN pi_durable.projection_offsets p ON p.topic=$2 AND p.partition=f.kafka_partition
                  WHERE f.session_id=$1 AND NOT f.epoch_reserved AND t.lease_until>clock_timestamp() AND t.lease_id IS NOT NULL`,
+                writer.topic,
             );
             if (!state?.projected_open || state.projected_epoch !== lease.epoch || grant?.epoch !== lease.epoch || grant.lease_id !== lease.leaseId) {
                 throw new Error("Session Kafka writer no longer owns its lease");
@@ -54,12 +58,13 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (!Number.isSafeInteger(nextId) || nextId < 2 || !Number.isSafeInteger(nextSeq) || nextSeq < 1) {
                 throw new Error("Invalid projected Session metadata");
             }
-            return { nextId, nextSeq, snapshot: await KafkaSessionStorage.readSnapshot(db, nextSeq - 1) };
+            const before = { partition: grant.kafka_partition, offset: BigInt(grant.next_offset) };
+            return { nextId, nextSeq, snapshot: await KafkaSessionStorage.readSnapshot(db, nextSeq - 1), before };
         });
         await restoreDrafts(snapshot.drafts, nextSeq,
-            (first) => writer.readSession(lease.sessionId, first, { ...after, offset: after.offset + 1n }, signal), snapshot.add);
+            (first) => writer.readSession(lease.sessionId, first, before, signal), snapshot.add);
         signal.throwIfAborted();
-        const storage = new KafkaSessionStorage(pool, writer, lease, after, nextId);
+        const storage = new KafkaSessionStorage(pool, writer, lease, nextId);
         for (const [seq, writes] of [...snapshot.batches].sort(([a], [b]) => a - b)) {
             storage.prepareCommit(writes, seq as Seq).apply();
         }
@@ -139,11 +144,12 @@ export class KafkaSessionStorage extends MemoryStorage {
         return write;
     }
 
-    waitUntilProjected(signal: AbortSignal): Promise<void> {
-        return waitForProjection(this.pool, this.writer.topic, this.lastPosition, signal);
+    async waitUntilProjected(signal: AbortSignal): Promise<void> {
+        signal.throwIfAborted();
+        if (this.lastPosition) await waitForProjection(this.pool, this.writer.topic, this.lastPosition, signal);
     }
 
-    get committedPosition(): LogPosition { return this.lastPosition; }
+    get committedPosition(): LogPosition | undefined { return this.lastPosition; }
 
     override close(context: Context): Promise<void> {
         return this.closing ??= this.pending.then(async () => {

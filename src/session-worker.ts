@@ -149,8 +149,7 @@ export function startSessionWorker(options: WorkerOptions) {
             await bootstrap;
             if (options.kafka) {
                 const { KafkaSessionStorage } = await import("./kafka-storage.ts");
-                if (!lease.position) throw new Error("Kafka lease is missing its projected position");
-                kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, lease.position, abort.signal);
+                kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, abort.signal);
             }
             const storage = kafkaStorage ?? await PostgresStorage.open(options.pool, lease.sessionId, lease, history);
             const registry = createRegistry();

@@ -89,13 +89,14 @@ export class PartitionProjection {
                     if (incoming === applied) continue;
                     await flush();
                     const grant = await db.get<{ epoch: string }>(
-                        "SELECT epoch FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE",
+                        `UPDATE pma_platform.session_fencing SET kafka_partition=$3
+                         WHERE session_id=$1 AND epoch >= $2 AND (kafka_partition IS NULL OR kafka_partition=$3)
+                         RETURNING epoch`, record.epoch, this.partition,
                     );
-                    if (!grant || BigInt(grant.epoch) < incoming) throw new Error("Kafka writer epoch was never granted");
+                    if (!grant) throw new Error("Kafka fence does not match its Session grant");
                     await db.run(
-                        `INSERT INTO pi_durable.sessions (session_id,projected_epoch,projected_open,fence_partition,fence_offset) VALUES ($1,$2,true,$3,$4)
-                         ON CONFLICT (session_id) DO UPDATE SET projected_epoch=$2,projected_open=true,
-                             fence_partition=$3,fence_offset=$4`, record.epoch, this.partition, offset.toString(),
+                        `INSERT INTO pi_durable.sessions (session_id,projected_epoch,projected_open) VALUES ($1,$2,true)
+                         ON CONFLICT (session_id) DO UPDATE SET projected_epoch=$2,projected_open=true`, record.epoch,
                     );
                     state.projected_epoch = record.epoch;
                     state.projected_open = true;

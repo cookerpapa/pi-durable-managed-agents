@@ -185,7 +185,7 @@ async function openProjectedTestSession(pool: Pool, writer: Awaited<ReturnType<t
     lease: SessionLease, signal: AbortSignal) {
     const position = await writer.publish({ kind: "fence", sessionId: lease.sessionId, epoch: lease.epoch });
     await waitForProjection(pool, writer.topic, position, signal);
-    return KafkaSessionStorage.open(pool, writer, lease, position, signal);
+    return KafkaSessionStorage.open(pool, writer, lease, signal);
 }
 
 async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, applicationName: string, signal: AbortSignal) {
@@ -193,7 +193,8 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
     async function open(epoch: string) {
         return openProjectedTestSession(pool, writer, await grantTestLease(pool, sessionId, epoch), signal);
     }
-    const first = await open("1");
+    const firstLease = await grantTestLease(pool, sessionId, "1");
+    const first = await openProjectedTestSession(pool, writer, firstLease, signal);
     const docId = await first.mintId<DocumentId>();
     const textPath = ["generation", "message", "content", 0, "text"] as const;
     const base = { kind: "base", version: 1, value: {} } as const;
@@ -230,6 +231,16 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
         await first.waitUntilProjected(signal);
         expect(await readPostmaster()).toBe(started);
         expect(await readDraft()).toEqual(anchor);
+
+        await first.close(context);
+        const reopened = await KafkaSessionStorage.open(pool, writer, firstLease, signal);
+        try {
+            expect((await reopened.document(docId, "current", context))?.value).toMatchObject({
+                generation: { message: { content: [{ text: "first second" }] } },
+            });
+        } finally {
+            await reopened.close(context);
+        }
 
         const second = await open("2");
         try {
@@ -525,7 +536,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         await projector.apply([{ offset: 1n, record: recovery }]);
         expect(await turnState()).toBe("queued");
         const recovered = (await leases.claimNext())!;
-        expect(recovered).toMatchObject({ epoch: "2", position: { partition: 0, offset: 1n }, turn: { id: turnId } });
+        expect(recovered).toMatchObject({ epoch: "2", turn: { id: turnId } });
         expect(await turnState()).toBe("running");
         expect(await leases.renew(first)).toBe(false);
         await projector.apply([{ offset: 2n, record: recovery }]);
@@ -546,6 +557,17 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         const successor = (await leases.claimNext())!;
         expect(successor.turn.id).not.toBe(turnId);
         expect(successor.epoch).toBe("3");
+
+        await pool.query("UPDATE pma_platform.turns SET state='completed' WHERE id=$1", [successor.turn.id]);
+        expect(await leases.finish(successor, false, { partition: 0, offset: 4n })).toBe(true);
+        await new PlatformMailbox(pool).accept(target, {
+            source: "user", senderId: "test", requestKey: "after-handoff", mode: "followUp", content: "one more",
+        });
+        expect(await leases.claimNext()).toBeUndefined();
+        await projector.apply([{ offset: 4n, record: {
+            kind: "commit", sessionId, epoch: "3", seq: 1 as Seq, nextId: 2, writes: [],
+        } }]);
+        expect(await leases.claimNext()).toMatchObject({ epoch: "3", turn: { state: "running" } });
     } finally {
         try {
             await pool.query("DELETE FROM pma_platform.turns WHERE session_id=$1", [sessionId]);

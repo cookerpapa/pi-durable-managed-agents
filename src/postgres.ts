@@ -73,7 +73,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             base: boolean; projection: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            legacy_input: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
@@ -86,6 +86,9 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 EXISTS(SELECT 1 FROM pg_attribute
                     WHERE attrelid=to_regclass('pi_durable.documents') AND attname='kafka_draft_start'
                       AND NOT attisdropped) AS kafka_drafts,
+                EXISTS(SELECT 1 FROM pg_attribute
+                    WHERE attrelid=to_regclass('pi_durable.sessions') AND attname='fence_offset'
+                      AND NOT attisdropped) AS legacy_fence_position,
                 EXISTS(SELECT 1 FROM pg_constraint
                     WHERE conrelid=to_regclass('pma_platform.user_or_agent_messages')
                       AND conname='user_or_agent_messages_mode_check'
@@ -108,6 +111,20 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             }
         }
         if (!schema.turn_leases) await client.query(await readFile(new URL("./turn-leases.sql", import.meta.url), "utf8"));
+        if (schema.legacy_fence_position) await client.query(`
+            UPDATE pma_platform.session_fencing f SET kafka_partition=s.fence_partition
+            FROM pi_durable.sessions s
+            WHERE f.session_id=s.session_id AND f.kafka_partition IS NULL AND s.fence_partition IS NOT NULL;
+            DROP TRIGGER requeue_on_projected_fence ON pi_durable.sessions;
+            ALTER TABLE pi_durable.sessions DROP COLUMN fence_offset, DROP COLUMN fence_partition;
+        `);
+        if (!schema.turn_recovery || schema.legacy_fence_position) await client.query(`
+            CREATE CONSTRAINT TRIGGER requeue_on_projected_fence
+            AFTER INSERT OR UPDATE OF projected_epoch ON pi_durable.sessions
+            DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW WHEN (NEW.projected_open)
+            EXECUTE FUNCTION pma_platform.requeue_on_projected_fence();
+        `);
         await client.query(await readFile(new URL("./turn-lease-expiry.sql", import.meta.url), "utf8"));
         if (!schema.session_turns || !schema.turn_leases) {
             for (const file of ["mail-admission.sql", "turn-settlement.sql"]) {
