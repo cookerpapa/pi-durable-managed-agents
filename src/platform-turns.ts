@@ -2,7 +2,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { type MailTarget } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
-import { assertSessionWrite, claimableKafkaLease, kafkaLeaseProjection, lockSessionLease, type SessionLease } from "./session-leases.ts";
+import { assertSessionWrite, claimableDirectLease, claimableKafkaLease, kafkaLeaseProjection, lockSessionFencing, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { turnFromRow, type TurnConfiguration, type TurnRow } from "./turn-record.ts";
 
@@ -19,7 +19,7 @@ export class PlatformTurns {
         if (target.conversationId !== ROOT_CONVERSATION_ID) throw new Error("Platform configuration belongs to the root Pi Session");
         if (!desired.model.provider?.trim() || !desired.model.modelId?.trim()) throw new Error("A model choice is required");
         const opened = await inTransaction(this.pool, "write", async (client) => {
-            await lockSessionLease(client, target.sessionId);
+            await lockSessionFencing(client, target.sessionId);
             await client.query(`
                 INSERT INTO pma_platform.conversation_settings (session_id,conversation_id,desired_model,desired_workspace)
                 VALUES ($1,$2,$3::jsonb,$4::jsonb)
@@ -54,19 +54,11 @@ export class PlatformTurns {
         });
     }
 
-    claimOwned(lease: SessionLease) {
-        return inTransaction(this.pool, "write", async (client) => {
-            await assertSessionWrite(client, lease.sessionId, lease);
-            const { rows } = await client.query<TurnRow>(`
-                WITH started AS (
-                    UPDATE pma_platform.turns SET state='running'
-                    WHERE session_id=$1 AND state='queued' RETURNING *
-                )
-                SELECT t.* FROM started t
-                ORDER BY t.created_at,t.id
-            `, [lease.sessionId]);
-            return rows.map(turnFromRow);
-        });
+    async isRunning(lease: SessionLease, turnId: string): Promise<boolean> {
+        const result = await this.pool.query(`
+            SELECT 1 FROM pma_platform.turns WHERE session_id=$1 AND id=$2 AND lease_id=$3 AND state='running'
+        `, [lease.sessionId, turnId, lease.leaseId]);
+        return result.rowCount === 1;
     }
 
     async running(sessionId: string) {
@@ -77,30 +69,16 @@ export class PlatformTurns {
         return rows.map(turnFromRow);
     }
 
-    async hasActive(sessionId: string): Promise<boolean> {
-        const result = await this.pool.query(`
-            SELECT 1 FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running') LIMIT 1
-        `, [sessionId]);
-        return result.rowCount === 1;
-    }
-
-    async pollSessions(limit: number, findClaimable: boolean, findOwned: boolean, kafkaTopic?: string) {
-        const { rows: [due] } = await this.pool.query<{ claimable: string[]; ownedQueued: string[] }>(`
-            SELECT CASE WHEN $3 THEN ARRAY(
-                SELECT l.session_id FROM pma_platform.session_leases l
-                ${kafkaLeaseProjection("$1")}
-                WHERE (${kafkaTopic ? claimableKafkaLease : "l.lease_until IS NULL OR l.lease_until<=statement_timestamp()"})
-                  AND EXISTS (SELECT 1 FROM pma_platform.turns t WHERE t.session_id=l.session_id
-                    AND (${kafkaTopic ? "t.state='queued'" : "t.state IN ('queued','running')"}))
-                ORDER BY l.session_id LIMIT $2
-            ) ELSE ARRAY[]::uuid[] END AS claimable,
-            CASE WHEN $4 THEN ARRAY(
-                SELECT DISTINCT t.session_id FROM pma_platform.turns t
-                JOIN pma_platform.session_leases l USING (session_id)
-                WHERE t.state='queued' AND l.lease_until>statement_timestamp()
-                ORDER BY t.session_id LIMIT $2
-            ) ELSE ARRAY[]::uuid[] END AS "ownedQueued"
-        `, [kafkaTopic ?? null, limit, findClaimable, findOwned]);
-        return due;
+    async pollSessions(limit: number, findClaimable: boolean, kafkaTopic?: string) {
+        if (!findClaimable) return { claimable: [] };
+        const { rows } = await this.pool.query<{ session_id: string }>(`
+            SELECT l.session_id FROM pma_platform.session_fencing l
+            ${kafkaLeaseProjection("$1")}
+            WHERE (${kafkaTopic ? claimableKafkaLease : claimableDirectLease})
+              AND EXISTS (SELECT 1 FROM pma_platform.turns t WHERE t.session_id=l.session_id
+                AND (${kafkaTopic ? "t.state='queued'" : "t.state IN ('queued','running')"}))
+            ORDER BY l.session_id LIMIT $2
+        `, [kafkaTopic ?? null, limit]);
+        return { claimable: rows.map((row) => row.session_id) };
     }
 }

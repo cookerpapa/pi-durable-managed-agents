@@ -16,6 +16,7 @@ import { migratePostgres } from "../src/postgres.ts";
 import { PlatformMailbox } from "../src/platform-mailbox.ts";
 import { PlatformTurns } from "../src/platform-turns.ts";
 import { startSessionWorker } from "../src/session-worker.ts";
+import { registerTurnLeaseExpiry, startFencePublisher } from "../src/fence-publisher.ts";
 import { prepareKafkaFences, SessionLeases, type SessionLease } from "../src/session-leases.ts";
 import { startWakeScheduler } from "../src/wake-scheduler.ts";
 import { Type } from "typebox";
@@ -116,7 +117,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
 
             if (crashPostgres) {
                 // The synchronous control commit flushes the prefix before the test's asynchronous tail.
-                await pool.query("UPDATE pma_platform.session_leases SET epoch=epoch WHERE session_id=$1", [sessionId]);
+                await pool.query("UPDATE pma_platform.session_fencing SET epoch=epoch WHERE session_id=$1", [sessionId]);
                 const tailId = Number(fenced.next_id) as EntryId;
                 await writer.publish({
                     kind: "commit", ...b, seq: Number(fenced.next_seq) as Seq, nextId: tailId + 1,
@@ -168,10 +169,15 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
 async function grantTestLease(pool: Pool, sessionId: string, epoch: string): Promise<SessionLease> {
     const leaseId = randomUUID();
     await pool.query(`
-        INSERT INTO pma_platform.session_leases (session_id,epoch,lease_id,lease_until)
-        VALUES ($1,$2,$3,clock_timestamp()+interval '1 hour')
-        ON CONFLICT (session_id) DO UPDATE SET epoch=$2, lease_id=$3, lease_until=excluded.lease_until
-    `, [sessionId, epoch, leaseId]);
+        INSERT INTO pma_platform.session_fencing (session_id,epoch)
+        VALUES ($1,$2) ON CONFLICT (session_id) DO UPDATE SET epoch=$2
+    `, [sessionId, epoch]);
+    await pool.query(`
+        INSERT INTO pma_platform.turns (id,session_id,model_snapshot,state,lease_id,lease_until)
+        VALUES (gen_random_uuid(),$1,'{}','running',$2,clock_timestamp()+interval '1 hour')
+        ON CONFLICT (session_id) WHERE lease_id IS NOT NULL
+        DO UPDATE SET lease_id=$2, lease_until=excluded.lease_until
+    `, [sessionId, leaseId]);
     return { sessionId, epoch, leaseId };
 }
 
@@ -255,8 +261,9 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
 async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, signal: AbortSignal) {
     const secret = randomUUID();
     const scheduler = await startWakeScheduler({
-        databaseUrl: databaseUrl!, secret, host: "127.0.0.1", port: 0, pollMs: 50, kafka: writer,
+        databaseUrl: databaseUrl!, secret, host: "127.0.0.1", port: 0, pollMs: 50, kafkaTopic: writer.topic,
     });
+    const publisher = startFencePublisher({ pool, databaseUrl: databaseUrl!, kafka: writer });
     const faux = fauxProvider({ api: "pma-control-test", provider: "pma-test", tokensPerSecond: 100_000 });
     const models = createModels();
     models.setProvider(faux.provider);
@@ -305,7 +312,8 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         const { rows } = await pool.query("SELECT record FROM pi_durable.entries WHERE session_id=$1", [sessionId]);
         expect(JSON.stringify(rows)).toContain("MANAGED_FINAL");
         const lease = async () => (await pool.query<{ epoch: string; lease_id: string | null; kafka_offset: string | null }>(
-            "SELECT epoch,lease_id,kafka_offset FROM pma_platform.session_leases WHERE session_id=$1", [sessionId],
+            `SELECT f.epoch,t.lease_id,f.kafka_offset FROM pma_platform.session_fencing f
+             LEFT JOIN pma_platform.turns t ON t.session_id=f.session_id AND t.lease_id IS NOT NULL WHERE f.session_id=$1`, [sessionId],
         )).rows[0];
         await expect.poll(lease).toMatchObject({ epoch: "1", lease_id: null, kafka_offset: expect.any(String) });
         faux.setResponses([fauxAssistantMessage("SECOND_TURN")]);
@@ -320,6 +328,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
     } finally {
         await worker.stop(3_000);
         await scheduler.close();
+        await publisher.close();
     }
 }
 
@@ -329,7 +338,7 @@ it.skipIf(!databaseUrl)("recovers the committed position after losing the COMMIT
     const sessionId = randomUUID();
     try {
         await migratePostgres(pool);
-        await pool.query("INSERT INTO pma_platform.session_leases(session_id,epoch) VALUES($1,1)", [sessionId]);
+        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch) VALUES($1,1)", [sessionId]);
         const a = { sessionId, epoch: "1" };
         const connect = pool.connect.bind(pool);
         const spy = vi.spyOn(pool, "connect");
@@ -387,7 +396,7 @@ it.skipIf(!databaseUrl)("batches native revisions without changing history or ac
     });
     try {
         await migratePostgres(pool);
-        await pool.query("INSERT INTO pma_platform.session_leases(session_id,epoch) VALUES($1,1)", [sessionId]);
+        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch) VALUES($1,1)", [sessionId]);
         const projector = new PartitionProjection(pool, topic, 0, 0n);
         await projector.apply([{ offset: 0n, record: { ...owner, kind: "fence" } }, commit(1,
             { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
@@ -439,7 +448,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         await migratePostgres(pool);
         const target = { sessionId, conversationId: ROOT_CONVERSATION_ID };
         await new PlatformTurns(pool).configure(target, { model: { provider: "faux", modelId: "faux" } });
-        const mail = await new PlatformMailbox(pool).accept(target, {
+        await new PlatformMailbox(pool).accept(target, {
             source: "user", senderId: "test", requestKey: "first", mode: "followUp", content: "first",
         });
         const leases = new SessionLeases(pool, 30_000, undefined, topic);
@@ -458,7 +467,55 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         expect(first.turn.id).toBe(turnId);
         expect(await turnState()).toBe("running");
 
-        await pool.query("UPDATE pma_platform.session_leases SET lease_until=clock_timestamp() WHERE session_id=$1", [sessionId]);
+        const expired = () => pool.query(
+            "UPDATE pma_platform.turns SET lease_until=clock_timestamp() WHERE session_id=$1 AND lease_id IS NOT NULL", [sessionId],
+        );
+        const reservation = async () => (await pool.query<{ epoch_reserved: boolean }>(
+            "SELECT epoch_reserved FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId],
+        )).rows[0].epoch_reserved;
+        const checkExpiry = () => pool.query("SELECT pma_platform.expire_turn_leases(128)");
+
+        // The deadline can pass while an already started renewal has the Session lock.
+        const renewing = await pool.connect();
+        try {
+            await renewing.query("BEGIN");
+            await renewing.query("SELECT session_id FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE", [sessionId]);
+            await expired();
+            await renewing.query(
+                "UPDATE pma_platform.turns SET lease_until=clock_timestamp()+interval '30 seconds' WHERE id=$1", [turnId],
+            );
+            await checkExpiry();
+            expect(await reservation()).toBe(false);
+            await renewing.query("COMMIT");
+        } catch (error) {
+            await renewing.query("ROLLBACK");
+            throw error;
+        } finally {
+            renewing.release();
+        }
+        await checkExpiry();
+        expect(await reservation()).toBe(false);
+        expect(await leases.renew(first)).toBe(true);
+
+        await expired();
+        const cronUrl = process.env.PMA_TEST_CRON_DATABASE_URL;
+        if (cronUrl) {
+            const cron = new Pool({ connectionString: cronUrl });
+            try {
+                const job = await registerTurnLeaseExpiry(pool, cron);
+                try {
+                    expect(await registerTurnLeaseExpiry(pool, cron)).toBe(job);
+                    await expect.poll(reservation, { timeout: 4000 }).toBe(true);
+                } finally {
+                    await cron.query("SELECT cron.unschedule($1::bigint)", [job]);
+                }
+            } finally {
+                await cron.end();
+            }
+        } else {
+            await checkExpiry();
+            expect(await reservation()).toBe(true);
+        }
         const recovery = await reserve("2");
         expect(await turnState()).toBe("running");
         expect(await leases.claimNext()).toBeUndefined();
@@ -470,12 +527,28 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         expect(await leases.renew(first)).toBe(false);
         await projector.apply([{ offset: 2n, record: recovery }]);
         expect(await turnState()).toBe("running");
+
+        await pool.query("UPDATE pma_platform.turns SET state='completed' WHERE id=$1", [turnId]);
+        await new PlatformMailbox(pool).accept(target, {
+            source: "user", senderId: "test", requestKey: "next", mode: "followUp", content: "next",
+        });
+        expect(await leases.claimNext()).toBeUndefined();
+        await expired();
+        await checkExpiry();
+        const afterCompletion = await reserve("3");
+        await projector.apply([{ offset: 3n, record: afterCompletion }]);
+        expect(await turnState()).toBe("completed");
+        expect(await pool.query("SELECT 1 FROM pma_platform.turns WHERE id=$1 AND lease_id IS NOT NULL", [turnId]))
+            .toMatchObject({ rowCount: 0 });
+        const successor = (await leases.claimNext())!;
+        expect(successor.turn.id).not.toBe(turnId);
+        expect(successor.epoch).toBe("3");
     } finally {
         try {
             await pool.query("DELETE FROM pma_platform.turns WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.user_or_agent_messages WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.conversation_settings WHERE session_id=$1", [sessionId]);
-            await pool.query("DELETE FROM pma_platform.session_leases WHERE session_id=$1", [sessionId]);
+            await pool.query("DELETE FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.sessions WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.projection_offsets WHERE topic=$1", [topic]);
         } finally { await pool.end(); }

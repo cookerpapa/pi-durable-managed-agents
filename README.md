@@ -67,15 +67,15 @@ const accepted = await mail.accept(target, {
 
 User, Agent, and schedule mail choose `steer` or `followUp`. The choice is stored when the mail arrives.
 
-Admission uses one PostgreSQL function call with synchronous commit. A Session with pending mail can have one queued or running Turn, with its model and Workspace frozen at admission. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker reserves the oldest available mail and submits it to the named Conversation. Previously reserved mail is retried first. Pending mail remains editable until reserved.
+Admission uses one PostgreSQL function call with synchronous commit. A Session with pending mail can have one queued or running Turn, with its model and Workspace frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker reserves the oldest available mail and submits it to the named Conversation. Previously reserved mail is retried first. Pending mail remains editable until reserved.
 
 The delivery extension offers a steer in `afterTools` and a follow-up in `onYield`, one platform message per boundary. The Worker checks an in-memory hint before opening a PostgreSQL mailbox transaction for steer. It loads existing steers when it claims Sessions and repairs missed hints in batches. Pi can finish an answer and start a follow-up in one commit under the same Turn. Changes to desired Session settings apply to the root Conversation at the next Turn admission. A child Conversation uses its native Pi settings. See [the steer delivery decision](docs/adr/0003-owner-steer-hints.md).
 
-Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID, whether it is pinned as the active opener, and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.
+Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.
 
 ## Scheduler and Worker
 
-Run one wake scheduler and any number of Worker replicas. A shared notifier merges wake requests for 25 ms per sender process and publishes them on a separate PostgreSQL connection. Close it with `await wake.close()` on API shutdown. A committed queued Turn can wake an available Worker. Steer hints go to the current owner. The scheduler also checks PostgreSQL once a second for reconciliation. The selected Worker claims a Turn and the physical Session lease in one transaction.
+Run one wake scheduler and any number of Worker replicas. A shared notifier merges wake requests for 25 ms per sender process and publishes them on a separate PostgreSQL connection. Close it with `await wake.close()` on API shutdown. A committed queued Turn can wake an available Worker. Steer hints go to the current owner. The scheduler also checks PostgreSQL once a second for reconciliation. The selected Worker changes a Turn from `queued` to `running`. A PostgreSQL trigger creates a fresh lease ID and sets its deadline on that Turn in the same transaction.
 
 A deferred PostgreSQL trigger checks the committed native input state when a platform submission reaches `done` or `unanswered`. A matching native receipt marks the platform message handed off in the same commit. The deferred triggers settle the Session Turn after its native generation tasks and outstanding mail reservations have finished. The same transaction can open a successor for waiting mail. The Turn states are `queued`, `running`, and `completed`. Pi's submission retains its native outcome. The scheduler reacts to the commit notification and also checks for available work periodically.
 
@@ -83,7 +83,7 @@ Build the Worker image with `docker build -t pma-session-worker .`. The image st
 
 The scheduler listens at `PMA_SCHEDULER_HOST` and `PMA_SCHEDULER_PORT`, defaulting to `127.0.0.1:8318`. For separate containers, bind it on the private network. Set the Worker’s `PMA_SCHEDULER_URL` to its `/worker` WebSocket address, and configure `PMA_PROXY_BASE_URL`, `PMA_PROXY_API_KEY_FILE` and `PMA_MODEL_ID` for the model provider. The Worker defaults to four Harness slots and thirty seconds each for `PMA_LEASE_SECONDS` and `PMA_DRAIN_SECONDS`.
 
-Each wake can claim up to `PMA_WORKER_CLAIM_BATCH` Sessions, eight by default, bounded by the Worker's free Harness slots. Each Session still gets its own lease and epoch. The Worker reports the claimed Sessions and its new available capacity after each claim.
+Each wake can claim up to `PMA_WORKER_CLAIM_BATCH` Sessions, eight by default, bounded by the Worker's free Harness slots. A physical Session can hold one Turn lease. The Session's Kafka writer epoch lives in `pma_platform.session_fencing`. The Worker reports the claimed Sessions and its new available capacity after each claim.
 
 Workers retain recently read and committed Entry bodies in a 64 MiB memory cache. PostgreSQL still selects the visible Entry IDs and their commit sequence, including Fork cutoffs and compaction boundaries. A Worker that releases a settled Session can advertise its cached history for five minutes. The scheduler prefers that Worker when it has a free slot, and its claim tries the named Session before filling the rest of the batch.
 
@@ -91,21 +91,26 @@ On shutdown the Worker stops offering new slots and continues renewing leases du
 
 ## Kafka-backed Worker and Projector
 
-Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on the scheduler, Worker, and Projector. Create the topic with a fixed partition count, replication factor 3, and `min.insync.replicas=2`. The Projector runs as a separate process with the same `PMA_DATABASE_URL`.
+Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on the Worker, Projector, and fence publisher. The scheduler only needs the topic name. Create the topic with a fixed partition count, replication factor 3, and `min.insync.replicas=2`. The Projector and fence publisher run as separate roles with the same `PMA_DATABASE_URL`.
 
 ```sh
 node src/main.ts projector
+node src/main.ts fences
 ```
 
-The control side reserves and publishes the first Kafka epoch and advances it on a failed handoff. A deferred PostgreSQL trigger reacts to the projected fence, requeues the original Turn when it was running, and wakes the scheduler. Workers can claim only a Session whose fence is visible. A clean handoff records the last acknowledged Kafka position when releasing the lease. The next Worker waits for that position through the claim condition and reuses the Kafka epoch with a fresh PG lease ID.
+Install [pg_cron](https://github.com/citusdata/pg_cron#setting-up-pg_cron) on the PostgreSQL server and add it to `shared_preload_libraries`. Create the extension in the server's configured `cron.database_name`. The fence publisher registers a named job there at startup. Set `PMA_CRON_DATABASE_URL` if the cron metadata is in a different database. The job role needs access to the cron scheduling function and the application database, including permission to run `pma_platform.expire_turn_leases(integer)` and update Session fencing rows. The job runs at one-second intervals and uses an index to examine batches of up to 128 expired Turn leases. For a one-second job, configure pg_cron job logging or retention so its run history stays bounded. Direct PostgreSQL mode runs without pg_cron.
+
+The job locks the Session, rechecks the deadline, and durably reserves the next epoch. The publisher sends the reserved fence to the Session's Kafka partition. It also publishes the first fence for a new Session. Its PostgreSQL notifications prompt it to read pending work, and a periodic check covers missed notifications and retries. When the fence is projected, a deferred PostgreSQL trigger clears the previous lease, requeues the original Turn if it is still running, and wakes the scheduler. A completed Turn remains completed. The scheduler wakes Workers for claimable Turns. A Worker opens the Harness after it claims a Turn whose fence is already visible.
+
+A normal handoff completes the native work, closes the old Harness, and records its last Kafka-acknowledged position when releasing the Turn lease. The next Worker waits for that position through the claim condition and reuses the Kafka epoch with a fresh PG lease ID.
 
 Each Worker opens one idempotent Kafka producer. While active, its Harness reads the in-memory snapshot and waits for Kafka acknowledgement on each commit. The model adapter forwards streaming text and thinking and delivers tool calls with the complete response. Pi's draft checkpoints go to Kafka. The Projector keeps their first offset per active draft in PG and projects complete entries and execution state. A replacement Worker uses the retained Kafka records to restore the draft before opening the Harness. The online Harness runs tools after ACK. Both Turn triggers run in the projection transaction when native state arrives via Kafka.
 
 For each partition, PG commits the native rows, draft references, projected writer epoch, and next Kafka offset together with `synchronous_commit=off`. The Projector applies consecutive accepted commits with bulk SQL. Document creation, copying and retirement follow the native storage path at their original positions in the same transaction. After a disconnect or a partition reassignment, the Projector rereads PG's committed position and resumes there. After a PG process crash, PostgreSQL first recovers its data from WAL, then the Projector reapplies any lost asynchronous tail from Kafka. Retain the Kafka prefix required by both partition positions and active drafts. For recovery experiments, disable time and size expiry on the test topic.
 
-Drain the previous deployment, then upgrade the scheduler, Workers, and Projectors together. The scheduler and Workers must agree on the Kafka topic and lease admission rules.
+Drain the previous deployment, then upgrade the scheduler, Workers, and Projectors together and start the fence publisher. The scheduler and Workers must agree on the Kafka topic and lease admission rules.
 
-The Kafka recovery suite uses a disposable PostgreSQL instance and a three-broker Kafka test cluster. Set `PMA_TEST_DATABASE_URL` and `PMA_TEST_KAFKA_BROKERS` and run `npm test -- test/kafka-recovery.test.ts`. For the PG crash case, set `PMA_TEST_RESTART_POSTGRES` to a test-only executable that stops this isolated database in immediate mode and starts it again. The test instance needs a sufficiently delayed asynchronous WAL flush to exercise loss of the acknowledged tail.
+The Kafka recovery suite uses a disposable PostgreSQL instance and a three-broker Kafka test cluster. Set `PMA_TEST_DATABASE_URL` and `PMA_TEST_KAFKA_BROKERS` and run `npm test -- test/kafka-recovery.test.ts`. Set `PMA_TEST_CRON_DATABASE_URL` to verify expiration through a real pg_cron job in the disposable environment. For the PG crash case, set `PMA_TEST_RESTART_POSTGRES` to a test-only executable that stops this isolated database in immediate mode and starts it again. The test instance needs a sufficiently delayed asynchronous WAL flush to exercise loss of the acknowledged tail.
 
 ## Native user mailbox
 
@@ -131,7 +136,7 @@ npm run typecheck
 PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db npm test
 ```
 
-Use a disposable database for testing. The suite creates the `pi_durable` and `pma_platform` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, opening-mail admission, frozen configuration across follow-ups, lease races and takeover with separate Worker processes.
+Use a disposable database for testing. The suite creates the `pi_durable` and `pma_platform` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, frozen configuration across follow-ups, lease races and takeover with separate Worker processes.
 
 The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the child's answer reaches the parent as a tool result. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
 

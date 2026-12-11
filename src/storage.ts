@@ -34,7 +34,7 @@ import type {
 } from "@earendil-works/pi-durable";
 import { inTransaction, SessionQueries, type SqlValue } from "./postgres.ts";
 import type { CachedEntry, EntryHistoryCache } from "./entry-history-cache.ts";
-import { assertSessionWrite, ensureSessionLease, type SessionLease } from "./session-leases.ts";
+import { assertSessionWrite, ensureSessionFencing, type SessionLease } from "./session-leases.ts";
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
 type TableName = "conversation" | "entry" | "task" | "submission" | "document";
@@ -216,7 +216,7 @@ export class PostgresStorage implements Storage {
 
 	static async open(pool: Pool, sessionId: string, lease?: SessionLease, history?: EntryHistoryCache): Promise<PostgresStorage> {
 		const metadata = await inTransaction(pool, "write", async (client) => {
-			if (!lease) await ensureSessionLease(client, sessionId);
+			if (!lease) await ensureSessionFencing(client, sessionId);
 			await assertSessionWrite(client, sessionId, lease);
 			const db = new SessionQueries(client, sessionId);
 			await db.run("INSERT INTO pi_durable.sessions (session_id) VALUES ($1) ON CONFLICT (session_id) DO NOTHING");

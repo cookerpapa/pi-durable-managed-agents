@@ -72,13 +72,14 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; projection: boolean; turn_recovery: boolean; session_turns: boolean;
+            base: boolean; projection: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             legacy_input: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
                 to_regprocedure('pma_platform.settle_session_turn(uuid,boolean)') IS NOT NULL AS session_turns,
                 to_regprocedure('pma_platform.requeue_on_projected_fence()') IS NOT NULL AS turn_recovery,
+                to_regprocedure('pma_platform.expire_turn_leases(integer)') IS NOT NULL AS turn_leases,
                 to_regprocedure('pi_durable.append_document_delta(uuid,bigint,bigint,bigint,integer,text)')
                     IS NOT NULL AS document_delta,
                 to_regprocedure('pi_durable.apply_native_projection(jsonb)') IS NOT NULL AS native_projection,
@@ -102,9 +103,17 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.document_delta || !schema.projection) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
         if (!schema.turn_recovery) await client.query(await readFile(new URL("./turn-recovery.sql", import.meta.url), "utf8"));
         if (!schema.session_turns) {
-            for (const file of ["session-turns.sql", "turn-admission.sql", "mail-admission.sql", "turn-settlement.sql"]) {
+            for (const file of ["session-turns.sql", "turn-admission.sql"]) {
                 await client.query(await readFile(new URL("./" + file, import.meta.url), "utf8"));
             }
+        }
+        if (!schema.turn_leases) await client.query(await readFile(new URL("./turn-leases.sql", import.meta.url), "utf8"));
+        if (!schema.session_turns || !schema.turn_leases) {
+            for (const file of ["mail-admission.sql", "turn-settlement.sql"]) {
+                await client.query(await readFile(new URL("./" + file, import.meta.url), "utf8"));
+            }
+        }
+        if (!schema.session_turns) {
             await client.query(`SELECT pma_platform.open_next_turn(session_id)
                 FROM (SELECT DISTINCT session_id FROM pma_platform.user_or_agent_messages WHERE state IN ('pending','sending')) waiting`);
         }

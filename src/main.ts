@@ -59,27 +59,37 @@ if (mode === "projector") {
 } else if (mode === "scheduler") {
     await migratePostgres(pool);
     await pool.end();
-    let kafka: KafkaWriter | undefined;
-    if (process.env.PMA_KAFKA_BROKERS || process.env.PMA_KAFKA_TOPIC) {
-        const { connectKafkaWriter } = await import("./kafka-writer.ts");
-        kafka = await connectKafkaWriter(required("PMA_KAFKA_BROKERS"), required("PMA_KAFKA_TOPIC"), (error) => {
-            console.error(error.message);
-            process.exitCode = 1;
-            process.kill(process.pid, "SIGTERM");
-        });
-    }
     const scheduler = await startWakeScheduler({
         databaseUrl,
-        kafka,
+        kafkaTopic: process.env.PMA_KAFKA_TOPIC,
         secret: await workerSecret(),
         host: process.env.PMA_SCHEDULER_HOST ?? "127.0.0.1",
         port: positiveInteger("PMA_SCHEDULER_PORT", 8318),
         onError: (error) => console.error(error),
     });
     console.log("Worker wake scheduler listening on port " + scheduler.port);
+    onShutdown(() => scheduler.close());
+} else if (mode === "fences") {
+    await migratePostgres(pool);
+    const { registerTurnLeaseExpiry, startFencePublisher } = await import("./fence-publisher.ts");
+    const cronPool = process.env.PMA_CRON_DATABASE_URL
+        ? new Pool({ connectionString: process.env.PMA_CRON_DATABASE_URL, connectionTimeoutMillis: 3000 }) : pool;
+    try {
+        await registerTurnLeaseExpiry(pool, cronPool);
+    } finally {
+        if (cronPool !== pool) await cronPool.end();
+    }
+    const { connectKafkaWriter } = await import("./kafka-writer.ts");
+    const kafka = await connectKafkaWriter(required("PMA_KAFKA_BROKERS"), required("PMA_KAFKA_TOPIC"), (error) => {
+        console.error(error.message);
+        process.exitCode = 1;
+        process.kill(process.pid, "SIGTERM");
+    });
+    const publisher = startFencePublisher({ pool, databaseUrl, kafka, onError: (error) => console.error(error) });
     onShutdown(async () => {
-        await scheduler.close();
-        await kafka?.disconnect();
+        await publisher.close();
+        await kafka.disconnect();
+        await pool.end();
     });
 } else if (mode === "worker") {
     const baseUrl = required("PMA_PROXY_BASE_URL");
@@ -128,5 +138,5 @@ if (mode === "projector") {
         await pool.end();
     });
 } else {
-    throw new Error("Expected worker, scheduler, or projector");
+    throw new Error("Expected worker, scheduler, fences, or projector");
 }

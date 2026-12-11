@@ -43,7 +43,8 @@ export class KafkaSessionStorage extends MemoryStorage {
                 "SELECT next_id,next_seq,projected_epoch,projected_open FROM pi_durable.sessions WHERE session_id=$1",
             );
             const grant = await db.get<{ epoch: string; lease_id: string }>(
-                "SELECT epoch,lease_id FROM pma_platform.session_leases WHERE session_id=$1 AND lease_until>clock_timestamp()",
+                `SELECT f.epoch,t.lease_id FROM pma_platform.session_fencing f JOIN pma_platform.turns t USING (session_id)
+                 WHERE f.session_id=$1 AND NOT f.epoch_reserved AND t.lease_until>clock_timestamp() AND t.lease_id IS NOT NULL`,
             );
             if (!state?.projected_open || state.projected_epoch !== lease.epoch || grant?.epoch !== lease.epoch || grant.lease_id !== lease.leaseId) {
                 throw new Error("Session Kafka writer no longer owns its lease");

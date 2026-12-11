@@ -177,11 +177,9 @@ export function startSessionWorker(options: WorkerOptions) {
             });
             const root = await current.root(context, { agent: { ...options.agent, model: lease.turn.model } });
 
-            let activeTurnId = lease.turn.id;
             async function startTurn(turn: PlatformTurn): Promise<void> {
-                activeTurnId = turn.id;
                 if ((await current.inspect(context)).tasks.some(({ record }) => record.kind === GenerationTask.definition.name)) {
-                    await delivery.deliverSessionIdle(activeTurnId, context, true);
+                    await delivery.deliverSessionIdle(lease.turn.id, context, true);
                     return;
                 }
 
@@ -197,13 +195,12 @@ export function startSessionWorker(options: WorkerOptions) {
             harness.resume();
             while (!abort.signal.aborted) {
                 const observed = progress;
-                for (const turn of await turns.claimOwned(lease)) await startTurn(turn);
                 if ((await harness.inspect(context)).tasks.length === 0) {
-                    if (!await turns.hasActive(lease.sessionId)) {
+                    if (!await turns.isRunning(lease, lease.turn.id)) {
                         recover = false;
                         break;
                     }
-                    await delivery.deliverSessionIdle(activeTurnId, context, true);
+                    await delivery.deliverSessionIdle(lease.turn.id, context, true);
                 }
                 if (observed === progress) await waitForProgress(events, abort.signal, cadenceMs);
             }

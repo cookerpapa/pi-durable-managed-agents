@@ -161,9 +161,10 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
             }
 
             const leaseId = randomUUID();
+            await pool.query("UPDATE pma_platform.session_fencing SET epoch=1 WHERE session_id=$1", [sessionId]);
             await pool.query(`
-                UPDATE pma_platform.session_leases SET epoch=1, lease_id=$2, lease_until=clock_timestamp() + interval '30 seconds'
-                WHERE session_id=$1
+                INSERT INTO pma_platform.turns (id,session_id,model_snapshot,state,lease_id,lease_until)
+                VALUES (gen_random_uuid(),$1,'{}','running',$2,clock_timestamp()+interval '30 seconds')
             `, [sessionId, leaseId]);
             await expect(first.commit([delta], context)).rejects.toBeInstanceOf(SessionLeaseLost);
 

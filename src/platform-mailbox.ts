@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ConversationId, SubmissionRecord, UserInput } from "@earendil-works/pi-durable";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
-import { assertSessionWrite, lockSessionLease, SessionLeaseLost, type SessionLease } from "./session-leases.ts";
+import { assertSessionWrite, lockSessionFencing, SessionLeaseLost, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { UserMailMode } from "./user-mailbox.ts";
 
@@ -237,7 +237,7 @@ export class PlatformMailbox {
     ): Promise<T> {
         return inTransaction(this.pool, "write", async (client) => {
             if (worker) await assertSessionWrite(client, target.sessionId, worker.lease);
-            else await lockSessionLease(client, target.sessionId);
+            else await lockSessionFencing(client, target.sessionId);
             await lockPlatformMailbox(client, target);
             return change(client);
         });

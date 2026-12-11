@@ -5,7 +5,7 @@ AS $$
 DECLARE
     settled boolean;
 BEGIN
-    PERFORM 1 FROM pma_platform.session_leases WHERE session_id = target_session FOR UPDATE;
+    PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = target_session FOR UPDATE;
 
     IF EXISTS (SELECT 1 FROM pi_durable.tasks
                WHERE session_id = target_session AND status <> 'terminal' AND kind = '"pi.generation"')
@@ -29,7 +29,7 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    PERFORM 1 FROM pma_platform.session_leases WHERE session_id = NEW.session_id FOR UPDATE;
+    PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = NEW.session_id FOR UPDATE;
     UPDATE pma_platform.user_or_agent_messages
     SET state = 'handed_off'
     WHERE id = split_part(NEW.request_id::jsonb #>> '{}', ':', 2)::uuid
@@ -43,6 +43,7 @@ END
 $$;
 
 DROP TRIGGER IF EXISTS settle_on_terminal_input ON pi_durable.submissions;
+DROP TRIGGER IF EXISTS observe_mail_submission ON pi_durable.submissions;
 CREATE CONSTRAINT TRIGGER observe_mail_submission
 AFTER INSERT OR UPDATE OF status ON pi_durable.submissions
 DEFERRABLE INITIALLY DEFERRED
@@ -60,6 +61,7 @@ BEGIN
 END
 $$;
 
+DROP TRIGGER IF EXISTS settle_on_terminal_generation ON pi_durable.tasks;
 CREATE CONSTRAINT TRIGGER settle_on_terminal_generation
 AFTER INSERT OR UPDATE OF status ON pi_durable.tasks
 DEFERRABLE INITIALLY DEFERRED

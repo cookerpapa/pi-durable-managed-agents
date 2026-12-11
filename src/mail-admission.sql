@@ -6,20 +6,20 @@ RETURNS TABLE (mail pma_platform.user_or_agent_messages, opened boolean)
 LANGUAGE plpgsql VOLATILE
 AS $$
 DECLARE
-    held record;
+    reserved boolean;
     accepted pma_platform.user_or_agent_messages%ROWTYPE;
 BEGIN
     PERFORM set_config('synchronous_commit', 'on', true);
     IF owner_lease IS NULL THEN
-        INSERT INTO pma_platform.session_leases (session_id) VALUES (target_session)
+        INSERT INTO pma_platform.session_fencing (session_id) VALUES (target_session)
         ON CONFLICT (session_id) DO NOTHING;
     END IF;
-    SELECT l.lease_id, l.lease_until INTO held FROM pma_platform.session_leases l
-    WHERE l.session_id = target_session FOR UPDATE;
-    IF NOT FOUND OR (
-        owner_lease IS NOT NULL AND (held.lease_id IS DISTINCT FROM owner_lease
-            OR NOT coalesce(held.lease_until > clock_timestamp(), false))
-    ) THEN
+    SELECT epoch_reserved INTO reserved FROM pma_platform.session_fencing
+    WHERE session_id=target_session FOR UPDATE;
+    IF NOT FOUND OR (owner_lease IS NOT NULL AND (reserved OR NOT EXISTS (
+        SELECT 1 FROM pma_platform.turns WHERE session_id=target_session
+          AND lease_id=owner_lease AND lease_until>clock_timestamp()
+    ))) THEN
         RAISE EXCEPTION 'Session lease lost' USING ERRCODE = 'PMA01';
     END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended(target_session::text || ':' || target_conversation::text, 0));

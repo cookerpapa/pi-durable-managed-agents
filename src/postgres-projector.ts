@@ -89,7 +89,7 @@ export class PartitionProjection {
                     if (incoming === applied) continue;
                     await flush();
                     const grant = await db.get<{ epoch: string }>(
-                        "SELECT epoch FROM pma_platform.session_leases WHERE session_id=$1 FOR UPDATE",
+                        "SELECT epoch FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE",
                     );
                     if (!grant || BigInt(grant.epoch) < incoming) throw new Error("Kafka writer epoch was never granted");
                     await db.run(

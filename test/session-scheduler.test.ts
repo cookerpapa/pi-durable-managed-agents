@@ -74,7 +74,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
     afterEach(async () => {
         await wake.close();
         await pool.end();
-        await admin.query("DROP DATABASE " + database + " WITH (FORCE)");
+        await admin.query("DROP DATABASE " + database);
         await admin.end();
     });
 
@@ -91,7 +91,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const old = await PostgresStorage.open(pool, address.sessionId, a);
         const rootWrite = [{ type: "conversation" as const, value: { id: ROOT_CONVERSATION_ID } }];
         await expect(PostgresStorage.open(pool, address.sessionId)).rejects.toBeInstanceOf(SessionLeaseLost);
-        await pool.query("UPDATE pma_platform.session_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE session_id=$1",
+        await pool.query("UPDATE pma_platform.turns SET lease_until=clock_timestamp()-interval '1 second' WHERE session_id=$1 AND lease_id IS NOT NULL",
             [address.sessionId]);
         await expect(old.commit(rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
         expect(await leases.renew(a)).toBe(false);
@@ -436,14 +436,14 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             void pending.catch(() => {});
             await expect.poll(async () => {
                 try {
-                    await pool.query("SELECT 1 FROM pma_platform.session_leases WHERE session_id=$1 FOR UPDATE NOWAIT", [address.sessionId]);
+                    await pool.query("SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE NOWAIT", [address.sessionId]);
                     return false;
                 } catch (error) {
                     return (error as { code?: string }).code === "55P03";
                 }
             }).toBe(true);
             await expect.poll(async () => (await pool.query<{ expired: boolean }>(`
-                SELECT lease_until<=clock_timestamp() AS expired FROM pma_platform.session_leases WHERE session_id=$1
+                SELECT lease_until<=clock_timestamp() AS expired FROM pma_platform.turns WHERE session_id=$1 AND lease_id IS NOT NULL
             `, [address.sessionId])).rows[0].expired, { timeout: 4_000 }).toBe(true);
             expect(await leases.claimNext()).toBeUndefined();
             await hold.query("COMMIT");
@@ -506,7 +506,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             await expect.poll(async () => Promise.all(held.map(async (index) =>
                 (await mailbox.status(addresses[index], mail[index].id))?.submissionStatus)), { timeout: 8_000 }).toEqual(["done", "done"]);
             const { rows } = await pool.query<{ epoch: string }>(`
-                SELECT epoch FROM pma_platform.session_leases WHERE session_id=ANY($1::uuid[]) ORDER BY epoch
+                SELECT epoch FROM pma_platform.session_fencing WHERE session_id=ANY($1::uuid[]) ORDER BY epoch
             `, [addresses.map((address) => address.sessionId)]);
             expect(rows.map((row) => row.epoch)).toEqual(["1", "2", "2"]);
             await expect.poll(async () => (await pool.query(`
@@ -612,8 +612,11 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const next = await mailbox.accept(address, { ...input, requestKey: "next" });
         expect(await activeTurnId(address.sessionId)).not.toBe(lease.turn.id);
         expect(await mailbox.reserve(address, undefined, lease, false, lease.turn.id)).toBeUndefined();
-        const [successor] = await turns.claimOwned(lease);
-        expect(await mailbox.reserve(address, undefined, lease, false, successor.id)).toMatchObject({ id: next.id });
+        const leases = new SessionLeases(pool, 30_000);
+        expect(await leases.claimNext()).toBeUndefined();
+        expect(await leases.finish(lease, false)).toBe(true);
+        const successor = (await leases.claimNext())!;
+        expect(await mailbox.reserve(address, undefined, successor, false, successor.turn.id)).toMatchObject({ id: next.id });
     });
 
     it("resumes a reserved child message under the same Session Turn before taking root mail", async () => {
@@ -634,7 +637,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const next = await mailbox.accept(address, { ...input, content: "ROOT_MAIL" });
         expect((await pool.query("SELECT id FROM pma_platform.turns WHERE state IN ('queued','running')")).rows)
             .toEqual([{ id: previous.turn.id }]);
-        await pool.query("UPDATE pma_platform.session_leases SET lease_until=clock_timestamp() WHERE session_id=$1", [address.sessionId]);
+        await pool.query("UPDATE pma_platform.turns SET lease_until=clock_timestamp() WHERE session_id=$1 AND lease_id IS NOT NULL", [address.sessionId]);
 
         const scheduler = await startWakeScheduler({ databaseUrl, secret: "test" });
         const models = createModels();
