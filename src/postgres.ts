@@ -73,11 +73,12 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             base: boolean; projection: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            turn_task_settlement: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
                 to_regprocedure('pma_platform.settle_session_turn(uuid,boolean)') IS NOT NULL AS session_turns,
+                to_regprocedure('pma_platform.settle_on_terminal_task()') IS NOT NULL AS turn_task_settlement,
                 to_regprocedure('pma_platform.requeue_on_projected_fence()') IS NOT NULL AS turn_recovery,
                 to_regprocedure('pma_platform.turn_writer_is_live(uuid,uuid)') IS NOT NULL AS turn_leases,
                 to_regprocedure('pi_durable.append_document_delta(uuid,bigint,bigint,bigint,integer,text)')
@@ -127,9 +128,10 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         `);
         await client.query(await readFile(new URL("./turn-lease-expiry.sql", import.meta.url), "utf8"));
         if (!schema.session_turns || !schema.turn_leases) {
-            for (const file of ["mail-admission.sql", "turn-settlement.sql"]) {
-                await client.query(await readFile(new URL("./" + file, import.meta.url), "utf8"));
-            }
+            await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
+        }
+        if (!schema.turn_task_settlement) {
+            await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         }
         if (!schema.session_turns) {
             await client.query(`SELECT pma_platform.open_next_turn(session_id)

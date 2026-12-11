@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type DocumentId, type Harness } from "@earendil-works/pi-durable";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { createRegistry, defineExtension, defineTool, Harness, ROOT_CONVERSATION_ID, type DocumentId } from "@earendil-works/pi-durable";
 import { Client, Pool } from "pg";
 import { Type } from "typebox";
 import { WebSocket } from "ws";
@@ -722,6 +722,70 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             reserve.mockRestore();
             await harness.close(context);
         }
+    });
+
+    it("settles the Turn when background compaction finishes after the final answer", async () => {
+        const address = target();
+        const faux = fauxProvider({ models: [{ id: "test", contextWindow: 512, maxTokens: 256 }], tokensPerSecond: 1_000_000 });
+        const models = createModels();
+        models.setProvider(faux.provider);
+        const registry = createRegistry();
+        const model = { provider: faux.getModel().provider, modelId: faux.getModel().id };
+        const seed = await Harness.open(await PostgresStorage.open(pool, address.sessionId), {
+            models, registry, settings: { compaction: { enabled: false } },
+        }, context);
+        try {
+            faux.setResponses([fauxAssistantMessage("Earlier answer")]);
+            const root = await seed.root(context, { agent: { model } });
+            const history = await root.submit({ type: "input", content: "Previous facts. ".repeat(55) }, context);
+            expect((await history.wait(context)).status).toBe("done");
+        } finally {
+            await seed.close(context);
+        }
+
+        await turns.configure(address, { model });
+        const first = await mailbox.accept(address, { ...input, mode: "followUp" });
+        const leases = new SessionLeases(pool, 30_000);
+        const lease = (await leases.claimNext())!;
+        expect(await mailbox.reserve(address, undefined, lease, false, lease.turn.id)).toMatchObject({ id: first.id });
+        const harness = await Harness.open(await PostgresStorage.open(pool, address.sessionId, lease), {
+            models, registry, settings: { compaction: { reserveTokens: 64, keepRecentTokens: 4, backgroundTokens: 440 } },
+        }, context);
+        let finishSummary!: (answer: AssistantMessage) => void;
+        const summary = new Promise<AssistantMessage>((resolve) => { finishSummary = resolve; });
+        const respond: FauxResponseFactory = (request) =>
+            JSON.stringify(request.messages).includes("context checkpoint summary")
+                ? summary : fauxAssistantMessage("Final answer");
+        faux.setResponses([respond, respond]);
+        const savedTurns = async () => (await pool.query(
+            "SELECT id,state FROM pma_platform.turns WHERE session_id=$1 ORDER BY created_at", [address.sessionId],
+        )).rows;
+        try {
+            const root = await harness.root(context);
+            const submission = await root.submit({
+                type: "input", requestId: platformMailRequestId(first.id), content: first.content,
+            }, context);
+            expect((await submission.wait(context)).status).toBe("done");
+            const live = (await harness.inspect(context)).tasks;
+            expect(live.map(({ record }) => record.kind)).toEqual(["pi.compaction"]);
+
+            const next = await mailbox.accept(address, { ...input, requestKey: "after-answer", mode: "followUp" });
+            expect(await savedTurns()).toEqual([{ id: lease.turn.id, state: "running" }]);
+            expect(await mailbox.status(address, next.id)).toMatchObject({ state: "pending" });
+            expect(await leases.claimNext()).toBeUndefined();
+
+            finishSummary(fauxAssistantMessage("Late compaction summary"));
+            expect((await harness.waitForTask(live[0].record.id, context)).state.status).toBe("terminal");
+            expect(await savedTurns()).toEqual([
+                { id: lease.turn.id, state: "completed" }, { id: expect.any(String), state: "queued" },
+            ]);
+            expect(await leases.claimNext()).toBeUndefined();
+        } finally {
+            finishSummary(fauxAssistantMessage("Released"));
+            await harness.close(context);
+        }
+        expect(await leases.finish(lease, false)).toBe(true);
+        expect(await leases.claimNext()).toMatchObject({ turn: { state: "running" } });
     });
 
     it("keeps native follow-up in the same Turn and applies new settings only to the next Turn", async () => {

@@ -8,7 +8,7 @@ BEGIN
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = target_session FOR UPDATE;
 
     IF EXISTS (SELECT 1 FROM pi_durable.tasks
-               WHERE session_id = target_session AND status <> 'terminal' AND kind = '"pi.generation"')
+               WHERE session_id = target_session AND status IN ('pending','running','waiting','completing'))
         OR EXISTS (SELECT 1 FROM pma_platform.user_or_agent_messages
                    WHERE session_id = target_session AND (state = 'sending' OR (empty_only AND state = 'pending'))) THEN
         RETURN false;
@@ -51,7 +51,7 @@ FOR EACH ROW
 WHEN (NEW.request_id ~ '^"platform-mail:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"$' AND NEW.record::jsonb ->> 'type' = 'input')
 EXECUTE FUNCTION pma_platform.observe_mail_submission();
 
-CREATE OR REPLACE FUNCTION pma_platform.settle_on_terminal_generation()
+CREATE OR REPLACE FUNCTION pma_platform.settle_on_terminal_task()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
@@ -62,12 +62,15 @@ END
 $$;
 
 DROP TRIGGER IF EXISTS settle_on_terminal_generation ON pi_durable.tasks;
-CREATE CONSTRAINT TRIGGER settle_on_terminal_generation
+DROP FUNCTION IF EXISTS pma_platform.settle_on_terminal_generation();
+DROP TRIGGER IF EXISTS settle_on_terminal_task ON pi_durable.tasks;
+-- The owning generation settles after its tools.
+CREATE CONSTRAINT TRIGGER settle_on_terminal_task
 AFTER INSERT OR UPDATE OF status ON pi_durable.tasks
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
-WHEN (NEW.status = 'terminal' AND NEW.kind = '"pi.generation"')
-EXECUTE FUNCTION pma_platform.settle_on_terminal_generation();
+WHEN (NEW.status = 'terminal' AND NEW.kind <> '"pi.tool"')
+EXECUTE FUNCTION pma_platform.settle_on_terminal_task();
 
 DROP FUNCTION IF EXISTS pma_platform.settle_on_terminal_input();
 DROP FUNCTION IF EXISTS pma_platform.settle_idle_turn(uuid, bigint);
