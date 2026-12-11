@@ -28,6 +28,8 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
     const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 1500 });
     pool.on("error", () => {});
     const topic = "pma-recovery-" + randomUUID();
+    const projectorUrl = new URL(databaseUrl!);
+    projectorUrl.searchParams.set("application_name", topic);
     const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: brokers!.split(",") } });
     const admin = kafka.admin();
     await admin.connect();
@@ -42,7 +44,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
     function startProjector() {
         projector = fork(new URL("../src/main.ts", import.meta.url), ["projector"], {
             execArgv: [],
-            env: { ...process.env, PMA_DATABASE_URL: databaseUrl, PMA_KAFKA_BROKERS: brokers, PMA_KAFKA_TOPIC: topic },
+            env: { ...process.env, PMA_DATABASE_URL: projectorUrl.toString(), PMA_KAFKA_BROKERS: brokers, PMA_KAFKA_TOPIC: topic },
             stdio: ["ignore", "ignore", "pipe", "ipc"],
         });
         projector.stderr!.on("data", (data: Buffer) => { logs += data.toString(); });
@@ -150,6 +152,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
             }
             await reopened.harness.close(context);
             expect(executions).toBe(1);
+            await runDraftHandoff(pool, writer, topic, deadline);
             await runManagedTurn(pool, writer, deadline);
         } finally {
             if (!deadline.aborted) await first.harness.close(context);
@@ -164,6 +167,80 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
         await pool.end();
     }
 }, 75_000);
+
+async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, applicationName: string, signal: AbortSignal) {
+    const sessionId = randomUUID();
+    async function open(epoch: string) {
+        await pool.query(
+            `INSERT INTO pma_platform.session_leases (session_id,epoch,lease_until) VALUES ($1,$2,clock_timestamp()+interval '1 hour')
+             ON CONFLICT (session_id) DO UPDATE SET epoch=$2`, [sessionId, epoch],
+        );
+        return KafkaSessionStorage.open(pool, writer, { sessionId, epoch }, signal);
+    }
+    const first = await open("1");
+    const docId = await first.mintId<DocumentId>();
+    const textPath = ["generation", "message", "content", 0, "text"] as const;
+    const base = { kind: "base", version: 1, value: {} } as const;
+    const readDraft = async () => (await pool.query<{ start: { seq: number } | null; count: number }>(
+        `SELECT d.kafka_draft_start AS start,
+                (SELECT count(*)::int FROM pi_durable.document_revisions r
+                 WHERE (r.session_id,r.document_id)=(d.session_id,d.id)) AS count
+         FROM pi_durable.documents d WHERE d.session_id=$1 AND d.id=$2`, [sessionId, docId],
+    )).rows[0];
+    const readPostmaster = async () => (await pool.query<{ started: string }>(
+        "SELECT pg_postmaster_start_time()::text AS started",
+    )).rows[0].started;
+    try {
+        await first.commit([
+            { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+            { type: "document.create", record: { id: docId, kind: "pi.live", history: "latest", fork: "initial",
+                scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } },
+            content: { ...base, value: { generation: { attempt: 1 } } } },
+        ], context);
+        const draftSeq = await first.commit([{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
+            ops: [["s", ["generation", "message"], { content: [{ type: "text", text: "first" }] }]] } }], context);
+        await first.waitUntilProjected(signal);
+        const anchor = await readDraft();
+        expect(anchor).toMatchObject({ start: { seq: draftSeq }, count: 1 });
+
+        const started = await readPostmaster();
+        const { rows: disconnected } = await pool.query<{ closed: boolean }>(
+            "SELECT pg_terminate_backend(pid) AS closed FROM pg_stat_activity WHERE application_name=$1 AND datname=current_database()",
+            [applicationName],
+        );
+        expect(disconnected.some(row => row.closed)).toBe(true);
+        await first.commit([{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
+            ops: [["a", textPath, " second"]] } }], context);
+        await first.waitUntilProjected(signal);
+        expect(await readPostmaster()).toBe(started);
+        expect(await readDraft()).toEqual(anchor);
+
+        const second = await open("2");
+        try {
+            expect((await second.document(docId, "current", context))?.value).toMatchObject({
+                generation: { message: { content: [{ text: "first second" }] } },
+            });
+            const thirdDraft: StorageWrite = { type: "document.change", id: docId, content: { kind: "delta", version: 1,
+                ops: [["a", textPath, " third"]] } };
+            const stale = { ...thirdDraft, content: { kind: "delta", version: 1, ops: [["a", textPath, " stale"]] } } as const;
+            await writer.publish({ kind: "commit", sessionId, epoch: "1", nextId: docId+1,
+                seq: (draftSeq+2) as Seq, writes: [stale] });
+            await second.commit([thirdDraft], context);
+            await second.waitUntilProjected(signal);
+            expect(await readDraft()).toEqual(anchor);
+
+            const third = await open("3");
+            try {
+                expect((await third.document(docId, "current", context))?.value).toMatchObject({
+                    generation: { message: { content: [{ text: "first second third" }] } },
+                });
+                await third.commit([{ type: "document.change", id: docId, content: base }], context);
+                await third.waitUntilProjected(signal);
+                expect(await readDraft()).toEqual({ start: null, count: 1 });
+            } finally { await third.close(context); }
+        } finally { await second.close(context); }
+    } finally { await first.close(context); }
+}
 
 async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, signal: AbortSignal) {
     const secret = randomUUID();

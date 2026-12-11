@@ -76,7 +76,7 @@ export function startSessionWorker(options: WorkerOptions) {
         throw new Error("Invalid Worker claim batch size");
     }
     if (!options.secret) throw new Error("The Worker socket requires a management secret");
-    const models = withCompleteToolCalls(options.models, !options.kafka);
+    const models = withCompleteToolCalls(options.models);
     const wake = new SessionWakeNotifier(options.pool.options, options.onError);
     const mailbox = new PlatformMailbox(options.pool, wake);
     const turns = new PlatformTurns(options.pool);

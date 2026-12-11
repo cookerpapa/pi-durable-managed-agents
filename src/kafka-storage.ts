@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord";
 import { MemoryStorage, type DocumentContent, type DocumentRecord, type Id, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
+import { restoreDrafts, type DraftStart } from "./kafka-drafts.ts";
 import { inTransaction, SessionQueries } from "./postgres.ts";
 import { waitForProjection, type KafkaWriter } from "./kafka-writer.ts";
 import type { SessionLease } from "./session-leases.ts";
@@ -38,7 +39,7 @@ export class KafkaSessionStorage extends MemoryStorage {
         signal.throwIfAborted();
         const after = await writer.publish({ kind: "fence", sessionId: lease.sessionId, epoch: lease.epoch });
         await waitForProjection(pool, writer.topic, after, signal);
-        return inTransaction(pool, "snapshot", async (client) => {
+        const { nextId, nextSeq, snapshot } = await inTransaction(pool, "snapshot", async (client) => {
             const db = new SessionQueries(client, lease.sessionId);
             const state = await db.get<{ next_id: string; next_seq: string; projected_epoch: string; projected_open: boolean }>(
                 "SELECT next_id,next_seq,projected_epoch,projected_open FROM pi_durable.sessions WHERE session_id=$1",
@@ -54,21 +55,27 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (!Number.isSafeInteger(nextId) || nextId < 2 || !Number.isSafeInteger(nextSeq) || nextSeq < 1) {
                 throw new Error("Invalid projected Session metadata");
             }
-            const storage = new KafkaSessionStorage(pool, writer, lease, after, nextId);
-            await storage.restoreSnapshot(db, nextSeq - 1);
-            signal.throwIfAborted();
-            return storage;
+            return { nextId, nextSeq, snapshot: await KafkaSessionStorage.readSnapshot(db, nextSeq - 1) };
         });
+        await restoreDrafts(snapshot.drafts, nextSeq,
+            (first) => writer.readSession(lease.sessionId, first, after, signal), snapshot.add);
+        signal.throwIfAborted();
+        const storage = new KafkaSessionStorage(pool, writer, lease, after, nextId);
+        for (const [seq, writes] of [...snapshot.batches].sort(([a], [b]) => a - b)) {
+            storage.prepareCommit(writes, seq as Seq).apply();
+        }
+        return storage;
     }
 
-    private async restoreSnapshot(db: SessionQueries, last: number): Promise<void> {
-        if (!last) return;
+    private static async readSnapshot(db: SessionQueries, last: number) {
         const batches = new Map<number, StorageWrite[]>();
+        const drafts = new Map<string, DraftStart>();
         const add = (seq: number, write: StorageWrite) => {
             let batch = batches.get(seq);
             if (!batch) batches.set(seq, batch = []);
             batch.push(write);
         };
+        if (!last) return { batches, drafts, add };
         for (const [table, type] of [["conversations","conversation"],["tasks","task"],["submissions","submission"]] as const) {
             for (const row of await db.all<{ record: string }>(`SELECT record FROM pi_durable.${table} WHERE session_id=$1`)) {
                 add(last, { type, value: JSON.parse(row.record) });
@@ -87,8 +94,11 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (!history) revisions.set(row.id, history = []);
             history.push(row);
         }
-        for (const row of await db.all<{ record: string }>("SELECT record FROM pi_durable.documents WHERE session_id=$1")) {
+        for (const row of await db.all<{ record: string; kafka_draft_start: DraftStart | null }>(
+            "SELECT record,kafka_draft_start FROM pi_durable.documents WHERE session_id=$1",
+        )) {
             const { createdAt, retiredAt, ...record } = JSON.parse(row.record) as DocumentRecord;
+            if (row.kafka_draft_start) drafts.set(String(record.id), row.kafka_draft_start);
             const [base, ...tail] = revisions.get(String(record.id)) ?? [];
             if (base?.kind === "delta" || (!base && retiredAt === undefined)) throw new Error("Projected document has no base");
             // Current-only documents can have a compacted base or just a tombstone.
@@ -99,7 +109,7 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (retiredAt !== undefined) add(retiredAt, { type: "document.retire", id: record.id });
         }
         if (!batches.has(last)) batches.set(last, []);
-        for (const [seq, writes] of [...batches].sort(([a], [b]) => a - b)) this.prepareCommit(writes, seq as Seq).apply();
+        return { batches, drafts, add };
     }
 
     override mintId<I extends Id<string>>(): Promise<I> {

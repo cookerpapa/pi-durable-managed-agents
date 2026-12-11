@@ -1,4 +1,5 @@
 import type { Pool } from "pg";
+import { projectDraft, type DraftStart, type LiveDocuments } from "./kafka-drafts.ts";
 import { applyNativeProjection, canBatchNativeCommit, type NativeCommit } from "./native-projection.ts";
 import { inTransaction, SessionQueries } from "./postgres.ts";
 import type { SessionRecord } from "./session-log.ts";
@@ -8,6 +9,7 @@ type ProjectionSession = {
     projected_epoch: string | null;
     projected_open: boolean;
     next_seq: string;
+    live_documents: LiveDocuments;
 };
 export type ProjectionRecord = Readonly<{ offset: bigint; record: SessionRecord }>;
 
@@ -43,6 +45,7 @@ export class PartitionProjection {
         }
         const next = offset + 1n;
         const changed = new Map<string, ProjectionSession>();
+        const draftStarts = new Map<string, { session_id: string; id: number; draft: DraftStart | null }>();
         await inTransaction(this.pool, "projection", async (client) => {
             const position = [this.topic, this.partition];
             if (expected === 0n) await client.query(
@@ -59,14 +62,24 @@ export class PartitionProjection {
                 await applyNativeProjection(client, commits);
                 commits.length = 0;
             }
-            for (const { record } of batch) {
+            for (const { offset, record } of batch) {
                 const db = new SessionQueries(client, record.sessionId);
                 let state = changed.get(record.sessionId);
                 if (!state) {
                     const current = this.sessions.get(record.sessionId) ?? await db.get<ProjectionSession>(
-                        "SELECT projected_epoch, projected_open, next_seq FROM pi_durable.sessions WHERE session_id=$1",
+                        `SELECT projected_epoch, projected_open, next_seq, COALESCE((
+                            SELECT jsonb_object_agg(d.id, jsonb_build_object('version', latest.version, 'draft', d.kafka_draft_start))
+                            FROM pi_durable.documents d
+                            LEFT JOIN LATERAL (
+                                SELECT version FROM pi_durable.document_revisions r
+                                WHERE (r.session_id,r.document_id)=(d.session_id,d.id) ORDER BY seq DESC LIMIT 1
+                            ) latest ON true
+                            WHERE d.session_id=$1 AND d.kind='"pi.live"' AND d.scope_kind='conversation' AND d.retired_at IS NULL
+                        ), '{}'::jsonb) AS live_documents
+                        FROM pi_durable.sessions WHERE session_id=$1`,
                     );
-                    state = current ? { ...current } : { projected_epoch: null, projected_open: false, next_seq: "1" };
+                    state = current ? { ...current, live_documents: { ...current.live_documents } }
+                        : { projected_epoch: null, projected_open: false, next_seq: "1", live_documents: {} };
                     changed.set(record.sessionId, state);
                 }
                 const incoming = BigInt(record.epoch);
@@ -97,14 +110,23 @@ export class PartitionProjection {
                 }
                 if (record.kind !== "commit") throw new Error("Invalid Kafka record kind");
                 if (String(record.seq) !== state.next_seq) throw new Error("Kafka native commit sequence is out of order");
-                if (canBatchNativeCommit(record)) commits.push(record);
+                const projected = projectDraft(record, offset, state.live_documents, (id, draft) => {
+                    draftStarts.set(record.sessionId + "/" + id, { session_id: record.sessionId, id, draft });
+                });
+                if (canBatchNativeCommit(projected)) commits.push(projected);
                 else {
                     await flush();
-                    await PostgresStorage.writeNativeBatch(db, record.writes, record.seq, record.nextId);
+                    await PostgresStorage.writeNativeBatch(db, projected.writes, record.seq, record.nextId);
                 }
                 state.next_seq = String(BigInt(record.seq) + 1n);
             }
             await flush();
+            if (draftStarts.size) await client.query(
+                `UPDATE pi_durable.documents d SET kafka_draft_start=r.draft
+                 FROM jsonb_to_recordset($1::jsonb) AS r(session_id uuid,id bigint,draft jsonb)
+                 WHERE (d.session_id,d.id)=(r.session_id,r.id)`,
+                [JSON.stringify([...draftStarts.values()])],
+            );
             await client.query(
                 "UPDATE pi_durable.projection_offsets SET next_offset=$3 WHERE topic=$1 AND partition=$2",
                 [...position, next.toString()],
