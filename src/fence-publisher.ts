@@ -4,17 +4,6 @@ import type { KafkaWriter } from "./kafka-writer.ts";
 import { MAX_SESSION_CLAIM_BATCH, prepareKafkaFences } from "./session-leases.ts";
 import { SESSION_WAKE_CHANNEL } from "./session-wake-notifier.ts";
 
-const pendingChannel = "pma_fences_pending";
-
-export async function registerTurnLeaseExpiry(pool: Pool, cronPool: Pool): Promise<number> {
-    const { rows: [target] } = await pool.query<{ database: string }>("SELECT current_database() AS database");
-    const { rows: [job] } = await cronPool.query<{ id: string }>(`
-        SELECT cron.schedule_in_database($1,'1 seconds',$2,$3) AS id
-    `, ["pma-turn-lease-expiry:" + target.database,
-        `SELECT pma_platform.expire_turn_leases(${MAX_SESSION_CLAIM_BATCH})`, target.database]);
-    return Number(job.id);
-}
-
 export function startFencePublisher(options: {
     pool: Pool;
     databaseUrl: string;
@@ -25,18 +14,21 @@ export function startFencePublisher(options: {
     const abort = new AbortController();
     let publishing: Promise<void> | undefined;
     let requested = false;
-    let retryPending = false;
+    let refreshRequested = false;
 
-    function request(retry: boolean) {
+    function request(refresh: boolean) {
         if (abort.signal.aborted) return;
         requested = true;
-        retryPending ||= retry;
+        refreshRequested ||= refresh;
         if (publishing) return;
         publishing = (async () => {
             while (requested && !abort.signal.aborted) {
-                const retry = retryPending;
-                requested = retryPending = false;
-                const records = await prepareKafkaFences(options.pool, MAX_SESSION_CLAIM_BATCH, retry);
+                const refresh = refreshRequested;
+                requested = refreshRequested = false;
+                if (refresh) {
+                    await options.pool.query("SELECT pma_platform.expire_turn_leases($1)", [MAX_SESSION_CLAIM_BATCH]);
+                }
+                const records = await prepareKafkaFences(options.pool, MAX_SESSION_CLAIM_BATCH, refresh);
                 const results = await Promise.allSettled(records.map((record) => options.kafka.publish(record)));
                 for (const result of results) if (result.status === "rejected") throw result.reason;
             }
@@ -59,10 +51,10 @@ export function startFencePublisher(options: {
             });
             const close = () => { void client.end().catch(() => {}); };
             abort.signal.addEventListener("abort", close, { once: true });
-            client.on("notification", ({ channel }) => request(channel === pendingChannel));
+            client.on("notification", () => request(false));
             try {
                 await client.connect();
-                await client.query("LISTEN " + pendingChannel + "; LISTEN " + SESSION_WAKE_CHANNEL);
+                await client.query("LISTEN " + SESSION_WAKE_CHANNEL);
                 request(true);
                 if (!abort.signal.aborted) await disconnected;
             } catch (error) {

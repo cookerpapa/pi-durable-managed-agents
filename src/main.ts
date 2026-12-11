@@ -71,14 +71,7 @@ if (mode === "projector") {
     onShutdown(() => scheduler.close());
 } else if (mode === "fences") {
     await migratePostgres(pool);
-    const { registerTurnLeaseExpiry, startFencePublisher } = await import("./fence-publisher.ts");
-    const cronPool = process.env.PMA_CRON_DATABASE_URL
-        ? new Pool({ connectionString: process.env.PMA_CRON_DATABASE_URL, connectionTimeoutMillis: 3000 }) : pool;
-    try {
-        await registerTurnLeaseExpiry(pool, cronPool);
-    } finally {
-        if (cronPool !== pool) await cronPool.end();
-    }
+    const { startFencePublisher } = await import("./fence-publisher.ts");
     const { connectKafkaWriter } = await import("./kafka-writer.ts");
     const kafka = await connectKafkaWriter(required("PMA_KAFKA_BROKERS"), required("PMA_KAFKA_TOPIC"), (error) => {
         console.error(error.message);

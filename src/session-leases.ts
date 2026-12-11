@@ -50,7 +50,7 @@ export const kafkaLeaseProjection = (topicParameter: string) => `
     LEFT JOIN pi_durable.projection_offsets p ON p.topic=${topicParameter} AND p.partition=l.kafka_partition
 `;
 
-// Only bootstrap unowned Sessions here. Expired owners are handled by the PG job.
+// Reserve the initial fence here and load any durable pending fences.
 export async function prepareKafkaFences(pool: Pool, limit: number, retryPending = true): Promise<SessionRecord[]> {
     return inTransaction(pool, "write", async (client) => {
         const reserved = await client.query<{ session_id: string; epoch: string }>(`

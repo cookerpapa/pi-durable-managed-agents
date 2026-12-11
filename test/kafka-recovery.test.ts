@@ -16,7 +16,7 @@ import { migratePostgres } from "../src/postgres.ts";
 import { PlatformMailbox } from "../src/platform-mailbox.ts";
 import { PlatformTurns } from "../src/platform-turns.ts";
 import { startSessionWorker } from "../src/session-worker.ts";
-import { registerTurnLeaseExpiry, startFencePublisher } from "../src/fence-publisher.ts";
+import { startFencePublisher } from "../src/fence-publisher.ts";
 import { prepareKafkaFences, SessionLeases, type SessionLease } from "../src/session-leases.ts";
 import { startWakeScheduler } from "../src/wake-scheduler.ts";
 import { Type } from "typebox";
@@ -498,27 +498,30 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         expect(await leases.renew(first)).toBe(true);
 
         await expired();
-        const cronUrl = process.env.PMA_TEST_CRON_DATABASE_URL;
-        if (cronUrl) {
-            const cron = new Pool({ connectionString: cronUrl });
-            try {
-                const job = await registerTurnLeaseExpiry(pool, cron);
-                try {
-                    expect(await registerTurnLeaseExpiry(pool, cron)).toBe(job);
-                    await expect.poll(reservation, { timeout: 4000 }).toBe(true);
-                } finally {
-                    await cron.query("SELECT cron.unschedule($1::bigint)", [job]);
-                }
-            } finally {
-                await cron.end();
-            }
-        } else {
-            await checkExpiry();
+        const recovery = { kind: "fence", sessionId, epoch: "2" } as const;
+        const unavailable = new Error("Kafka unavailable");
+        const failedPublish = vi.fn(async () => { throw unavailable; });
+        const onError = vi.fn();
+        const firstPublisher = startFencePublisher({
+            pool, databaseUrl: databaseUrl!, kafka: { publish: failedPublish }, onError,
+        });
+        try {
+            await expect.poll(() => onError.mock.calls).toContainEqual([unavailable]);
+            expect(failedPublish).toHaveBeenCalledWith(recovery);
             expect(await reservation()).toBe(true);
+            expect(await turnState()).toBe("running");
+            expect(await leases.claimNext()).toBeUndefined();
+        } finally {
+            await firstPublisher.close();
         }
-        const recovery = await reserve("2");
-        expect(await turnState()).toBe("running");
-        expect(await leases.claimNext()).toBeUndefined();
+
+        const publish = vi.fn(async () => ({ partition: 0, offset: 1n }));
+        const replacementPublisher = startFencePublisher({ pool, databaseUrl: databaseUrl!, kafka: { publish } });
+        try {
+            await expect.poll(() => publish.mock.calls).toContainEqual([recovery]);
+        } finally {
+            await replacementPublisher.close();
+        }
         await projector.apply([{ offset: 1n, record: recovery }]);
         expect(await turnState()).toBe("queued");
         const recovered = (await leases.claimNext())!;
