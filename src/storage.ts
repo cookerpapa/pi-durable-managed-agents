@@ -74,7 +74,7 @@ function readSequence(value: string): Seq {
 const parseJson = <T>(value: string): T => JSON.parse(value) as T;
 const encodeJson = (value: unknown): string => JSON.stringify(value) as string;
 // Encoding identities as JSON keeps embedded NULs and lone UTF-16 surrogates lossless in PostgreSQL text.
-const encodeIndexedString = (value: string): string => JSON.stringify(value);
+export const encodeIndexedString = (value: string): string => JSON.stringify(value);
 
 const cursorId = <I extends Id<string>>(cursor: Cursor | undefined): I | undefined => {
 	const after = cursor?.after;
@@ -120,7 +120,7 @@ const isAliveAt = (record: DocumentRecord, at: DocumentPoint): boolean => {
 	return record.createdAt <= at && (record.retiredAt === undefined || at < record.retiredAt);
 };
 
-const isCurrentOnly = (record: DocumentRecord): boolean =>
+export const isCurrentOnly = (record: DocumentRecord): boolean =>
 	record.scope.kind !== "conversation" || record.history === "latest";
 
 const writeId = (write: StorageWrite): Id<string> | undefined => {

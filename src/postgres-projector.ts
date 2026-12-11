@@ -1,4 +1,5 @@
 import type { Pool } from "pg";
+import { applyNativeProjection, canBatchNativeCommit, type NativeCommit } from "./native-projection.ts";
 import { inTransaction, SessionQueries } from "./postgres.ts";
 import type { SessionRecord } from "./session-log.ts";
 import { PostgresStorage } from "./storage.ts";
@@ -52,6 +53,12 @@ export class PartitionProjection {
                 position,
             );
             if (rows[0]?.next_offset !== expected.toString()) throw new Error("Kafka projection position changed");
+            const commits: NativeCommit[] = [];
+            async function flush() {
+                if (!commits.length) return;
+                await applyNativeProjection(client, commits);
+                commits.length = 0;
+            }
             for (const { record } of batch) {
                 const db = new SessionQueries(client, record.sessionId);
                 let state = changed.get(record.sessionId);
@@ -67,6 +74,7 @@ export class PartitionProjection {
                 if (incoming < applied) continue;
                 if (record.kind === "fence") {
                     if (incoming === applied) continue;
+                    await flush();
                     const grant = await db.get<{ epoch: string }>(
                         "SELECT epoch FROM pma_platform.session_leases WHERE session_id=$1 FOR UPDATE",
                     );
@@ -82,15 +90,21 @@ export class PartitionProjection {
                 if (incoming !== applied) throw new Error("Kafka writer has no projected fence");
                 if (!state.projected_open) continue;
                 if (record.kind === "seal") {
+                    await flush();
                     await db.run("UPDATE pi_durable.sessions SET projected_open=false WHERE session_id=$1");
                     state.projected_open = false;
                     continue;
                 }
                 if (record.kind !== "commit") throw new Error("Invalid Kafka record kind");
                 if (String(record.seq) !== state.next_seq) throw new Error("Kafka native commit sequence is out of order");
-                await PostgresStorage.writeNativeBatch(db, record.writes, record.seq, record.nextId);
+                if (canBatchNativeCommit(record)) commits.push(record);
+                else {
+                    await flush();
+                    await PostgresStorage.writeNativeBatch(db, record.writes, record.seq, record.nextId);
+                }
                 state.next_seq = String(BigInt(record.seq) + 1n);
             }
+            await flush();
             await client.query(
                 "UPDATE pi_durable.projection_offsets SET next_offset=$3 WHERE topic=$1 AND partition=$2",
                 [...position, next.toString()],

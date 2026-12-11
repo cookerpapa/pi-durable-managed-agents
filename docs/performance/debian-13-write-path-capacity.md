@@ -49,3 +49,16 @@ The 5,120-loop Kafka repeat ended with 158,976 unprojected batches after the fir
 The measured gain applies to the combined design. Kafka absorbs writes while the Worker advances from producer ACK, and the Projector amortizes PostgreSQL transaction overhead across multiple Pi commits. The comparison also includes memory-backed runtime reads in the Kafka experiment and database-backed reads in the direct path. Each result reflects all of those changes together.
 
 Dedicated Kafka hosts would move broker replication and log I/O off the Worker and PostgreSQL host, reducing competition for CPU, the page cache, and the NVMe device. The production network would add a different cost to producer and replica acknowledgements. The net effect on ACK latency and sustained projection throughput requires a cross-node measurement. The 4,608-loop result is the observed low-latency capacity of the complete single-host path. The 6,144-loop Kafka-only result measures ingestion, and the higher short-run rates describe the tested workload under pressure.
+
+## Formal Projector with bulk SQL
+
+The follow-up used the production Worker storage and Projector on the same host, with eight Worker processes, 12 Kafka partitions, three Kafka replicas, and at most 12 PostgreSQL projection connections across all replicas. The Projector committed with `synchronous_commit=off`. The model and tool were simulated as above, with text streaming disabled and approximately 15 native commits per loop. The prototype measurements above persisted text progress and produced about 27 commits per loop.
+
+| Active loops | Projectors | Window | Kafka confirmed batches/s | PG projected batches/s | Kafka ACK P95 | Pending start → end |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,072 | 1 | 35 s | 10,323 | 10,322 | 5 ms | 552 → 641 |
+| 3,072 | 2 | 35 s | 10,303 | 10,302 | 5 ms | 525 → 704 |
+| 4,608 | 1 | 45 s | 15,419 | 15,361 | 8 ms | 606 → 3,196 |
+| 4,608 | 2 | 45 s | 15,458 | 15,452 | 6 ms | 566 → 858 |
+
+Before bulk SQL, one Projector applied 5,721 batches/s at 3,072 loops while Kafka confirmed 10,286 batches/s. With bulk SQL it kept pace in the same load shape. At 4,608 loops the single Projector fell slightly behind and two approximately kept pace over the measured window. All four runs drained completely and verified the native commit and tool result counts.

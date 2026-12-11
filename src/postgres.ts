@@ -73,7 +73,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             base: boolean; projection: boolean; admission: boolean; mail_admission: boolean; settlement: boolean;
-            legacy_input: boolean; document_delta: boolean;
+            legacy_input: boolean; document_delta: boolean; native_projection: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
@@ -82,6 +82,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 to_regprocedure('pma_platform.settle_on_terminal_input()') IS NOT NULL AS settlement,
                 to_regprocedure('pi_durable.append_document_delta(uuid,bigint,bigint,bigint,integer,text)')
                     IS NOT NULL AS document_delta,
+                to_regprocedure('pi_durable.apply_native_projection(jsonb)') IS NOT NULL AS native_projection,
                 EXISTS(SELECT 1 FROM pg_constraint
                     WHERE conrelid=to_regclass('pma_platform.user_or_agent_messages')
                       AND conname='user_or_agent_messages_mode_check'
@@ -99,5 +100,6 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.settlement) await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         if (!schema.projection) await client.query(await readFile(new URL("./projection.sql", import.meta.url), "utf8"));
         if (!schema.document_delta || !schema.projection) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
+        if (!schema.native_projection) await client.query(await readFile(new URL("./native-projection.sql", import.meta.url), "utf8"));
     });
 }

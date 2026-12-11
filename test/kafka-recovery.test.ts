@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type EntryId, type Seq } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId, type DocumentId, type EntryId, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { expect, it, vi } from "vitest";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
@@ -263,6 +263,68 @@ it.skipIf(!databaseUrl)("recovers the committed position after losing the COMMIT
             "SELECT projected_epoch, projected_open, next_seq FROM pi_durable.sessions WHERE session_id=$1", [sessionId],
         );
         expect(rows).toEqual([{ projected_epoch: "1", projected_open: false, next_seq: "2" }]);
+    } finally {
+        await pool.end();
+    }
+});
+
+it.skipIf(!databaseUrl)("batches native revisions without changing history or accepting a partial partition batch", async () => {
+    const pool = new Pool({ connectionString: databaseUrl });
+    const topic = "pma-batch-" + randomUUID();
+    const sessionId = randomUUID();
+    const owner = { sessionId, epoch: "1" };
+    const liveId = 2 as DocumentId;
+    const rewindableId = 3 as DocumentId;
+    const copyId = 4 as DocumentId;
+    const branch = 5 as ConversationId;
+    const history = { kind: "test.history", history: "rewindable", fork: "asOf" } as const;
+    const base = (version: number, text: string) => ({ kind: "base", version, value: { text } } as const);
+    const delta = (id: DocumentId, version: number, text: string): StorageWrite => ({
+        type: "document.change", id, content: { kind: "delta", version, ops: [["s", ["text"], text]] },
+    });
+    const commit = (seq: number, ...writes: StorageWrite[]) => ({
+        offset: BigInt(seq), record: { ...owner, kind: "commit" as const, seq: seq as Seq, nextId: 2, writes },
+    });
+    try {
+        await migratePostgres(pool);
+        await pool.query("INSERT INTO pma_platform.session_leases(session_id,epoch) VALUES($1,1)", [sessionId]);
+        const projector = new PartitionProjection(pool, topic, 0, 0n);
+        await projector.apply([{ offset: 0n, record: { ...owner, kind: "fence" } }, commit(1,
+            { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+            { type: "document.create", record: { id: liveId, kind: "test.live\u0000", scope: { kind: "session" } },
+                content: base(1, "initial") },
+            { type: "document.create", record: { ...history, id: rewindableId,
+                scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } }, content: base(1, "initial") },
+        )]);
+        const draft = commit(2, delta(liveId, 1, "first"), delta(rewindableId, 1, "first"));
+        const replace = commit(3,
+            { type: "document.change", id: liveId, content: base(2, "base") },
+            { type: "document.change", id: rewindableId, content: base(2, "base") },
+        );
+        const invalid = commit(4, delta(liveId, 1, "invalid"));
+        await expect(projector.apply([draft, replace, invalid])).rejects.toThrow("version transition requires a base");
+        expect(await projectionOffset(pool, topic, 0)).toBe(2n);
+
+        const existingId = { type: "entry", value: { id: liveId as number as EntryId,
+            conversationId: ROOT_CONVERSATION_ID, kind: "test.conflict" } } as const;
+        await expect(projector.apply([draft, replace, commit(4, existingId)])).rejects.toThrow("Conflicting native record ID");
+        expect(await projectionOffset(pool, topic, 0)).toBe(2n);
+
+        await projector.apply([draft, replace, commit(4, delta(liveId, 2, "last\u0000"), delta(rewindableId, 2, "last")),
+            commit(5, { type: "conversation", value: { id: branch } }, {
+                type: "document.copy", record: { ...history, id: copyId, scope: { kind: "conversation", conversationId: branch } },
+                source: { id: rewindableId, at: 2 as Seq },
+            }), { offset: 6n, record: { ...owner, kind: "seal" } }]);
+        expect(await projectionOffset(pool, topic, 0)).toBe(7n);
+        const { rows } = await pool.query<{ document_id: string; seq: string; content: string }>(
+            "SELECT document_id, seq, content FROM pi_durable.document_revisions WHERE session_id=$1 ORDER BY document_id,seq",
+            [sessionId],
+        );
+        expect(rows.map((row) => [Number(row.document_id), Number(row.seq)])).toEqual([
+            [2, 3], [2, 4], [3, 1], [3, 2], [3, 3], [3, 4], [4, 5],
+        ]);
+        expect(JSON.parse(rows[1].content)).toEqual([["s", ["text"], "last\u0000"]]);
+        expect(JSON.parse(rows.at(-1)!.content)).toEqual({ text: "first" });
     } finally {
         await pool.end();
     }
