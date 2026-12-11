@@ -1,0 +1,182 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Pool } from "pg";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID, UserEntry, type DocumentId, type EntryId, type StorageWrite } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
+import { migratePostgres, PostgresStorage, SessionLeaseLost } from "../src/index.ts";
+import { EntryHistoryCache } from "../src/entry-history-cache.ts";
+import { openHarness } from "./fixtures/harness.ts";
+
+registerStorageConformance({ describe, it, expect }, "native SQLite", async (use) => {
+    const storage = await openNodeSqliteStorage(":memory:");
+    try {
+        await use(storage);
+    } finally {
+        await storage.close(context);
+    }
+});
+
+const connectionString = process.env.PMA_TEST_DATABASE_URL;
+describe.skipIf(!connectionString)("PostgreSQL", () => {
+    let pool: Pool;
+
+    beforeAll(async () => {
+        pool = new Pool({ connectionString });
+        await migratePostgres(pool);
+    });
+    afterAll(() => pool?.end());
+
+    registerStorageConformance({ describe, it, expect }, "native storage contract", async (use) => {
+        const storage = await PostgresStorage.open(pool, randomUUID());
+        try {
+            await use(storage);
+        } finally {
+            await storage.close(context);
+        }
+    });
+
+    it("assigns independent IDs and commit sequences to two Sessions", async () => {
+        const left = await PostgresStorage.open(pool, randomUUID());
+        const right = await PostgresStorage.open(pool, randomUUID());
+        try {
+            const results = await Promise.all([left, right].map(async (store, index) => {
+                const id = await store.mintId<EntryId>();
+                const seq = await store.commit([
+                    { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+                    { type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "test.note", data: index } },
+                ], context);
+                return { id, seq };
+            }));
+            expect(results[0]).toEqual(results[1]);
+            expect((await left.entry(results[0].id, context))?.entry.data).toBe(0);
+            expect((await right.entry(results[1].id, context))?.entry.data).toBe(1);
+        } finally {
+            await Promise.all([left.close(context), right.close(context)]);
+        }
+    });
+
+    it("reuses committed bodies on reopen while preserving reset and Fork visibility", async () => {
+        const sessionId = randomUUID();
+        const cache = new EntryHistoryCache(512 * 1024);
+        const first = await openHarness(await PostgresStorage.open(pool, sessionId, undefined, cache));
+        const a = "Inherited " + "a".repeat(20_000);
+        let childId: Parameters<typeof first.harness.conversation>[0];
+        try {
+            const entries = await first.root.commit(async (tx) => {
+                const written = [];
+                for (const content of [a, "Before branch", "Beyond branch"]) {
+                    written.push(await tx.appendEntry(UserEntry, first.root.id, {
+                        model: [{ role: "user", content, timestamp: 1 }],
+                    }));
+                }
+                return written;
+            }, context);
+            const child = await first.root.fork(entries[1].id, { ownership: { kind: "ownerless" } }, context);
+            childId = child.id;
+            await child.commit((tx) => tx.appendEntry(UserEntry, child.id, {
+                model: [{ role: "user", content: "Child only", timestamp: 2 }],
+            }), context);
+            await first.root.reset("New root", context);
+        } finally {
+            await first.harness.close(context);
+        }
+        cache.keep(sessionId);
+
+        async function read(reuse?: EntryHistoryCache) {
+            const { harness, root } = await openHarness(await PostgresStorage.open(pool, sessionId, undefined, reuse));
+            try {
+                const child = (await harness.conversation(childId, context))!;
+                return [(await root.context(context)).messages, (await child.context(context)).messages];
+            } finally {
+                await harness.close(context);
+            }
+        }
+
+        const cold = await read();
+        cache.begin(sessionId);
+        expect(await read(cache)).toEqual(cold);
+        expect(cold.map((messages) => messages.map((message) => message.content))).toEqual([
+            ["New root"], [a, "Before branch", "Child only"],
+        ]);
+        expect(cache.stats.savedBytes).toBeGreaterThan(Buffer.byteLength(a));
+    });
+
+    it("rejects a stale writer and rolls back a failed batch without consuming a sequence", async () => {
+        const sessionId = randomUUID();
+        const first = await PostgresStorage.open(pool, sessionId);
+        const stale = await PostgresStorage.open(pool, sessionId);
+        try {
+            await first.commit([{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], context);
+            await expect(stale.commit([], context)).rejects.toThrow("advanced this Session");
+            const id = await first.mintId<EntryId>();
+            const entry = { type: "entry" as const, value: {
+                id, conversationId: ROOT_CONVERSATION_ID, kind: "test.note",
+            } };
+            // A fork-copy failure is discovered after entry writes inside the transaction.
+            const invalid = { type: "document.copy" as const, record: {
+                id: await first.mintId<import("@earendil-works/pi-durable").DocumentId>(),
+                scope: { kind: "conversation" as const, conversationId: ROOT_CONVERSATION_ID },
+                kind: "test.doc", history: "rewindable" as const, fork: "asOf" as const,
+            } };
+            await expect(first.commit([entry, {
+                ...invalid,
+                source: {
+                    id: await first.mintId<import("@earendil-works/pi-durable").DocumentId>(),
+                    at: "current",
+                },
+            }], context)).rejects.toThrow("Document copy");
+            expect(await first.entry(id, context)).toBeUndefined();
+            expect(await first.commit([entry], context)).toBe(2);
+        } finally {
+            await Promise.all([first.close(context), stale.close(context)]);
+        }
+    });
+
+    it("commits a single document delta with the same sequence and lease checks as a mixed batch", async () => {
+        const sessionId = randomUUID();
+        const first = await PostgresStorage.open(pool, sessionId);
+        try {
+            const id = await first.mintId<DocumentId>();
+            await first.commit([{
+                type: "document.create",
+                record: { id, scope: { kind: "session" }, kind: "test.live" },
+                content: { kind: "base", version: 1, value: { text: "" } },
+            }], context);
+
+            const stale = await PostgresStorage.open(pool, sessionId);
+            const delta: StorageWrite = {
+                type: "document.change", id,
+                content: { kind: "delta", version: 1, ops: [["s", ["text"], "draft"]] },
+            };
+            try {
+                await expect(first.commit([{
+                    ...delta, content: { ...delta.content, version: 2 },
+                }], context)).rejects.toThrow("version transition requires a base");
+                expect(await first.commit([delta], context)).toBe(2);
+                await expect(stale.commit([delta], context)).rejects.toThrow("advanced this Session");
+            } finally {
+                await stale.close(context);
+            }
+
+            await pool.query(`
+                UPDATE pma_platform.session_leases SET epoch=1, lease_until=clock_timestamp() + interval '30 seconds'
+                WHERE session_id=$1
+            `, [sessionId]);
+            await expect(first.commit([delta], context)).rejects.toBeInstanceOf(SessionLeaseLost);
+
+            const successor = await PostgresStorage.open(pool, sessionId, { sessionId, epoch: "1" });
+            try {
+                expect(await successor.document(id, "current", context)).toMatchObject({
+                    value: { text: "draft" }, deltasSinceBase: 1,
+                });
+                expect(await successor.commit([delta], context)).toBe(3);
+            } finally {
+                await successor.close(context);
+            }
+        } finally {
+            await first.close(context);
+        }
+    });
+});

@@ -1,0 +1,128 @@
+# Pi Durable managed agents
+
+This prototype runs Pi Durable 1.0.0 with a direct PostgreSQL implementation of its public `Storage` interface. The PostgreSQL schema follows Pi's SQLite model. Entries are appended, task and submission records hold their latest values, and documents retain bases and deltas according to Pi's document policy. A fork keeps its parent's entry IDs and cutoff.
+
+## Open a Session
+
+Use Node.js 22.19 or later and an existing PostgreSQL database. Use a persistent UUID for each physical Pi Session.
+
+```ts
+import { Pool } from "pg";
+import { Harness } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { migratePostgres, PostgresStorage } from "./src/index.ts";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+await migratePostgres(pool);
+const storage = await PostgresStorage.open(pool, sessionId);
+const harness = await Harness.open(storage, { models, registry }, context);
+harness.resume();
+```
+
+Supply the model collection and tool registry when opening the Harness, including after a restart. Call `harness.close(context)` before ending the application-owned connection pool.
+
+Each commit locks its Session metadata row and updates Pi's records and numbering in one synchronous transaction. The adapter expects one driving Harness per Session. If a different storage handle advances the sequence, the older handle must reopen before making another write. Different Sessions can commit concurrently.
+
+When a commit contains just one document delta, the adapter calls a PostgreSQL function to validate the document, append the revision and advance the Session counters in one round trip after acquiring the lease lock.
+
+The Worker streams text and thinking to Pi and forwards tool calls with the successful final model response. Pi then persists and validates the complete calls through its native tool path.
+
+## Subagents
+
+Install `createSubagentExtension(storage)` on the Harness registry before opening it. The tool takes a task and a context mode.
+
+- `branch` forks the parent Conversation at the cutoff of the model request that produced the call. The tool saves that cutoff in the generation Task's native memo before the tool round starts.
+- `fresh` creates a child with its own empty transcript and the parent's agent configuration.
+
+The child belongs to the invoking Pi tool Task. Its instructions identify the latest user message as its own assignment and the inherited transcript as background. The tool waits for the child's answer and returns its text. Pi can recover the same child and its original submission by the owner Task and request ID. Children that inherit the extension can delegate again.
+
+The same extension registers `send_message`. It accepts a target Conversation ID in the same Pi Session or `"parent"` for a task-owned child, a message, and either `"steer"` or `"followUp"`. The subagent result includes the child's Conversation ID.
+
+```json
+{"target":"parent","mode":"steer","message":"The tests passed."}
+```
+
+`send_message` uses native Pi submission for a task-owned recipient. An idle child can start working, and a busy child can adopt a steer at a tool boundary or a follow-up after the current answer. A Worker routes a message to a platform-managed Conversation through the platform mailbox and returns its message ID. Both paths derive the request ID from the sending Tool Task so retries reuse the original delivery.
+
+## Platform mailbox
+
+Use `PlatformMailbox.accept()` at the platform ingress. PostgreSQL acknowledges the message before any Worker needs to open the Session. Use the reserved root Conversation ID for a cold root session. A scheduled producer uses `source: "schedule"`, the plan ID as `senderId`, and the scheduled occurrence as `requestKey`.
+
+```ts
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { PlatformMailbox, PlatformTurns, SessionWakeNotifier } from "./src/index.ts";
+
+// Create once in the API process and share across requests.
+const wake = new SessionWakeNotifier(pool.options);
+const mail = new PlatformMailbox(pool, wake);
+const target = { sessionId, conversationId: ROOT_CONVERSATION_ID };
+await new PlatformTurns(pool, wake).configure(target, {
+    model: { provider, modelId },
+    workspace: { workspaceId, sandboxType, cwd },
+});
+const accepted = await mail.accept(target, {
+    source: "user", senderId: userId, requestKey, mode: "followUp", content: "Check the new result",
+});
+```
+
+User, Agent, and schedule mail choose `steer` or `followUp`. The choice is stored when the mail arrives.
+
+Admission normally uses one PostgreSQL function call with synchronous commit. An idle Conversation commits the first eligible mail as the opener with a queued Turn and frozen model and Workspace. An opening receipt includes `turnId`. A Turn is the unit a Worker claims for scheduling. Pending mail can be edited until selected as the opener. The Worker passes the Turn's frozen model and working directory to Pi.
+
+The delivery extension offers a steer in `afterTools` and a follow-up in `onYield`, one platform message per boundary. The Worker checks an in-memory hint before opening a PostgreSQL mailbox transaction for steer. It loads existing steers when it claims Sessions and repairs missed hints in batches. Pi can finish an answer and start a follow-up in one commit under the same Turn. Changes to desired settings apply at the next Turn admission. See [the steer delivery decision](docs/adr/0003-owner-steer-hints.md).
+
+Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID, whether it is pinned as the active opener, and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.
+
+## Scheduler and Worker
+
+Run one wake scheduler and any number of Worker replicas. A shared notifier merges wake requests for 25 ms per sender process and publishes them on a separate PostgreSQL connection. Close it with `await wake.close()` on API shutdown. A committed queued Turn can wake an available Worker. Steer hints go to the current owner. The scheduler also checks PostgreSQL once a second for reconciliation. The selected Worker claims a Turn and the physical Session lease in one transaction.
+
+A deferred trigger checks the Turn when a placed Pi input becomes `done` or `unanswered`. If the native run has ended, the same transaction settles the Turn and opens a successor for any waiting mail. A successor can wake a Worker after commit. The scheduler's periodic reconciliation calls the same settlement function to pick up remaining cases.
+
+Build the Worker image with `docker build -t pma-session-worker .`. The image starts a Worker by default. Pass `scheduler` as the container argument to start the wake scheduler with the same image. The scheduler initializes the PostgreSQL schema on startup. Both roles use `PMA_DATABASE_URL` and a mounted `PMA_WORKER_SECRET_FILE`.
+
+The scheduler listens at `PMA_SCHEDULER_HOST` and `PMA_SCHEDULER_PORT`, defaulting to `127.0.0.1:8318`. For separate containers, bind it on the private network. Set the Worker’s `PMA_SCHEDULER_URL` to its `/worker` WebSocket address, and configure `PMA_PROXY_BASE_URL`, `PMA_PROXY_API_KEY_FILE` and `PMA_MODEL_ID` for the model provider. The Worker defaults to four Harness slots and thirty seconds each for `PMA_LEASE_SECONDS` and `PMA_DRAIN_SECONDS`.
+
+Each wake can claim up to `PMA_WORKER_CLAIM_BATCH` Sessions, eight by default, bounded by the Worker's free Harness slots. Each Session still gets its own lease and epoch. The Worker reports the claimed Sessions and its new available capacity after each claim.
+
+Workers retain recently read and committed Entry bodies in a 64 MiB memory cache. PostgreSQL still selects the visible Entry IDs and their commit sequence, including Fork cutoffs and compaction boundaries. A Worker that releases a settled Session can advertise its cached history for five minutes. The scheduler prefers that Worker when it has a free slot, and its claim tries the named Session before filling the rest of the batch.
+
+On shutdown the Worker stops offering new slots and continues renewing leases during drain. If the drain deadline arrives, it stops the local Harness and makes the unfinished Session eligible for recovery. Workers automatically reconnect to a restarted wake scheduler; active leases continue while the management connection is down.
+
+## Native user mailbox
+
+The host opens the writable Harness and authorizes the user and Conversation. Create a mailbox with that Harness, its storage, and the authenticated user's ID.
+
+```ts
+import { createUserMailbox } from "./src/index.ts";
+
+const mailbox = createUserMailbox({ harness, storage, conversation, userId });
+const submission = await mailbox.submit({ requestId, mode: "steer", content: "Check the new result" }, context);
+const queued = await mailbox.pending(context);
+```
+
+Reuse a request ID when retrying the same submission and use a fresh one to send a withdrawn draft again. `pending()` returns the user's queued items in inbox order. Use `move({ id, relativeTo, position }, context)` to place an item before or after another of that user's queued inputs, and `changeMode(id, mode, context)` to switch a waiting input between `steer` and `followUp`. Both changes update the native Inbox inside a Conversation commit. `withdraw(id, context)` uses Pi's native abort and returns the draft on success. An input that Pi has placed is part of the conversation history.
+
+This lower-level interface is available for inputs that already belong to an open, writable Harness. Platform-facing user admission uses the platform mailbox above.
+
+## Verification
+
+```sh
+npm ci
+npm run typecheck
+PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db npm test
+```
+
+Use a disposable database for testing. The suite creates the `pi_durable` and `pma_platform` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, opening-mail admission, frozen configuration across follow-ups, lease races and takeover with separate Worker processes.
+
+The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the child's answer reaches the parent as a tool result. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
+
+```sh
+PMA_PROXY_BASE_URL=http://127.0.0.1:8317/v1 \
+PMA_PROXY_API_KEY_FILE=/path/to/local-proxy-key \
+PMA_MODEL_ID=gpt-5.6-luna \
+PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db \
+npm run test:subagent:live
+```
+
+The storage implementation is adapted from [Pi Durable 1.0.0's SQLite backend](https://github.com/earendil-works/pi/blob/a13d35a742c6ef8462812a28fbe1d8c8b7431c32/packages/durable/src/storage/sqlite/storage.ts). The upstream MIT notice is in [LICENSE-PI-DURABLE](LICENSE-PI-DURABLE).

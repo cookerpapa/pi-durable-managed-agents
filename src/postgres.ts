@@ -1,0 +1,98 @@
+import { readFile } from "node:fs/promises";
+import type { Pool, PoolClient } from "pg";
+
+export type SqlValue = string | number | boolean | null | readonly number[];
+
+/** All storage queries bind the physical Pi Session as their first parameter. */
+export class SessionQueries {
+    private readonly connection: Pool | PoolClient;
+    private readonly sessionId: string;
+
+    constructor(connection: Pool | PoolClient, sessionId: string) {
+        this.connection = connection;
+        this.sessionId = sessionId;
+    }
+
+    async all<T extends object>(sql: string, ...values: SqlValue[]): Promise<T[]> {
+        return (await this.connection.query<T>(sql, [this.sessionId, ...values])).rows;
+    }
+
+    async get<T extends object>(sql: string, ...values: SqlValue[]): Promise<T | undefined> {
+        return (await this.all<T>(sql, ...values))[0];
+    }
+
+    async run(sql: string, ...values: SqlValue[]): Promise<void> {
+        await this.all(sql, ...values);
+    }
+}
+
+export async function inTransaction<T>(
+    pool: Pool,
+    mode: "write" | "snapshot",
+    work: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+    const client = await pool.connect();
+    let discard = false;
+    try {
+        try {
+            await client.query(mode === "snapshot" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+        } catch (error) {
+            discard = true;
+            throw error;
+        }
+        let result: T;
+        try {
+            if (mode === "write") await client.query("SET LOCAL synchronous_commit = on");
+            result = await work(client);
+        } catch (error) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                discard = true;
+                throw new AggregateError([error, rollbackError], "PostgreSQL rollback failed");
+            }
+            throw error;
+        }
+        try {
+            await client.query("COMMIT");
+        } catch (error) {
+            discard = true;
+            throw new Error("PostgreSQL commit outcome is uncertain", { cause: error });
+        }
+        return result;
+    } finally {
+        client.release(discard);
+    }
+}
+
+export async function migratePostgres(pool: Pool): Promise<void> {
+    await inTransaction(pool, "write", async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
+        const { rows: [schema] } = await client.query<{
+            base: boolean; admission: boolean; mail_admission: boolean; settlement: boolean;
+            legacy_input: boolean; document_delta: boolean;
+        }>(`
+            SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
+                to_regprocedure('pma_platform.open_next_turns(uuid[],bigint[])') IS NOT NULL AS admission,
+                to_regprocedure('pma_platform.accept_mail(uuid,bigint,text,text,text,text,text,uuid,bigint,boolean)') IS NOT NULL AS mail_admission,
+                to_regprocedure('pma_platform.settle_on_terminal_input()') IS NOT NULL AS settlement,
+                to_regprocedure('pi_durable.append_document_delta(uuid,bigint,bigint,bigint,integer,text)')
+                    IS NOT NULL AS document_delta,
+                EXISTS(SELECT 1 FROM pg_constraint
+                    WHERE conrelid=to_regclass('pma_platform.user_or_agent_messages')
+                      AND conname='user_or_agent_messages_mode_check'
+                      AND strpos(pg_get_constraintdef(oid), '''input''')>0) AS legacy_input
+        `);
+        if (!schema.base) await client.query(await readFile(new URL("./schema.sql", import.meta.url), "utf8"));
+        if (schema.legacy_input) await client.query(`
+            ALTER TABLE pma_platform.user_or_agent_messages DROP CONSTRAINT user_or_agent_messages_mode_check;
+            UPDATE pma_platform.user_or_agent_messages SET mode='followUp' WHERE mode='input';
+            ALTER TABLE pma_platform.user_or_agent_messages ADD CONSTRAINT user_or_agent_messages_mode_check
+                CHECK(mode IN ('steer','followUp'));
+        `);
+        if (!schema.admission) await client.query(await readFile(new URL("./turn-admission.sql", import.meta.url), "utf8"));
+        if (!schema.mail_admission) await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
+        if (!schema.settlement) await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
+        if (!schema.document_delta) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
+    });
+}
