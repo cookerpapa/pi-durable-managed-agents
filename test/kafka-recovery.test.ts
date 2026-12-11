@@ -1,0 +1,269 @@
+import { execFile, fork, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { KafkaJS } from "@confluentinc/kafka-javascript";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type EntryId, type Seq } from "@earendil-works/pi-durable";
+import { Pool } from "pg";
+import { expect, it, vi } from "vitest";
+import { KafkaSessionStorage } from "../src/kafka-storage.ts";
+import { connectKafkaWriter, waitForProjection } from "../src/kafka-writer.ts";
+import { PartitionProjection, projectionOffset } from "../src/postgres-projector.ts";
+import { migratePostgres } from "../src/postgres.ts";
+import { PlatformMailbox } from "../src/platform-mailbox.ts";
+import { PlatformTurns } from "../src/platform-turns.ts";
+import { startSessionWorker } from "../src/session-worker.ts";
+import { startWakeScheduler } from "../src/wake-scheduler.ts";
+import { Type } from "typebox";
+import { context, openHarness } from "./fixtures/harness.ts";
+
+const databaseUrl = process.env.PMA_TEST_DATABASE_URL;
+const brokers = process.env.PMA_TEST_KAFKA_BROKERS;
+const crashPostgres = process.env.PMA_TEST_RESTART_POSTGRES;
+
+it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Projector and PostgreSQL, preserving its writer boundary", async () => {
+    const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 1500 });
+    pool.on("error", () => {});
+    const topic = "pma-recovery-" + randomUUID();
+    const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: brokers!.split(",") } });
+    const admin = kafka.admin();
+    await admin.connect();
+    await admin.createTopics({
+        topics: [{ topic, numPartitions: 3, replicationFactor: 3,
+            configEntries: [{ name: "min.insync.replicas", value: "2" }] }],
+    });
+    const writer = await connectKafkaWriter(brokers!, topic);
+    const deadline = AbortSignal.timeout(65_000);
+    let projector: ChildProcess | undefined;
+    let logs = "";
+    function startProjector() {
+        projector = fork(new URL("../src/main.ts", import.meta.url), ["projector"], {
+            execArgv: [],
+            env: { ...process.env, PMA_DATABASE_URL: databaseUrl, PMA_KAFKA_BROKERS: brokers, PMA_KAFKA_TOPIC: topic },
+            stdio: ["ignore", "ignore", "pipe", "ipc"],
+        });
+        projector.stderr!.on("data", (data: Buffer) => { logs += data.toString(); });
+    }
+    async function stopProjector() {
+        if (!projector || projector.exitCode !== null || projector.signalCode !== null) return;
+        const exited = once(projector, "exit");
+        projector.kill("SIGKILL");
+        await exited;
+    }
+    const sessionId = randomUUID();
+    async function epoch(value: string) {
+        await pool.query(
+            `INSERT INTO pma_platform.session_leases (session_id,epoch,lease_until) VALUES ($1,$2,clock_timestamp()+interval '1 hour')
+             ON CONFLICT (session_id) DO UPDATE SET epoch=$2`, [sessionId, value],
+        );
+        return { sessionId, epoch: value };
+    }
+    async function snapshot() {
+        const { rows: [state] } = await pool.query(
+            `SELECT projected_epoch, projected_open, next_seq, next_id,
+                (SELECT jsonb_agg(e.record::jsonb ORDER BY e.id) FROM pi_durable.entries e WHERE e.session_id=$1) AS entries,
+                (SELECT jsonb_agg(t.record::jsonb ORDER BY t.id) FROM pi_durable.tasks t WHERE t.session_id=$1) AS tasks,
+                (SELECT jsonb_agg(s.record::jsonb ORDER BY s.id) FROM pi_durable.submissions s WHERE s.session_id=$1) AS submissions,
+                (SELECT jsonb_agg(d.record::jsonb ORDER BY d.id) FROM pi_durable.documents d WHERE d.session_id=$1) AS documents,
+                (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.document_id,r.seq)
+                    FROM pi_durable.document_revisions r WHERE r.session_id=$1) AS revisions
+             FROM pi_durable.sessions WHERE session_id=$1`, [sessionId],
+        );
+        return state;
+    }
+
+    try {
+        await migratePostgres(pool);
+        const a = await epoch("1");
+        startProjector();
+        const storage = await KafkaSessionStorage.open(pool, writer, a, deadline);
+        let executions = 0;
+        const first = await openHarness(storage, { execute: async () => { executions++; return "RECOVERED_TOOL_RESULT"; } });
+        try {
+            await storage.waitUntilProjected(deadline);
+            const stored = await snapshot();
+            await stopProjector();
+            first.faux.setResponses([
+                fauxAssistantMessage(fauxToolCall("echo", { text: "test" }), { stopReason: "toolUse" }),
+                fauxAssistantMessage("Final answer"),
+            ]);
+            await first.root.submit({ type: "input", content: "test input" }, context);
+            await first.root.waitForIdle(context);
+            expect(executions).toBe(1);
+            expect(await snapshot()).toEqual(stored);
+            // Control can issue epoch 2 while historical epoch 1 records still await projection.
+            const b = await epoch("2");
+            startProjector();
+            await storage.waitUntilProjected(deadline);
+            const accepted = await snapshot();
+            expect(JSON.stringify(accepted.entries)).toContain("RECOVERED_TOOL_RESULT");
+            expect(accepted.projected_epoch).toBe("1");
+            await first.harness.close(context);
+
+            const replacement = await KafkaSessionStorage.open(pool, writer, b, deadline);
+            const reopened = await openHarness(replacement);
+            expect(JSON.stringify(await reopened.root.context(context))).toContain("Final answer");
+            await replacement.waitUntilProjected(deadline);
+            const fenced = await snapshot();
+            const stale = await writer.publish({
+                kind: "commit", ...a, seq: Number(fenced.next_seq) as Seq, nextId: Number(fenced.next_id), writes: [],
+            });
+            await waitForProjection(pool, topic, stale, deadline);
+            expect(await snapshot()).toEqual(fenced);
+            const tailStart = await projectionOffset(pool, topic, stale.partition);
+
+            if (crashPostgres) {
+                // The synchronous control commit flushes the prefix before the test's asynchronous tail.
+                await pool.query("UPDATE pma_platform.session_leases SET epoch=epoch WHERE session_id=$1", [sessionId]);
+                const tailId = Number(fenced.next_id) as EntryId;
+                await writer.publish({
+                    kind: "commit", ...b, seq: Number(fenced.next_seq) as Seq, nextId: tailId + 1,
+                    writes: [{ type: "entry", value: { id: tailId, conversationId: ROOT_CONVERSATION_ID,
+                        kind: "test.replayed", data: "ASYNC_TAIL" } }],
+                });
+                const seal = await writer.publish({ kind: "seal", ...b });
+                await waitForProjection(pool, topic, seal, deadline);
+                const afterSeal = await snapshot();
+                expect(afterSeal.projected_open).toBe(false);
+                expect(JSON.stringify(afterSeal.entries)).toContain("ASYNC_TAIL");
+                const child = projector!;
+                child.kill("SIGSTOP");
+                try {
+                    await promisify(execFile)(crashPostgres, []);
+                    expect(await snapshot()).toEqual(fenced);
+                    expect(await projectionOffset(pool, topic, seal.partition)).toBe(tailStart);
+                } finally {
+                    child.kill("SIGCONT");
+                }
+                await waitForProjection(pool, topic, seal, deadline);
+                expect(child.exitCode).toBeNull();
+                expect(await snapshot()).toEqual(afterSeal);
+                await writer.publish({ kind: "fence", ...b });
+                const late = await writer.publish({
+                    kind: "commit", ...b, seq: Number(afterSeal.next_seq) as Seq, nextId: Number(afterSeal.next_id), writes: [],
+                });
+                await waitForProjection(pool, topic, late, deadline);
+                expect(await snapshot()).toEqual(afterSeal);
+            }
+            await reopened.harness.close(context);
+            expect(executions).toBe(1);
+            await runManagedTurn(pool, writer, deadline);
+        } finally {
+            if (!deadline.aborted) await first.harness.close(context);
+        }
+    } catch (cause) {
+        throw new Error("Kafka recovery failed" + (logs ? "\n" + logs : ""), { cause });
+    } finally {
+        await stopProjector();
+        await writer.disconnect();
+        await admin.deleteTopics({ topics: [topic] });
+        await admin.disconnect();
+        await pool.end();
+    }
+}, 75_000);
+
+async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, signal: AbortSignal) {
+    const secret = randomUUID();
+    const scheduler = await startWakeScheduler({
+        databaseUrl: databaseUrl!, secret, host: "127.0.0.1", port: 0, pollMs: 50,
+    });
+    const faux = fauxProvider({ api: "pma-control-test", provider: "pma-test", tokensPerSecond: 100_000 });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const model = faux.getModel();
+    faux.setResponses([
+        fauxAssistantMessage(fauxToolCall("echo", { text: "test" }), { stopReason: "toolUse" }),
+        fauxAssistantMessage("MANAGED_FINAL"),
+    ]);
+    let executions = 0;
+    const worker = startSessionWorker({
+        pool, kafka: writer, models, agent: { model: { provider: model.provider, modelId: model.id } },
+        schedulerUrl: "ws://127.0.0.1:" + scheduler.port + "/worker",
+        secret, maxSessions: 1, leaseMs: 10_000,
+        extensions: [defineExtension({
+            name: "Kafka recovery test",
+            tools: [defineTool({
+                name: "echo", description: "Echo a test value", parameters: Type.Object({ text: Type.String() }),
+                replay: "safe",
+                execute: async () => {
+                    executions++;
+                    return { content: [{ type: "text", text: "MANAGED_TOOL" }] };
+                },
+            })],
+        })],
+    });
+    try {
+        const sessionId = randomUUID();
+        const input = { sessionId, conversationId: ROOT_CONVERSATION_ID };
+        await new PlatformTurns(pool).configure(input, { model: { provider: model.provider, modelId: model.id } });
+        const mail = await new PlatformMailbox(pool).accept(input, {
+            source: "user", senderId: "test", requestKey: "managed", mode: "followUp", content: "test managed turn",
+        });
+        for (;;) {
+            signal.throwIfAborted();
+            const { rows: [state] } = await pool.query<{ state: string; mail_state: string }>(
+                `SELECT t.state,m.state AS mail_state FROM pma_platform.turns t JOIN pma_platform.user_or_agent_messages m
+                   ON m.id=t.opening_message_id WHERE t.id=$1`, [mail.turnId],
+            );
+            if (state?.state === "completed") {
+                expect(state.mail_state).toBe("handed_off");
+                break;
+            }
+            await delay(25, undefined, { signal });
+        }
+        expect(executions).toBe(1);
+        const { rows } = await pool.query("SELECT record FROM pi_durable.entries WHERE session_id=$1", [sessionId]);
+        expect(JSON.stringify(rows)).toContain("MANAGED_FINAL");
+    } finally {
+        await worker.stop(3_000);
+        await scheduler.close();
+    }
+}
+
+it.skipIf(!databaseUrl)("recovers the committed position after losing the COMMIT response", async () => {
+    const pool = new Pool({ connectionString: databaseUrl });
+    const topic = "pma-uncertain-" + randomUUID();
+    const sessionId = randomUUID();
+    try {
+        await migratePostgres(pool);
+        await pool.query("INSERT INTO pma_platform.session_leases(session_id,epoch) VALUES($1,1)", [sessionId]);
+        const a = { sessionId, epoch: "1" };
+        const connect = pool.connect.bind(pool);
+        const spy = vi.spyOn(pool, "connect");
+        spy.mockImplementationOnce((async () => {
+            const client = await connect();
+            const query = client.query;
+            client.query = new Proxy(query, {
+                apply(target, receiver, args) {
+                    const result = Reflect.apply(target, receiver, args);
+                    if (args[0] !== "COMMIT") return result;
+                    client.query = query;
+                    return Promise.resolve(result).then(() => { throw new Error("injected lost COMMIT response"); });
+                },
+            });
+            return client;
+        }) as typeof pool.connect);
+        const old = new PartitionProjection(pool, topic, 0, 0n);
+        const prefix = [
+            { offset: 0n, record: { kind: "fence" as const, ...a } },
+            { offset: 1n, record: { kind: "commit" as const, ...a, seq: 1 as Seq, nextId: 2,
+                writes: [{ type: "conversation" as const, value: { id: ROOT_CONVERSATION_ID } }] } },
+        ];
+        await expect(old.apply(prefix)).rejects.toThrow("commit outcome is uncertain");
+        spy.mockRestore();
+        expect(await projectionOffset(pool, topic, 0)).toBe(2n);
+        const replacement = new PartitionProjection(pool, topic, 0, 2n);
+        await replacement.apply([{ offset: 2n, record: { kind: "seal", ...a } }]);
+        await expect(old.apply(prefix)).rejects.toThrow("projection position changed");
+        expect(await projectionOffset(pool, topic, 0)).toBe(3n);
+        const { rows } = await pool.query(
+            "SELECT projected_epoch, projected_open, next_seq FROM pi_durable.sessions WHERE session_id=$1", [sessionId],
+        );
+        expect(rows).toEqual([{ projected_epoch: "1", projected_open: false, next_seq: "2" }]);
+    } finally {
+        await pool.end();
+    }
+});

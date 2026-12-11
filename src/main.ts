@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { Pool } from "pg";
+import type { KafkaWriter } from "./kafka-writer.ts";
 import { migratePostgres } from "./postgres.ts";
 import { startSessionWorker } from "./session-worker.ts";
 import { startWakeScheduler } from "./wake-scheduler.ts";
@@ -34,15 +35,33 @@ function onShutdown(stop: () => Promise<void>): void {
 
 const mode = process.argv[2] ?? "worker";
 const databaseUrl = required("PMA_DATABASE_URL");
-const secret = (await readFile(required("PMA_WORKER_SECRET_FILE"), "utf8")).trim();
-const pool = new Pool({ connectionString: databaseUrl });
+const workerSecret = async () => (await readFile(required("PMA_WORKER_SECRET_FILE"), "utf8")).trim();
+const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 3000, idleTimeoutMillis: mode === "projector" ? 0 : 10_000 });
+pool.on("error", (error) => console.error(error.message));
 
-if (mode === "scheduler") {
+if (mode === "projector") {
+    await migratePostgres(pool);
+    const controller = new AbortController();
+    const { runKafkaProjector } = await import("./kafka-projector.ts");
+    const running = runKafkaProjector({
+        pool,
+        brokers: required("PMA_KAFKA_BROKERS"),
+        topic: required("PMA_KAFKA_TOPIC"),
+        signal: controller.signal,
+        onError: (error) => console.error(error instanceof Error ? error.message : "Kafka projection failed"),
+    });
+    onShutdown(async () => {
+        controller.abort();
+        await running;
+        await pool.end();
+    });
+    await running;
+} else if (mode === "scheduler") {
     await migratePostgres(pool);
     await pool.end();
     const scheduler = await startWakeScheduler({
         databaseUrl,
-        secret,
+        secret: await workerSecret(),
         host: process.env.PMA_SCHEDULER_HOST ?? "127.0.0.1",
         port: positiveInteger("PMA_SCHEDULER_PORT", 8318),
         onError: (error) => console.error(error),
@@ -68,12 +87,22 @@ if (mode === "scheduler") {
             async resolve() { return { auth: { apiKey }, source: "proxy key file" }; },
         } },
     });
+    let kafka: KafkaWriter | undefined;
+    if (process.env.PMA_KAFKA_BROKERS || process.env.PMA_KAFKA_TOPIC) {
+        const { connectKafkaWriter } = await import("./kafka-writer.ts");
+        kafka = await connectKafkaWriter(required("PMA_KAFKA_BROKERS"), required("PMA_KAFKA_TOPIC"), (error) => {
+            console.error(error.message);
+            process.exitCode = 1;
+            process.kill(process.pid, "SIGTERM");
+        });
+    }
     const worker = startSessionWorker({
         pool,
         models,
+        kafka,
         agent: { model: { provider: selected.provider, modelId } },
         schedulerUrl: required("PMA_SCHEDULER_URL"),
-        secret,
+        secret: await workerSecret(),
         maxSessions: positiveInteger("PMA_WORKER_HARNESSES", 4),
         claimBatchSize: positiveInteger("PMA_WORKER_CLAIM_BATCH", 8),
         leaseMs: positiveInteger("PMA_LEASE_SECONDS", 30) * 1_000,
@@ -82,8 +111,9 @@ if (mode === "scheduler") {
     onShutdown(async () => {
         const stopped = await worker.stop(positiveInteger("PMA_DRAIN_SECONDS", 30) * 1_000);
         if (!stopped) process.exit(1);
+        await kafka?.disconnect();
         await pool.end();
     });
 } else {
-    throw new Error("Expected worker or scheduler");
+    throw new Error("Expected worker, scheduler, or projector");
 }

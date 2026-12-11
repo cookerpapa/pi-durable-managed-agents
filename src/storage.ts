@@ -237,41 +237,26 @@ export class PostgresStorage implements Storage {
 	}
 
 	private async persist(writes: readonly StorageWrite[]): Promise<Seq> {
-		const documentActions = this.prepareDocumentActions(writes);
-		const candidateNextId = this.candidateNextId(writes);
+		const candidateNextId = nativeNextId(writes, this.nextId);
 		const entries: CachedEntry[] | undefined = this.history ? [] : undefined;
 		const seq = await inTransaction(this.pool, "write", async (client) => {
 			await assertSessionWrite(client, this.sessionId, this.lease);
 			const transaction = new SessionQueries(client, this.sessionId);
 			const [only] = writes;
 			if (writes.length === 1 && only?.type === "document.change" && only.content.kind === "delta") {
-				const row = (await transaction.get<{ readonly seq: string }>(
-					"SELECT pi_durable.append_document_delta($1, $2, $3, $4, $5, $6) AS seq",
-					this.nextSeq,
-					candidateNextId,
-					only.id,
-					only.content.version,
-					encodeJson(only.content.ops),
-				))!;
-				return readSequence(row.seq);
+				await PostgresStorage.writeNativeBatch(transaction, writes, this.nextSeq, candidateNextId);
+				return this.nextSeq;
 			}
-			const metadata = await transaction.get<MetadataRow>(
-				"SELECT next_id, next_seq FROM pi_durable.sessions WHERE session_id = $1 FOR UPDATE",
+			const metadata = await transaction.get<MetadataRow & { projected_epoch: string | null }>(
+				"SELECT next_id, next_seq, projected_epoch FROM pi_durable.sessions WHERE session_id = $1 FOR UPDATE",
 			);
 			if (metadata === undefined) throw new Error("Durable Session metadata is missing");
+			if (metadata.projected_epoch !== null) throw new Error("Session writes belong to the Kafka Projector");
 			const committedSeq = readSequence(metadata.next_seq);
 			if (committedSeq !== this.nextSeq) {
 				throw new Error("A different storage instance advanced this Session; reopen before writing");
 			}
-			await this.checkGlobalIds(transaction, writes);
-			await this.checkDocumentActions(transaction, documentActions);
-			for (const write of writes) await this.applyTableWrite(transaction, write, committedSeq, entries);
-			await this.applyDocumentActions(transaction, documentActions, committedSeq);
-			await transaction.run(
-				"UPDATE pi_durable.sessions SET next_id = $2, next_seq = $3 WHERE session_id = $1",
-				String(Math.max(Number(metadata.next_id), candidateNextId)),
-				String(BigInt(committedSeq) + 1n),
-			);
+			await PostgresStorage.writeNativeBatch(transaction, writes, committedSeq, candidateNextId, entries);
 			return committedSeq;
 		});
 		this.nextSeq = (seq + 1) as Seq;
@@ -655,17 +640,31 @@ export class PostgresStorage implements Storage {
 		return row === undefined ? undefined : parseJson<ConversationRecord>(row.record);
 	}
 
-
-	private candidateNextId(writes: readonly StorageWrite[]): number {
-		let nextId = this.nextId;
-		for (const write of writes) {
-			const id = writeId(write);
-			if (id !== undefined) nextId = Math.max(nextId, id + 1);
+	static async writeNativeBatch(
+		executor: SessionQueries, writes: readonly StorageWrite[], seq: Seq, nextId: number, entries?: CachedEntry[],
+	): Promise<void> {
+		nextId = nativeNextId(writes, nextId);
+		const [only] = writes;
+		if (writes.length === 1 && only?.type === "document.change" && only.content.kind === "delta") {
+			await executor.run(
+				"SELECT pi_durable.append_document_delta($1, $2, $3, $4, $5, $6)",
+				seq, nextId, only.id, only.content.version, encodeJson(only.content.ops),
+			);
+			return;
 		}
-		return nextId;
+		const actions = this.prepareDocumentActions(writes);
+		await this.checkGlobalIds(executor, writes);
+		await this.checkDocumentActions(executor, actions);
+		for (const write of writes) await this.applyTableWrite(executor, write, seq, entries);
+		await this.applyDocumentActions(executor, actions, seq);
+		await executor.run(
+			"UPDATE pi_durable.sessions SET next_id = greatest(next_id, $2), next_seq = $3 WHERE session_id = $1",
+			String(nextId),
+			String(BigInt(seq) + 1n),
+		);
 	}
 
-	private async checkGlobalIds(executor: SessionQueries, writes: readonly StorageWrite[]): Promise<void> {
+	private static async checkGlobalIds(executor: SessionQueries, writes: readonly StorageWrite[]): Promise<void> {
 		const claimed = new Map<Id<string>, TableName>();
 		for (const write of writes) {
 			if (write.type === "document.change" || write.type === "document.retire") continue;
@@ -687,7 +686,7 @@ export class PostgresStorage implements Storage {
 		}
 	}
 
-	private prepareDocumentActions(writes: readonly StorageWrite[]): Map<DocumentId, DocumentAction> {
+	private static prepareDocumentActions(writes: readonly StorageWrite[]): Map<DocumentId, DocumentAction> {
 		const actions = new Map<DocumentId, DocumentAction>();
 		for (const write of writes) {
 			if (
@@ -734,7 +733,7 @@ export class PostgresStorage implements Storage {
 		return actions;
 	}
 
-	private async checkDocumentActions(
+	private static async checkDocumentActions(
 		executor: SessionQueries,
 		actions: ReadonlyMap<DocumentId, DocumentAction>,
 	): Promise<void> {
@@ -771,7 +770,7 @@ export class PostgresStorage implements Storage {
 		}
 	}
 
-	private async currentDocumentId(
+	private static async currentDocumentId(
 		executor: SessionQueries,
 		address: DocumentAddress | DocumentCreate | DocumentRecord,
 	): Promise<DocumentId | undefined> {
@@ -791,7 +790,7 @@ export class PostgresStorage implements Storage {
 		return id === undefined ? undefined : idFromNumber<DocumentId>(Number(id));
 	}
 
-	private async applyTableWrite(executor: SessionQueries, write: StorageWrite, seq: Seq, entries?: CachedEntry[]): Promise<void> {
+	private static async applyTableWrite(executor: SessionQueries, write: StorageWrite, seq: Seq, entries?: CachedEntry[]): Promise<void> {
 		switch (write.type) {
 			case "conversation":
 				await this.claimId(executor, write.value.id, "conversation");
@@ -855,11 +854,11 @@ export class PostgresStorage implements Storage {
 		}
 	}
 
-	private async claimId(executor: SessionQueries, id: Id<string>, table: TableName): Promise<void> {
+	private static async claimId(executor: SessionQueries, id: Id<string>, table: TableName): Promise<void> {
 		await executor.run("INSERT INTO pi_durable.record_ids (session_id, id, record_type) VALUES ($1, $2, $3) ON CONFLICT (session_id, id) DO NOTHING", id, table);
 	}
 
-	private async applyDocumentActions(
+	private static async applyDocumentActions(
 		executor: SessionQueries,
 		actions: ReadonlyMap<DocumentId, DocumentAction>,
 		seq: Seq,
@@ -950,4 +949,13 @@ export class PostgresStorage implements Storage {
 	private assertOpen(): void {
 		if (this.closed) throw new Error("PostgresStorage is closed");
 	}
+}
+
+export function nativeNextId(writes: readonly StorageWrite[], floor: number): number {
+	let nextId = floor;
+	for (const write of writes) {
+		const id = writeId(write);
+		if (id !== undefined) nextId = Math.max(nextId, id + 1);
+	}
+	return nextId;
 }

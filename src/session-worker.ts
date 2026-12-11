@@ -5,6 +5,8 @@ import type { Models } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
+import type { KafkaWriter } from "./kafka-writer.ts";
+import type { KafkaSessionStorage } from "./kafka-storage.ts";
 import { withCompleteToolCalls } from "./complete-tool-calls.ts";
 import { EntryHistoryCache } from "./entry-history-cache.ts";
 import { PlatformMailbox, platformMailRequestId } from "./platform-mailbox.ts";
@@ -25,6 +27,7 @@ type WorkerOptions = {
     claimBatchSize?: number;
     leaseMs: number;
     historyCacheBytes?: number;
+    kafka?: KafkaWriter;
     models: Models;
     agent: AgentChange;
     extensions?: readonly Extension[];
@@ -73,7 +76,7 @@ export function startSessionWorker(options: WorkerOptions) {
         throw new Error("Invalid Worker claim batch size");
     }
     if (!options.secret) throw new Error("The Worker socket requires a management secret");
-    const models = withCompleteToolCalls(options.models);
+    const models = withCompleteToolCalls(options.models, !options.kafka);
     const wake = new SessionWakeNotifier(options.pool.options, options.onError);
     const mailbox = new PlatformMailbox(options.pool, wake);
     const turns = new PlatformTurns(options.pool);
@@ -143,7 +146,12 @@ export function startSessionWorker(options: WorkerOptions) {
 
         try {
             await bootstrap;
-            const storage = await PostgresStorage.open(options.pool, lease.sessionId, lease, history);
+            let kafkaStorage: KafkaSessionStorage | undefined;
+            if (options.kafka) {
+                const { KafkaSessionStorage } = await import("./kafka-storage.ts");
+                kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, abort.signal);
+            }
+            const storage = kafkaStorage ?? await PostgresStorage.open(options.pool, lease.sessionId, lease, history);
             const registry = createRegistry();
             registry.install(createSubagentExtension(storage, async (draft) => {
                 const target = { sessionId: lease.sessionId, conversationId: draft.target };
@@ -169,15 +177,20 @@ export function startSessionWorker(options: WorkerOptions) {
             await current.root(context, { agent: { ...options.agent, model: lease.turn.model } });
 
             async function startTurn(turn: PlatformTurn): Promise<void> {
-                if (!await turns.openingReceipt(turn)) {
+                const requestId = platformMailRequestId(turn.openingMessageId);
+                const receipt = kafkaStorage
+                    ? await storage.submissionByRequest(turn.conversationId, requestId, context)
+                    : await turns.openingReceipt(turn);
+                if (!receipt) {
                     const conversation = await current.conversation(turn.conversationId, context);
                     if (!conversation) throw new Error("The Turn's Pi Conversation does not exist");
                     await conversation.configure({ model: turn.model, cwd: turn.workspace?.cwd ?? null }, context);
                     await conversation.submit({
                         type: "input", whenBusy: "reject", content: turn.openingContent,
-                        requestId: platformMailRequestId(turn.openingMessageId),
+                        requestId,
                     }, context);
                 }
+                await kafkaStorage?.waitUntilProjected(abort.signal);
                 await turns.markOpeningHandedOff(turn, lease);
             }
 

@@ -1,5 +1,4 @@
--- PostgresStorage holds the Session lease lock before calling this function.
-CREATE FUNCTION pi_durable.append_document_delta(
+CREATE OR REPLACE FUNCTION pi_durable.append_document_delta(
     target_session uuid,
     expected_seq bigint,
     candidate_next_id bigint,
@@ -12,13 +11,17 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     committed_seq bigint;
+    kafka_epoch bigint;
     retired_at_seq bigint;
     previous_version integer;
 BEGIN
-    SELECT next_seq INTO committed_seq
+    SELECT next_seq, projected_epoch INTO committed_seq, kafka_epoch
     FROM pi_durable.sessions WHERE session_id = target_session FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Durable Session metadata is missing';
+    END IF;
+    IF kafka_epoch IS NOT NULL AND current_setting('pma.projecting', true) IS DISTINCT FROM 'on' THEN
+        RAISE EXCEPTION 'Session writes belong to the Kafka Projector';
     END IF;
     IF committed_seq <> expected_seq THEN
         RAISE EXCEPTION 'A different storage instance advanced this Session; reopen before writing';

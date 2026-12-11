@@ -89,6 +89,20 @@ Workers retain recently read and committed Entry bodies in a 64 MiB memory cache
 
 On shutdown the Worker stops offering new slots and continues renewing leases during drain. If the drain deadline arrives, it stops the local Harness and makes the unfinished Session eligible for recovery. Workers automatically reconnect to a restarted wake scheduler; active leases continue while the management connection is down.
 
+## Kafka-backed Worker and Projector
+
+Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on both the Worker and Projector. Create the topic with a fixed partition count, replication factor 3, and `min.insync.replicas=2`. The Projector runs as a separate process with the same `PMA_DATABASE_URL`.
+
+```sh
+node src/main.ts projector
+```
+
+Each Worker opens one idempotent Kafka producer. A Session lease publishes an ordered fencing record before restoring the projected Pi snapshot. While active, its Harness reads this in-memory snapshot and waits for Kafka acknowledgement on each commit. Model output uses complete responses in this mode. The online Harness runs tools after ACK. The Projector materializes Pi writes, and the existing scheduler reconciles mailbox and Turn state in synchronous PG transactions.
+
+For each partition, PG commits the native rows, projected writer epoch, and next Kafka offset together with `synchronous_commit=off`. On process restart, reassignment, or uncertain database I/O, a Projector starts from the position in the recovered PG database. Retain the Kafka prefix required by that position. For recovery experiments, disable time and size expiry on the test topic.
+
+The Kafka recovery suite uses a disposable PostgreSQL instance and a three-broker Kafka test cluster. Set `PMA_TEST_DATABASE_URL` and `PMA_TEST_KAFKA_BROKERS` and run `npm test -- test/kafka-recovery.test.ts`. For the PG crash case, set `PMA_TEST_RESTART_POSTGRES` to a test-only executable that stops this isolated database in immediate mode and starts it again. The test instance needs a sufficiently delayed asynchronous WAL flush to exercise loss of the acknowledged tail.
+
 ## Native user mailbox
 
 The host opens the writable Harness and authorizes the user and Conversation. Create a mailbox with that Harness, its storage, and the authenticated user's ID.
