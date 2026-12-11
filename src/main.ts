@@ -59,15 +59,28 @@ if (mode === "projector") {
 } else if (mode === "scheduler") {
     await migratePostgres(pool);
     await pool.end();
+    let kafka: KafkaWriter | undefined;
+    if (process.env.PMA_KAFKA_BROKERS || process.env.PMA_KAFKA_TOPIC) {
+        const { connectKafkaWriter } = await import("./kafka-writer.ts");
+        kafka = await connectKafkaWriter(required("PMA_KAFKA_BROKERS"), required("PMA_KAFKA_TOPIC"), (error) => {
+            console.error(error.message);
+            process.exitCode = 1;
+            process.kill(process.pid, "SIGTERM");
+        });
+    }
     const scheduler = await startWakeScheduler({
         databaseUrl,
+        kafka,
         secret: await workerSecret(),
         host: process.env.PMA_SCHEDULER_HOST ?? "127.0.0.1",
         port: positiveInteger("PMA_SCHEDULER_PORT", 8318),
         onError: (error) => console.error(error),
     });
     console.log("Worker wake scheduler listening on port " + scheduler.port);
-    onShutdown(() => scheduler.close());
+    onShutdown(async () => {
+        await scheduler.close();
+        await kafka?.disconnect();
+    });
 } else if (mode === "worker") {
     const baseUrl = required("PMA_PROXY_BASE_URL");
     const apiKey = (await readFile(required("PMA_PROXY_API_KEY_FILE"), "utf8")).trim();

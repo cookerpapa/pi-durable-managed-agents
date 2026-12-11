@@ -77,7 +77,7 @@ Native `Submission.entry` determines whether a message has been placed in histor
 
 Run one wake scheduler and any number of Worker replicas. A shared notifier merges wake requests for 25 ms per sender process and publishes them on a separate PostgreSQL connection. Close it with `await wake.close()` on API shutdown. A committed queued Turn can wake an available Worker. Steer hints go to the current owner. The scheduler also checks PostgreSQL once a second for reconciliation. The selected Worker claims a Turn and the physical Session lease in one transaction.
 
-A deferred trigger checks the Turn when a placed Pi input becomes `done` or `unanswered`. If the native run has ended, the same transaction settles the Turn and opens a successor for any waiting mail. A successor can wake a Worker after commit. The scheduler's periodic reconciliation calls the same settlement function to pick up remaining cases.
+A deferred PostgreSQL trigger checks the committed native input state when a platform submission reaches `done` or `unanswered`. It checks the opening receipt, generation tasks, and `pi.live.run` after all writes in the transaction. An idle Turn becomes `completed`, and the same transaction can open a successor for waiting mail. The Turn states are `queued`, `running`, and `completed`. Pi's submission retains its native outcome. The scheduler reacts to the commit notification and also checks for available work periodically.
 
 Build the Worker image with `docker build -t pma-session-worker .`. The image starts a Worker by default. Pass `scheduler` as the container argument to start the wake scheduler with the same image. The scheduler initializes the PostgreSQL schema on startup. Both roles use `PMA_DATABASE_URL` and a mounted `PMA_WORKER_SECRET_FILE`.
 
@@ -91,17 +91,19 @@ On shutdown the Worker stops offering new slots and continues renewing leases du
 
 ## Kafka-backed Worker and Projector
 
-Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on both the Worker and Projector. Create the topic with a fixed partition count, replication factor 3, and `min.insync.replicas=2`. The Projector runs as a separate process with the same `PMA_DATABASE_URL`.
+Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on the scheduler, Worker, and Projector. Create the topic with a fixed partition count, replication factor 3, and `min.insync.replicas=2`. The Projector runs as a separate process with the same `PMA_DATABASE_URL`.
 
 ```sh
 node src/main.ts projector
 ```
 
-Each Worker opens one idempotent Kafka producer. A Session lease publishes an ordered fencing record before restoring the projected Pi snapshot. While active, its Harness reads this in-memory snapshot and waits for Kafka acknowledgement on each commit. The model adapter forwards streaming text and thinking and delivers tool calls with the complete response. Pi's draft checkpoints go to Kafka. The Projector keeps their first offset per active draft in PG and projects complete entries and execution state. A replacement Worker uses the retained Kafka records to restore the draft before opening the Harness. The online Harness runs tools after ACK. The scheduler reconciles mailbox and Turn state in synchronous PG transactions.
+The control side reserves and publishes the first Kafka epoch and advances it on a failed handoff. A deferred PostgreSQL trigger reacts to the projected fence, requeues the original Turn when it was running, and wakes the scheduler. Workers can claim only a Session whose fence is visible. A clean handoff records the last acknowledged Kafka position when releasing the lease. The next Worker waits for that position through the claim condition and reuses the Kafka epoch with a fresh PG lease ID.
+
+Each Worker opens one idempotent Kafka producer. While active, its Harness reads the in-memory snapshot and waits for Kafka acknowledgement on each commit. The model adapter forwards streaming text and thinking and delivers tool calls with the complete response. Pi's draft checkpoints go to Kafka. The Projector keeps their first offset per active draft in PG and projects complete entries and execution state. A replacement Worker uses the retained Kafka records to restore the draft before opening the Harness. The online Harness runs tools after ACK. Both Turn triggers run in the projection transaction when native state arrives via Kafka.
 
 For each partition, PG commits the native rows, draft references, projected writer epoch, and next Kafka offset together with `synchronous_commit=off`. The Projector applies consecutive accepted commits with bulk SQL. Document creation, copying and retirement follow the native storage path at their original positions in the same transaction. After a disconnect or a partition reassignment, the Projector rereads PG's committed position and resumes there. After a PG process crash, PostgreSQL first recovers its data from WAL, then the Projector reapplies any lost asynchronous tail from Kafka. Retain the Kafka prefix required by both partition positions and active drafts. For recovery experiments, disable time and size expiry on the test topic.
 
-Upgrade the Workers and Projectors together before enabling Kafka draft checkpoints. Restart them after the previous generation is drained so that every Worker restores Kafka drafts and every Projector uses the same projection rules.
+Drain the previous deployment, then upgrade the scheduler, Workers, and Projectors together. The scheduler and Workers must agree on the Kafka topic and lease admission rules.
 
 The Kafka recovery suite uses a disposable PostgreSQL instance and a three-broker Kafka test cluster. Set `PMA_TEST_DATABASE_URL` and `PMA_TEST_KAFKA_BROKERS` and run `npm test -- test/kafka-recovery.test.ts`. For the PG crash case, set `PMA_TEST_RESTART_POSTGRES` to a test-only executable that stops this isolated database in immediate mode and starts it again. The test instance needs a sufficiently delayed asynchronous WAL flush to exercise loss of the acknowledged tail.
 

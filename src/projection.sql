@@ -10,15 +10,3 @@ CREATE TABLE pi_durable.projection_offsets (
     next_offset bigint NOT NULL CHECK (next_offset >= 0),
     PRIMARY KEY (topic, partition)
 );
-
-CREATE OR REPLACE FUNCTION pma_platform.settle_on_terminal_input()
-RETURNS trigger
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF current_setting('pma.projecting', true) IS DISTINCT FROM 'on' THEN
-        PERFORM pma_platform.settle_idle_turn(NEW.session_id, NEW.conversation_id, false);
-    END IF;
-    RETURN NULL;
-END
-$$;

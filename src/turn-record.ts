@@ -2,7 +2,7 @@ import type { ConversationId, ModelRef, UserInput } from "@earendil-works/pi-dur
 
 export type WorkspaceChoice = { workspaceId: string; cwd: string; sandboxType: string };
 export type TurnConfiguration = { model: ModelRef; workspace?: WorkspaceChoice | null };
-export type TurnState = "queued" | "running" | "completed" | "unanswered";
+export type TurnState = "queued" | "running" | "completed";
 
 export type TurnRow = {
     id: string;

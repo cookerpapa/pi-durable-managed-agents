@@ -62,7 +62,7 @@ async function* readSessionLog(
         const bounds = await new Promise<WatermarkOffsets>((resolve, reject) => {
             consumer.queryWatermarkOffsets(topic, partition, 3000, (error, offsets) => error ? reject(error) : resolve(offsets));
         });
-        if (from < BigInt(bounds.lowOffset) || from >= before.offset || before.offset >= BigInt(bounds.highOffset)
+        if (from < BigInt(bounds.lowOffset) || from >= before.offset || before.offset > BigInt(bounds.highOffset)
             || before.offset > BigInt(Number.MAX_SAFE_INTEGER)) {
             throw new Error("Kafka draft recovery range is unavailable");
         }

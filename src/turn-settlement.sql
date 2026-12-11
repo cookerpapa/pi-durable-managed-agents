@@ -1,4 +1,4 @@
-CREATE FUNCTION pma_platform.settle_idle_turn(target_session uuid, target_conversation bigint, skip_locked boolean)
+CREATE OR REPLACE FUNCTION pma_platform.settle_idle_turn(target_session uuid, target_conversation bigint)
 RETURNS boolean
 LANGUAGE plpgsql
 AS $$
@@ -6,7 +6,7 @@ DECLARE
     work record;
     mailbox_lock bigint;
 BEGIN
-    SELECT t.id, t.opening_message_id, s.status INTO work
+    SELECT t.id, t.opening_message_id INTO work
     FROM pma_platform.turns t
     JOIN pi_durable.submissions s ON s.session_id = t.session_id
         AND s.conversation_id = t.conversation_id
@@ -37,13 +37,12 @@ BEGIN
         RETURN false;
     END IF;
 
+    PERFORM 1 FROM pma_platform.session_leases WHERE session_id = target_session FOR UPDATE;
     mailbox_lock := hashtextextended(target_session::text || ':' || target_conversation::text, 0);
-    IF skip_locked THEN
-        IF NOT pg_try_advisory_xact_lock(mailbox_lock) THEN
-            RETURN false;
-        END IF;
-    ELSE
-        PERFORM pg_advisory_xact_lock(mailbox_lock);
+    PERFORM pg_advisory_xact_lock(mailbox_lock);
+
+    IF NOT EXISTS (SELECT 1 FROM pma_platform.turns WHERE id = work.id AND state = 'running') THEN
+        RETURN false;
     END IF;
 
     UPDATE pma_platform.user_or_agent_messages m
@@ -56,31 +55,33 @@ BEGIN
       AND (m.state = 'sending' OR m.id = work.opening_message_id);
 
     UPDATE pma_platform.turns
-    SET state = CASE WHEN work.status = 'done' THEN 'completed' ELSE 'unanswered' END,
+    SET state = 'completed',
         finished_at = clock_timestamp()
     WHERE id = work.id;
 
     PERFORM 1 FROM pma_platform.open_next_turns(ARRAY[target_session], ARRAY[target_conversation]);
-    IF FOUND THEN
-        PERFORM pg_notify('pma_turn_ready', '');
-    END IF;
+    PERFORM pg_notify('pma_turn_ready', 'session:' || target_session::text);
     RETURN true;
 END
 $$;
 
-CREATE FUNCTION pma_platform.settle_on_terminal_input()
+CREATE OR REPLACE FUNCTION pma_platform.settle_on_terminal_input()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    PERFORM pma_platform.settle_idle_turn(NEW.session_id, NEW.conversation_id, false);
+    PERFORM pma_platform.settle_idle_turn(NEW.session_id, NEW.conversation_id);
     RETURN NULL;
 END
 $$;
 
+DROP TRIGGER IF EXISTS settle_on_terminal_input ON pi_durable.submissions;
 CREATE CONSTRAINT TRIGGER settle_on_terminal_input
-AFTER UPDATE OF status ON pi_durable.submissions
+AFTER INSERT OR UPDATE OF status ON pi_durable.submissions
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
-WHEN (OLD.status = 'placed' AND NEW.status IN ('done', 'unanswered') AND NEW.record::jsonb ->> 'type' = 'input')
+WHEN (NEW.status IN ('done', 'unanswered') AND NEW.request_id LIKE '"platform-mail:%'
+      AND NEW.record::jsonb ->> 'type' = 'input')
 EXECUTE FUNCTION pma_platform.settle_on_terminal_input();
+
+DROP FUNCTION IF EXISTS pma_platform.settle_idle_turn(uuid, bigint, boolean);

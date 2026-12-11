@@ -4,12 +4,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Client, Pool } from "pg";
 import { WebSocket, WebSocketServer } from "ws";
 import { HISTORY_TTL_MS } from "./entry-history-cache.ts";
+import type { KafkaWriter } from "./kafka-writer.ts";
 import { PlatformTurns } from "./platform-turns.ts";
-import { MAX_SESSION_CLAIM_BATCH } from "./session-leases.ts";
+import { MAX_SESSION_CLAIM_BATCH, prepareKafkaFences } from "./session-leases.ts";
 import { SESSION_WAKE_CHANNEL, STEER_REFRESH_FRAME } from "./session-wake-notifier.ts";
 
 const sessionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const reconciliationBatchSize = 32;
 const pollPageSize = 128;
 const defaultPollMs = 1_000;
 
@@ -21,6 +21,7 @@ export async function startWakeScheduler(options: {
     host?: string;
     port?: number;
     pollMs?: number;
+    kafka?: Pick<KafkaWriter, "topic" | "publish">;
     onError?: (error: unknown) => void;
 }) {
     if (!options.secret) throw new Error("The Worker socket requires a management secret");
@@ -38,7 +39,8 @@ export async function startWakeScheduler(options: {
     let checkRequested = false;
     let moreClaimable = false;
     let listening = false;
-    let cursor: string | null = null;
+    let publishingFences: Promise<void> | undefined;
+    let retryFences = true;
     const abort = new AbortController();
     pool.on("error", (error) => {
         if (!abort.signal.aborted) options.onError?.(error);
@@ -117,12 +119,10 @@ export async function startWakeScheduler(options: {
     }
 
     function scheduleCheck(): void {
-        if ((!checkRequested && cursor === null) || scheduled || polling || abort.signal.aborted) return;
+        if (!checkRequested || scheduled || polling || abort.signal.aborted) return;
         scheduled = setImmediate(() => {
             scheduled = undefined;
-            // Keep wakes that arrived during an earlier page. They may refer
-            // to a Session behind the cursor and need a fresh pass.
-            if (cursor === null) checkRequested = false;
+            checkRequested = false;
             polling = poll().finally(() => {
                 polling = undefined;
                 scheduleCheck();
@@ -130,53 +130,33 @@ export async function startWakeScheduler(options: {
         });
     }
 
-    async function reconcileBatch(ids: string[]) {
-        try {
-            return await turns.reconcileBatch(ids);
-        } catch (error) {
-            if (abort.signal.aborted) return [];
-            options.onError?.(error);
-            if (ids.length === 1) return [];
-            // The batch rolled back or its commit is uncertain. Re-read each
-            // Session so one failed reconciliation doesn't stall its neighbors.
-            const retries = await Promise.allSettled(ids.map((id) => turns.reconcileBatch([id])));
-            return retries.flatMap((retry) => {
-                if (retry.status === "fulfilled") return retry.value;
-                if (!abort.signal.aborted) options.onError?.(retry.reason);
-                return [];
-            });
-        }
+    async function publishFences(kafka: Pick<KafkaWriter, "topic" | "publish">, retryPending: boolean): Promise<void> {
+        const fences = await prepareKafkaFences(pool, pollPageSize, retryPending);
+        await Promise.all(fences.map((fence) => kafka.publish(fence)));
     }
 
     async function poll(): Promise<void> {
         try {
-            claimedDuringPoll.clear();
-            const due = await turns.pollSessions(cursor, pollPageSize, waiting.size > 0 || claiming.size > 0, owners.size > 0);
-            cursor = due.reconcile.length === pollPageSize ? due.reconcile.at(-1)! : null;
-            moreClaimable = due.claimable.length === pollPageSize;
-            const claimable = new Set(due.claimable);
-            const owned = new Set(due.ownedQueued);
-            for (let start = 0; start < due.reconcile.length && !abort.signal.aborted; start += reconciliationBatchSize) {
-                const batch = due.reconcile.slice(start, start + reconciliationBatchSize);
-                for (const row of await reconcileBatch(batch)) {
-                    const id = row.session_id;
-                    if (row.claimable) {
-                        claimable.add(id);
-                        continue;
-                    }
-                    claimable.delete(id);
-                    if (row.owned && (row.queued || row.settled)) owned.add(id);
-                }
+            if (options.kafka && !publishingFences) {
+                const retryPending = retryFences;
+                retryFences = false;
+                publishingFences = publishFences(options.kafka, retryPending).catch((error) => options.onError?.(error))
+                    .finally(() => {
+                        publishingFences = undefined;
+                        if (retryFences) requestCheck();
+                    });
             }
-            for (const id of owned) {
+            claimedDuringPoll.clear();
+            const due = await turns.pollSessions(pollPageSize, waiting.size > 0 || claiming.size > 0,
+                owners.size > 0, options.kafka?.topic);
+            moreClaimable = due.claimable.length === pollPageSize;
+            for (const id of due.ownedQueued) {
                 const owner = owners.get(id);
                 if (owner?.socket.readyState === WebSocket.OPEN) send(owner.socket, "session:" + id);
             }
-            for (const id of claimedDuringPoll) claimable.delete(id);
-            readySessions = claimable;
+            readySessions = new Set(due.claimable.filter((id) => !claimedDuringPoll.has(id)));
             if (!abort.signal.aborted) wakeWorkers();
         } catch (error) {
-            cursor = null;
             if (!abort.signal.aborted) options.onError?.(error);
         }
     }
@@ -259,7 +239,12 @@ export async function startWakeScheduler(options: {
             abort.signal.addEventListener("abort", stop, { once: true });
             client.on("notification", ({ channel, payload }) => {
                 if (channel !== SESSION_WAKE_CHANNEL) return;
-                routeSteers(payload);
+                if (payload?.startsWith("session:")) {
+                    const owner = owners.get(payload.slice("session:".length));
+                    if (owner?.socket.readyState === WebSocket.OPEN) send(owner.socket, payload);
+                } else {
+                    routeSteers(payload);
+                }
                 requestCheck();
             });
             try {
@@ -291,6 +276,7 @@ export async function startWakeScheduler(options: {
     requestCheck();
     const timer = setInterval(() => {
         const now = Date.now();
+        retryFences = true;
         for (const [id, warm] of warmWorkers) if (warm.expires <= now) warmWorkers.delete(id);
         requestCheck();
     }, options.pollMs ?? defaultPollMs);
@@ -304,7 +290,7 @@ export async function startWakeScheduler(options: {
             clearImmediate(scheduled);
             abort.abort();
             for (const socket of sockets.clients) socket.terminate();
-            await Promise.all([listener, polling, new Promise<void>((resolve) => server.close(() => resolve()))]);
+            await Promise.all([listener, polling, publishingFences, new Promise<void>((resolve) => server.close(() => resolve()))]);
             await pool.end();
         },
     };

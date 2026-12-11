@@ -1,6 +1,6 @@
-CREATE FUNCTION pma_platform.accept_mail(
+CREATE OR REPLACE FUNCTION pma_platform.accept_mail(
     target_session uuid, target_conversation bigint, mail_source text, sender text, client_key text,
-    mail_mode text, mail_content text, proposed_id uuid, owner_epoch bigint, live_busy boolean
+    mail_mode text, mail_content text, proposed_id uuid, owner_lease uuid, live_busy boolean
 )
 RETURNS TABLE (
     mail pma_platform.user_or_agent_messages, turn_id uuid, opened boolean,
@@ -18,15 +18,15 @@ DECLARE
     live record;
 BEGIN
     PERFORM set_config('synchronous_commit', 'on', true);
-    IF owner_epoch IS NULL THEN
+    IF owner_lease IS NULL THEN
         INSERT INTO pma_platform.session_leases (session_id) VALUES (target_session)
         ON CONFLICT (session_id) DO NOTHING;
     END IF;
-    SELECT l.epoch, l.lease_until INTO held FROM pma_platform.session_leases l
+    SELECT l.lease_id, l.lease_until INTO held FROM pma_platform.session_leases l
     WHERE l.session_id = target_session FOR UPDATE;
     IF NOT FOUND OR (
-        owner_epoch IS NOT NULL AND (held.epoch <> owner_epoch
-            OR (held.epoch <> 0 AND NOT coalesce(held.lease_until > clock_timestamp(), false)))
+        owner_lease IS NOT NULL AND (held.lease_id IS DISTINCT FROM owner_lease
+            OR NOT coalesce(held.lease_until > clock_timestamp(), false))
     ) THEN
         RAISE EXCEPTION 'Session lease lost' USING ERRCODE = 'PMA01';
     END IF;
@@ -90,3 +90,5 @@ BEGIN
     RETURN QUERY SELECT accepted, NULL::uuid, false, true, false;
 END
 $$;
+
+DROP FUNCTION IF EXISTS pma_platform.accept_mail(uuid,bigint,text,text,text,text,text,uuid,bigint,boolean);

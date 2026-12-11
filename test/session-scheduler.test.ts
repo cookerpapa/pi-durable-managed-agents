@@ -717,7 +717,6 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             const next = await mailbox.accept(address, { ...input, requestKey: "next", mode: "steer" });
             expect(await mailbox.status(address, opening.id)).toMatchObject({ submissionStatus: "done" });
             expect(await mailbox.status(address, followUp.id)).toMatchObject({ submissionStatus: "placed" });
-            await turns.reconcileBatch([address.sessionId]);
             expect(await savedTurns()).toEqual([original]);
             followUpAnswer(fauxAssistantMessage("Follow-up done"));
             await expect.poll(() => seenModels).toEqual([modelA.modelId, modelA.modelId, modelB.modelId]);

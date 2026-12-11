@@ -1,19 +1,11 @@
-import { GenerationTask, type SubmissionRecord } from "@earendil-works/pi-durable";
+import type { SubmissionRecord } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { lockPlatformMailbox, platformMailRequestId, type MailTarget } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
-import { assertSessionWrite, lockSessionLease, type SessionLease } from "./session-leases.ts";
+import { assertSessionWrite, claimableKafkaLease, kafkaLeaseProjection, lockSessionLease, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { openNextTurns, readAdmission } from "./turn-admission.ts";
 import { turnFromRow, type TurnConfiguration, type TurnRow } from "./turn-record.ts";
-
-type SessionReadiness = {
-    session_id: string;
-    queued: boolean;
-    claimable: boolean;
-    owned: boolean;
-    settled: boolean;
-};
 
 export class PlatformTurns {
     private readonly pool: Pool;
@@ -105,58 +97,23 @@ export class PlatformTurns {
         return result.rowCount === 1;
     }
 
-    reconcileBatch(sessionIds: readonly string[]): Promise<SessionReadiness[]> {
-        return inTransaction(this.pool, "write", async (client) => {
-            const { rows: locks } = await client.query<{ session_id: string }>(`
-                SELECT session_id FROM pma_platform.session_leases WHERE session_id=ANY($1::uuid[])
-                ORDER BY session_id FOR UPDATE SKIP LOCKED
-            `, [sessionIds]);
-            const locked = locks.map((row) => row.session_id);
-            if (locked.length === 0) return [];
-
-            const { rows: finished } = await client.query<{ session_id: string; settled: boolean }>(`
-                SELECT t.session_id,pma_platform.settle_idle_turn(t.session_id,t.conversation_id,true) AS settled
-                FROM pma_platform.turns t WHERE t.session_id=ANY($1::uuid[]) AND t.state='running'
-            `, [locked]);
-            const settled = new Set(finished.filter((row) => row.settled).map((row) => row.session_id));
-
-            const { rows: ready } = await client.query<Omit<SessionReadiness, "settled">>(`
-                SELECT l.session_id,
-                    EXISTS(SELECT 1 FROM pma_platform.turns WHERE session_id=l.session_id AND state='queued') AS queued,
-                    (lease_until IS NULL OR lease_until<=clock_timestamp()) AND
-                        EXISTS(SELECT 1 FROM pma_platform.turns WHERE session_id=l.session_id AND state IN ('queued','running')) AS claimable,
-                    coalesce(lease_until>clock_timestamp(),false) AS owned
-                FROM pma_platform.session_leases l WHERE l.session_id=ANY($1::uuid[])
-            `, [locked]);
-            return ready.map((row) => ({ ...row, settled: settled.has(row.session_id) }));
-        });
-    }
-
-    async pollSessions(after: string | null, limit: number, findClaimable: boolean, findOwned: boolean) {
-        const { rows: [due] } = await this.pool.query<{ reconcile: string[]; claimable: string[]; ownedQueued: string[] }>(`
-            SELECT ARRAY(
-                SELECT DISTINCT t.session_id FROM pma_platform.turns t JOIN pi_durable.submissions s
-                ON s.session_id=t.session_id AND s.conversation_id=t.conversation_id
-                    AND s.request_id=to_json('platform-mail:' || t.opening_message_id::text)::text
-                WHERE t.state='running' AND s.status IN ('done','unanswered') AND ($1::uuid IS NULL OR t.session_id>$1)
-                  AND NOT EXISTS (SELECT 1 FROM pi_durable.tasks g WHERE g.session_id=t.session_id
-                    AND g.conversation_id=t.conversation_id AND g.kind=$4
-                    AND g.status IN ('pending','running','waiting','completing'))
-                ORDER BY session_id LIMIT $2
-            ) AS reconcile,
-            CASE WHEN $3 THEN ARRAY(
-                SELECT DISTINCT t.session_id FROM pma_platform.turns t
-                JOIN pma_platform.session_leases l USING (session_id)
-                WHERE t.state IN ('queued','running') AND (l.lease_until IS NULL OR l.lease_until<=statement_timestamp())
-                ORDER BY t.session_id LIMIT $2
+    async pollSessions(limit: number, findClaimable: boolean, findOwned: boolean, kafkaTopic?: string) {
+        const { rows: [due] } = await this.pool.query<{ claimable: string[]; ownedQueued: string[] }>(`
+            SELECT CASE WHEN $3 THEN ARRAY(
+                SELECT l.session_id FROM pma_platform.session_leases l
+                ${kafkaLeaseProjection("$1")}
+                WHERE (${kafkaTopic ? claimableKafkaLease : "l.lease_until IS NULL OR l.lease_until<=statement_timestamp()"})
+                  AND EXISTS (SELECT 1 FROM pma_platform.turns t WHERE t.session_id=l.session_id
+                    AND (${kafkaTopic ? "t.state='queued'" : "t.state IN ('queued','running')"}))
+                ORDER BY l.session_id LIMIT $2
             ) ELSE ARRAY[]::uuid[] END AS claimable,
-            CASE WHEN $5 THEN ARRAY(
+            CASE WHEN $4 THEN ARRAY(
                 SELECT DISTINCT t.session_id FROM pma_platform.turns t
                 JOIN pma_platform.session_leases l USING (session_id)
                 WHERE t.state='queued' AND l.lease_until>statement_timestamp()
                 ORDER BY t.session_id LIMIT $2
             ) ELSE ARRAY[]::uuid[] END AS "ownedQueued"
-        `, [after, limit, findClaimable, JSON.stringify(GenerationTask.definition.name), findOwned]);
+        `, [kafkaTopic ?? null, limit, findClaimable, findOwned]);
         return due;
     }
 }

@@ -72,14 +72,13 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; projection: boolean; admission: boolean; mail_admission: boolean; settlement: boolean;
+            base: boolean; projection: boolean; admission: boolean; turn_recovery: boolean;
             legacy_input: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
                 to_regprocedure('pma_platform.open_next_turns(uuid[],bigint[])') IS NOT NULL AS admission,
-                to_regprocedure('pma_platform.accept_mail(uuid,bigint,text,text,text,text,text,uuid,bigint,boolean)') IS NOT NULL AS mail_admission,
-                to_regprocedure('pma_platform.settle_on_terminal_input()') IS NOT NULL AS settlement,
+                to_regprocedure('pma_platform.requeue_on_projected_fence()') IS NOT NULL AS turn_recovery,
                 to_regprocedure('pi_durable.append_document_delta(uuid,bigint,bigint,bigint,integer,text)')
                     IS NOT NULL AS document_delta,
                 to_regprocedure('pi_durable.apply_native_projection(jsonb)') IS NOT NULL AS native_projection,
@@ -99,11 +98,17 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 CHECK(mode IN ('steer','followUp'));
         `);
         if (!schema.admission) await client.query(await readFile(new URL("./turn-admission.sql", import.meta.url), "utf8"));
-        if (!schema.mail_admission) await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
-        if (!schema.settlement) await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         if (!schema.projection) await client.query(await readFile(new URL("./projection.sql", import.meta.url), "utf8"));
         else if (!schema.kafka_drafts) await client.query("ALTER TABLE pi_durable.documents ADD COLUMN kafka_draft_start jsonb");
         if (!schema.document_delta || !schema.projection) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
+        if (!schema.turn_recovery) {
+            await client.query(await readFile(new URL("./turn-recovery.sql", import.meta.url), "utf8"));
+            await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
+            await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
+            // Finish rows that were already terminal before the triggers were installed.
+            await client.query(`SELECT pma_platform.settle_idle_turn(session_id, conversation_id)
+                FROM pma_platform.turns WHERE state = 'running'`);
+        }
         if (!schema.native_projection) await client.query(await readFile(new URL("./native-projection.sql", import.meta.url), "utf8"));
     });
 }

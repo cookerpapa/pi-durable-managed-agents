@@ -93,8 +93,9 @@ export class PartitionProjection {
                     );
                     if (!grant || BigInt(grant.epoch) < incoming) throw new Error("Kafka writer epoch was never granted");
                     await db.run(
-                        `INSERT INTO pi_durable.sessions (session_id,projected_epoch,projected_open) VALUES ($1,$2,true)
-                         ON CONFLICT (session_id) DO UPDATE SET projected_epoch=$2,projected_open=true`, record.epoch,
+                        `INSERT INTO pi_durable.sessions (session_id,projected_epoch,projected_open,fence_partition,fence_offset) VALUES ($1,$2,true,$3,$4)
+                         ON CONFLICT (session_id) DO UPDATE SET projected_epoch=$2,projected_open=true,
+                             fence_partition=$3,fence_offset=$4`, record.epoch, this.partition, offset.toString(),
                     );
                     state.projected_epoch = record.epoch;
                     state.projected_open = true;

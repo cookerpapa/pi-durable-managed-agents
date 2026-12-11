@@ -160,13 +160,14 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
                 await stale.close(context);
             }
 
+            const leaseId = randomUUID();
             await pool.query(`
-                UPDATE pma_platform.session_leases SET epoch=1, lease_until=clock_timestamp() + interval '30 seconds'
+                UPDATE pma_platform.session_leases SET epoch=1, lease_id=$2, lease_until=clock_timestamp() + interval '30 seconds'
                 WHERE session_id=$1
-            `, [sessionId]);
+            `, [sessionId, leaseId]);
             await expect(first.commit([delta], context)).rejects.toBeInstanceOf(SessionLeaseLost);
 
-            const successor = await PostgresStorage.open(pool, sessionId, { sessionId, epoch: "1" });
+            const successor = await PostgresStorage.open(pool, sessionId, { sessionId, epoch: "1", leaseId });
             try {
                 expect(await successor.document(id, "current", context)).toMatchObject({
                     value: { text: "draft" }, deltasSinceBase: 1,

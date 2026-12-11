@@ -80,7 +80,7 @@ export function startSessionWorker(options: WorkerOptions) {
     const wake = new SessionWakeNotifier(options.pool.options, options.onError);
     const mailbox = new PlatformMailbox(options.pool, wake);
     const turns = new PlatformTurns(options.pool);
-    const leases = new SessionLeases(options.pool, options.leaseMs, wake);
+    const leases = new SessionLeases(options.pool, options.leaseMs, wake, options.kafka?.topic);
     const sessions = new Map<string, OwnedSession>();
     const stats = { claims: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
@@ -144,12 +144,13 @@ export function startSessionWorker(options: WorkerOptions) {
             }).finally(() => { renewal = undefined; });
         }, cadenceMs);
 
+        let kafkaStorage: KafkaSessionStorage | undefined;
         try {
             await bootstrap;
-            let kafkaStorage: KafkaSessionStorage | undefined;
             if (options.kafka) {
                 const { KafkaSessionStorage } = await import("./kafka-storage.ts");
-                kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, abort.signal);
+                if (!lease.position) throw new Error("Kafka lease is missing its projected position");
+                kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, lease.position, abort.signal);
             }
             const storage = kafkaStorage ?? await PostgresStorage.open(options.pool, lease.sessionId, lease, history);
             const registry = createRegistry();
@@ -217,8 +218,9 @@ export function startSessionWorker(options: WorkerOptions) {
                 clearInterval(heartbeat);
                 clearTimeout(deadlineTimer);
                 await renewal;
-                const returned = await leases.finish(lease, recover);
-                if (closed && returned && !recover) history.keep(lease.sessionId);
+                const clean = closed && !recover && !abort.signal.aborted;
+                const returned = await leases.finish(lease, !clean, kafkaStorage?.committedPosition);
+                if (clean && returned) history.keep(lease.sessionId);
                 else history.discard(lease.sessionId);
             }
         }

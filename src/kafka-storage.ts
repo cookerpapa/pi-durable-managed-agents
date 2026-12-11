@@ -35,19 +35,17 @@ export class KafkaSessionStorage extends MemoryStorage {
         this.nextObjectId = nextId;
     }
 
-    static async open(pool: Pool, writer: KafkaWriter, lease: SessionLease, signal: AbortSignal): Promise<KafkaSessionStorage> {
+    static async open(pool: Pool, writer: KafkaWriter, lease: SessionLease, after: LogPosition, signal: AbortSignal): Promise<KafkaSessionStorage> {
         signal.throwIfAborted();
-        const after = await writer.publish({ kind: "fence", sessionId: lease.sessionId, epoch: lease.epoch });
-        await waitForProjection(pool, writer.topic, after, signal);
         const { nextId, nextSeq, snapshot } = await inTransaction(pool, "snapshot", async (client) => {
             const db = new SessionQueries(client, lease.sessionId);
             const state = await db.get<{ next_id: string; next_seq: string; projected_epoch: string; projected_open: boolean }>(
                 "SELECT next_id,next_seq,projected_epoch,projected_open FROM pi_durable.sessions WHERE session_id=$1",
             );
-            const grant = await db.get<{ epoch: string }>(
-                "SELECT epoch FROM pma_platform.session_leases WHERE session_id=$1 AND lease_until>clock_timestamp()",
+            const grant = await db.get<{ epoch: string; lease_id: string }>(
+                "SELECT epoch,lease_id FROM pma_platform.session_leases WHERE session_id=$1 AND lease_until>clock_timestamp()",
             );
-            if (!state?.projected_open || state.projected_epoch !== lease.epoch || grant?.epoch !== lease.epoch) {
+            if (!state?.projected_open || state.projected_epoch !== lease.epoch || grant?.epoch !== lease.epoch || grant.lease_id !== lease.leaseId) {
                 throw new Error("Session Kafka writer no longer owns its lease");
             }
             const nextId = Number(state.next_id);
@@ -58,7 +56,7 @@ export class KafkaSessionStorage extends MemoryStorage {
             return { nextId, nextSeq, snapshot: await KafkaSessionStorage.readSnapshot(db, nextSeq - 1) };
         });
         await restoreDrafts(snapshot.drafts, nextSeq,
-            (first) => writer.readSession(lease.sessionId, first, after, signal), snapshot.add);
+            (first) => writer.readSession(lease.sessionId, first, { ...after, offset: after.offset + 1n }, signal), snapshot.add);
         signal.throwIfAborted();
         const storage = new KafkaSessionStorage(pool, writer, lease, after, nextId);
         for (const [seq, writes] of [...snapshot.batches].sort(([a], [b]) => a - b)) {
@@ -144,10 +142,12 @@ export class KafkaSessionStorage extends MemoryStorage {
         return waitForProjection(this.pool, this.writer.topic, this.lastPosition, signal);
     }
 
+    get committedPosition(): LogPosition { return this.lastPosition; }
+
     override close(context: Context): Promise<void> {
         return this.closing ??= this.pending.then(async () => {
             await super.close(context);
-            if (!this.failed) await this.writer.publish({ kind: "seal", sessionId: this.lease.sessionId, epoch: this.lease.epoch });
+            if (this.failed) throw this.failed;
         });
     }
 }

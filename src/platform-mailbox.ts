@@ -86,7 +86,7 @@ export class PlatformMailbox {
         if (!draft.senderId.trim() || !draft.requestKey.trim()) throw new Error("Mail requires a sender and request key");
         if (lease && lease.sessionId !== target.sessionId) throw new SessionLeaseLost(target.sessionId);
         const values = [target.sessionId, target.conversationId, draft.source, draft.senderId, draft.requestKey,
-            draft.mode, JSON.stringify(draft.content), randomUUID(), lease?.epoch ?? null];
+            draft.mode, JSON.stringify(draft.content), randomUUID(), lease?.leaseId ?? null];
         async function admit(connection: Pool | PoolClient, busy: boolean | null = null) {
             try {
                 const { rows: [result] } = await connection.query<MailAdmission>(`
