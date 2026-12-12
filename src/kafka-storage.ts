@@ -1,11 +1,14 @@
-import type { Context } from "@earendil-works/chord/context";
-import { MemoryStorage, type CommitResult, type DocumentContent, type DocumentRecord, type Id, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import {
+    MemoryStorage, ROOT_CONVERSATION_ID, type CommitResult, type ConversationId, type Cursor, type DocumentContent,
+    type DocumentRecord, type EntryId, type EntryQuery, type EntryRecord, type Id, type Seq, type StorageWrite,
+} from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { restoreDrafts, type DraftStart } from "./kafka-drafts.ts";
 import { inTransaction, SessionQueries } from "./postgres.ts";
 import { waitForProjection, type KafkaWriter } from "./kafka-writer.ts";
 import type { SessionLease, TurnClaim } from "./session-leases.ts";
-import { nativeNextId } from "./storage.ts";
+import { nativeNextId, PostgresEntries } from "./storage.ts";
 import type { LogPosition } from "./session-log.ts";
 
 type Owner = { lease: SessionLease; signal: AbortSignal };
@@ -27,6 +30,9 @@ export class KafkaSessionStorage extends MemoryStorage {
     private nextSequence: number;
     private storedBytes = 0;
     private nextObjectId: number;
+    private readonly firstLocalId: number;
+    private readonly history?: PostgresEntries;
+    private readonly reads = new Set<Promise<unknown>>();
     private lastPosition?: LogPosition;
     private pending: Promise<unknown> = Promise.resolve();
     private failed: unknown;
@@ -41,6 +47,20 @@ export class KafkaSessionStorage extends MemoryStorage {
         this.owner = owner;
         this.nextObjectId = nextId;
         this.nextSequence = nextSeq;
+        // Keep this split fixed even as the Projector catches up and a warm Harness takes another Turn.
+        this.firstLocalId = nextId;
+        if (nextSeq > 1) {
+            const counted = new Set<EntryId>();
+            this.history = new PostgresEntries(new SessionQueries(pool, this.sessionId), this.sessionId, {
+                firstLocalId: nextId,
+                conversation: (id) => super.conversation(id, BACKGROUND_CONTEXT),
+                onRead: (id, bytes) => {
+                    if (counted.has(id)) return;
+                    counted.add(id);
+                    this.storedBytes += bytes;
+                },
+            });
+        }
     }
 
     static async open(pool: Pool, writer: KafkaWriter, lease: SessionLease, signal: AbortSignal): Promise<KafkaSessionStorage> {
@@ -106,12 +126,6 @@ export class KafkaSessionStorage extends MemoryStorage {
                 add(last, { type, value: JSON.parse(row.record) });
             }
         }
-        for (const row of await db.all<{ record: string; commit_seq: string }>(
-            "SELECT record,commit_seq FROM pi_durable.entries WHERE session_id=$1",
-        )) {
-            count(row.record);
-            add(Number(row.commit_seq), { type: "entry", value: JSON.parse(row.record) });
-        }
         const revisions = new Map<string, Revision[]>();
         for (const row of await db.all<Revision>(
             "SELECT document_id AS id,seq,kind,version,content FROM pi_durable.document_revisions WHERE session_id=$1 ORDER BY document_id,seq",
@@ -140,6 +154,47 @@ export class KafkaSessionStorage extends MemoryStorage {
         return { batches, drafts, add, bytes };
     }
 
+    private async read<T>(run: () => Promise<T>): Promise<T> {
+        if (this.closing) throw new Error("KafkaSessionStorage is closed");
+        const reading = run();
+        this.reads.add(reading);
+        try {
+            return await reading;
+        } finally {
+            this.reads.delete(reading);
+        }
+    }
+
+    override entry(id: EntryId, context: Context): Promise<{ entry: EntryRecord; commitSeq: Seq } | undefined>;
+    override entry(conversationId: ConversationId, id: EntryId, context: Context): Promise<{ entry: EntryRecord; commitSeq: Seq } | undefined>;
+    override entry(first: EntryId | ConversationId, second: EntryId | Context, context?: Context) {
+        const id = typeof second === "number" ? second : first;
+        const history = this.history;
+        if (history && id < this.firstLocalId) {
+            return this.read(() => history.readEntry(first, second, context));
+        }
+        return context === undefined
+            ? super.entry(first as EntryId, second as Context)
+            : super.entry(first as ConversationId, second as EntryId, context);
+    }
+
+    override findLatestHeadMarker(conversation: ConversationId, at: EntryId | undefined, context: Context) {
+        if (!this.history) return super.findLatestHeadMarker(conversation, at, context);
+        return this.read(async () => {
+            const marker = await super.findLatestHeadMarker(conversation, at, context);
+            return marker ?? this.history?.readLatestHeadMarker(conversation, at);
+        });
+    }
+
+    override scanEntries(query: EntryQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+        const history = this.history;
+        if (!history || (query.minEntryId ?? 0) >= this.firstLocalId) return super.scanEntries(query, limit, cursor, context);
+        return this.read(async () => {
+            const local = await super.scanEntries(query, limit + 1, cursor, context);
+            return history.readEntries(query, limit, cursor, local.items);
+        });
+    }
+
     get estimatedBytes(): number {
         return 64 * 1024 + this.storedBytes * 3;
     }
@@ -149,6 +204,7 @@ export class KafkaSessionStorage extends MemoryStorage {
         const seq = this.nextSequence;
         this.owner = undefined;
         await this.pending;
+        await Promise.allSettled(this.reads);
         return !this.failed && !this.closing && seq === this.nextSequence;
     }
 
@@ -167,7 +223,7 @@ export class KafkaSessionStorage extends MemoryStorage {
     }
 
     override async commit(
-        batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, _context: Context,
+        batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, context: Context,
     ): Promise<CommitResult> {
         const owner = this.owner;
         this.assertOwner(owner);
@@ -179,6 +235,15 @@ export class KafkaSessionStorage extends MemoryStorage {
                     this.assertOwner(owner, true);
                     let prepared;
                     try {
+                        // Unloaded Entry IDs remain taken. Only existing mutable records can reuse old IDs.
+                        for (const write of batch) {
+                            if (write.type === "document.change" || write.type === "document.retire") continue;
+                            const id = "record" in write ? write.record.id : write.value.id;
+                            if (id >= this.firstLocalId || (write.type === "conversation" && id === ROOT_CONVERSATION_ID)) continue;
+                            if (write.type === "task" && await super.task(write.value.id, context)) continue;
+                            if (write.type === "submission" && await super.submission(write.value.id, context)) continue;
+                            throw new Error(`ID ${id} is below the Session allocation boundary`);
+                        }
                         prepared = this.prepareCommit(batch);
                     } catch (refused) {
                         return { kind: "refused", stored: seqs.length, refused };
@@ -187,6 +252,7 @@ export class KafkaSessionStorage extends MemoryStorage {
                         kind: "commit", sessionId: this.sessionId, epoch: this.epoch,
                         seq: prepared.seq, writes: prepared.writes, nextId: nativeNextId(batch, this.nextObjectId),
                     } as const;
+                    this.assertOwner(owner, true);
                     const position = await this.writer.publish(record);
                     this.lastPosition = position;
                     seqs.push(record.seq);
@@ -223,6 +289,7 @@ export class KafkaSessionStorage extends MemoryStorage {
 
     override close(context: Context): Promise<void> {
         return this.closing ??= this.pending.then(async () => {
+            await Promise.allSettled(this.reads);
             await super.close(context);
             if (this.failed) throw this.failed;
         });

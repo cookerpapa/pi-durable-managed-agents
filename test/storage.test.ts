@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Pool } from "pg";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID, UserEntry, type DocumentId, type EntryId, type StorageWrite } from "@earendil-works/pi-durable";
+import {
+    ROOT_CONVERSATION_ID, UserEntry, type ConversationId, type Cursor, type DocumentId, type EntryId,
+    type StorageWrite, type TaskId,
+} from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { commitWrites, registerStorageConformance } from "@earendil-works/pi-durable/testing";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
-import { migratePostgres, PostgresStorage, SessionLeaseLost } from "../src/index.ts";
+import { migratePostgres, PostgresStorage, SessionLeaseLost, type SessionLease } from "../src/index.ts";
+import { SessionQueries } from "../src/postgres.ts";
+import { PartitionProjection, type ProjectionRecord } from "../src/postgres-projector.ts";
 import { EntryHistoryCache } from "../src/entry-history-cache.ts";
 import { openHarness } from "./fixtures/harness.ts";
 
@@ -31,7 +36,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
     afterAll(() => pool?.end());
 
     async function withKafkaStorage(
-        use: (storage: KafkaSessionStorage) => Promise<void>,
+        use: (storage: KafkaSessionStorage, lease: SessionLease, writer: KafkaWriter) => Promise<void>,
         publish: KafkaWriter["publish"] = async () => ({ offset: 0n, partition: 0 }),
         expectedFailure?: Error,
     ) {
@@ -42,11 +47,11 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
             INSERT INTO pma_platform.turns (id,session_id,state,model_snapshot,lease_id,lease_until)
             VALUES (gen_random_uuid(),$1,'running','{}',$2,clock_timestamp()+interval '5 minutes')
         `, [sessionId, leaseId]);
-        const storage = await KafkaSessionStorage.open(pool, {
-            topic: randomUUID(), publish, async disconnect() {}, async *readSession() {},
-        }, { sessionId, leaseId, epoch: "1" }, new AbortController().signal);
+        const lease = { sessionId, leaseId, epoch: "1" };
+        const writer = { topic: randomUUID(), publish, async disconnect() {}, async *readSession() {} };
+        const storage = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
         try {
-            await use(storage);
+            await use(storage, lease, writer);
         } finally {
             await pool.query("DELETE FROM pma_platform.turns WHERE session_id=$1", [sessionId]);
             if (expectedFailure) await expect(storage.close(context)).rejects.toBe(expectedFailure);
@@ -59,6 +64,132 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
     const note = (id: number): StorageWrite[] => [{
         type: "entry", value: { id: id as EntryId, conversationId: ROOT_CONVERSATION_ID, kind: "test.note", data: id },
     }];
+
+    const root = ROOT_CONVERSATION_ID;
+    const marker = (id: number, head: number): StorageWrite => ({
+        type: "entry", value: { id: id as EntryId, conversationId: root, kind: "test.marker", head: head as EntryId },
+    });
+
+    async function withHistory(run: (store: KafkaSessionStorage, flush: () => Promise<void>, lease: SessionLease) => Promise<void>) {
+        const pending: ProjectionRecord[] = [];
+        let offset = 0n;
+        await withKafkaStorage(async (first, lease, writer) => {
+            const projection = new PartitionProjection(pool, writer.topic, 0, 0n);
+            const flush = () => projection.apply(pending.splice(0));
+            await commitWrites(first, [
+                { type: "conversation", value: { id: root } },
+                { type: "entry", value: { id: 2 as EntryId, conversationId: root, kind: "test.old", data: "x".repeat(200_000) } },
+                ...note(4), marker(5, 4), ...note(7),
+            ], context);
+            await first.close(context);
+            await flush();
+            const query = vi.spyOn(SessionQueries.prototype, "all");
+            let store: KafkaSessionStorage | undefined;
+            try {
+                store = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
+                expect(query.mock.calls.some(([sql]) => sql.includes("pi_durable.entries"))).toBe(false);
+                await run(store, flush, lease);
+            } finally {
+                query.mockRestore();
+                await store?.close(context);
+            }
+        }, async (record) => {
+            pending.push({ record, offset });
+            return { partition: 0, offset: offset++ };
+        });
+    }
+
+    it("loads only requested history and charges each fetched Entry once to the idle budget", () =>
+        withHistory(async (store) => {
+            const marker = await store.findLatestHeadMarker(root, undefined, context);
+            expect(marker).toMatchObject({ id: 5, head: 4 });
+            const range = await store.scanEntries({ conversationId: root, minEntryId: marker!.head }, 256, undefined, context);
+            expect(range.items.map(e => e.id)).toEqual([7, 5, 4]);
+            expect(store.estimatedBytes).toBeLessThan(100_000);
+            expect((await store.entry(2 as EntryId, context))?.commitSeq).toBe(1);
+            const charged = store.estimatedBytes;
+            expect(charged).toBeGreaterThan(600_000);
+            await store.scanEntries({ conversationId: root }, 10, undefined, context);
+            expect(store.estimatedBytes).toBe(charged);
+        }));
+
+    it("keeps branch cutoffs and page cursors stable as the Projector catches up", () =>
+        withHistory(async (store, flush) => {
+            const child = 9 as ConversationId, grandchild = 12 as ConversationId, earlier = 14 as ConversationId;
+            await commitWrites(store, [
+                ...note(8),
+                { type: "conversation", value: { id: child, parent: { conversationId: root, at: 8 as EntryId } } },
+                marker(10, 8),
+                { type: "entry", value: { id: 11 as EntryId, conversationId: child, kind: "test.child" } },
+                { type: "conversation", value: { id: grandchild, parent: { conversationId: child, at: 11 as EntryId } } },
+                { type: "entry", value: { id: 13 as EntryId, conversationId: grandchild, kind: "test.leaf" } },
+                { type: "conversation", value: { id: earlier, parent: { conversationId: root, at: 4 as EntryId } } },
+            ], context);
+            const check = async () => {
+                expect((await store.findLatestHeadMarker(root, undefined, context))?.id).toBe(10);
+                expect((await store.findLatestHeadMarker(root, 9 as EntryId, context))?.id).toBe(5);
+                expect((await store.findLatestHeadMarker(grandchild, undefined, context))?.id).toBe(5);
+                expect(await store.findLatestHeadMarker(earlier, undefined, context)).toBeUndefined();
+                expect(await store.entry(earlier, 7 as EntryId, context)).toBeUndefined();
+                expect((await store.scanEntries({ conversationId: earlier }, 4, undefined, context)).items.map(e => e.id))
+                    .toEqual([4, 2]);
+                expect(await store.entry(grandchild, 10 as EntryId, context)).toBeUndefined();
+                expect((await store.entry(grandchild, 4 as EntryId, context))?.commitSeq).toBe(1);
+                expect((await store.entry(grandchild, 8 as EntryId, context))?.commitSeq).toBe(2);
+                for (const order of ["ascending", "descending"] as const) {
+                    let cursor: Cursor | undefined;
+                    const ids = [];
+                    do {
+                        const page = await store.scanEntries({ conversationId: grandchild, minEntryId: 4 as EntryId,
+                            order: cursor ? undefined : order }, 2, cursor, context);
+                        ids.push(...page.items.map(e => e.id));
+                        cursor = page.next;
+                    } while (cursor);
+                    expect(ids).toEqual(order === "ascending" ? [4, 5, 7, 8, 11, 13] : [13, 11, 8, 7, 5, 4]);
+                }
+            };
+            await check();
+            await flush();
+            await check();
+        }));
+
+    it("keeps the original history split when the same storage takes another Turn", () =>
+        withHistory(async (store, flush, lease) => {
+            await commitWrites(store, note(8), context);
+            await flush();
+            expect(await store.park(lease)).toBe(true);
+            const { rows: [metadata] } = await pool.query(
+                "SELECT next_seq FROM pi_durable.sessions WHERE session_id=$1", [lease.sessionId],
+            );
+            const next = {
+                ...lease, leaseId: randomUUID(), projectedNextSeq: metadata.next_seq,
+                turn: { id: randomUUID(), sessionId: lease.sessionId, state: "running" as const,
+                    model: { provider: "pma-test", modelId: "faux-1" }, workspace: null },
+            };
+            expect(store.rebind(next, new AbortController().signal)).toBe(true);
+            const id = await store.mintId<EntryId>();
+            expect(id).toBe(9);
+            await commitWrites(store, note(id), context);
+            const scan = () => store.scanEntries({ conversationId: root, minEntryId: 7 as EntryId }, 5, undefined, context);
+            expect((await scan()).items.map(e => e.id)).toEqual([9, 8, 7]);
+            await flush();
+            expect((await scan()).items.map(e => e.id)).toEqual([9, 8, 7]);
+        }));
+
+    it("rejects allocations in the old ID range before sending, including gaps and cross-type reuse", () =>
+        withHistory(async (store, flush) => {
+            const receipts: number[] = [];
+            const outcome = await store.commit([note(8), note(2), note(9)], (_, seq) => receipts.push(seq), context);
+            expect(outcome).toMatchObject({ kind: "refused", stored: 1 });
+            expect(receipts).toEqual([2]);
+            await expect(commitWrites(store, note(3), context)).rejects.toThrow();
+            await expect(commitWrites(store, [{ type: "task", value: {
+                id: 4 as TaskId<null>, conversationId: root, kind: "test.task", version: 1, input: {},
+                background: false, abortRequested: false, state: { status: "pending", checkpoint: {} },
+            } }], context)).rejects.toThrow();
+            expect(await commitWrites(store, note(9), context)).toBe(3);
+            await flush();
+        }));
 
     it("receipts only acknowledged Kafka batches and retires the writer after an uncertain send", async () => {
         const receipts: number[][] = [];

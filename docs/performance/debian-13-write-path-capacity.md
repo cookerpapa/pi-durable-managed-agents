@@ -84,4 +84,19 @@ The earlier 25-second samples at 1,792 loops returned 5,387 batches/s for direct
 
 A separate Worker test used PostgreSQL, a simulated Kafka acknowledgement and delayed projection. One hundred sequential echo calls produced 906 native commits, four Harness inspections and nine local submission scans through settlement. The next Turn reused the Harness. The first tool boundary adopted the steer and the answer boundary adopted the follow-up. These are in-memory API counts, independent of PostgreSQL query counts.
 
-For a separate cold start, the harness created 2,000 one-KiB user entries followed by two exchanges and a native compaction. A fresh Kafka-backed storage instance loaded 2,006 entry rows (2,281,092 encoded bytes) in ten SQL statements total for the snapshot, including transaction setup. The reopened Harness read one latest entry and four entries in its context range from memory. The resulting context contained the summary and excluded the old body. This separates the remaining cold load cost from the SDK's hot reads.
+For a separate cold start, the harness created 2,000 one-KiB user entries followed by two exchanges and a native compaction. A fresh Kafka-backed storage instance loaded 2,006 entry rows (2,281,092 encoded bytes) in ten SQL statements total for the snapshot, including transaction setup. The reopened Harness read one latest entry and four entries in its context range from memory. The resulting context contained the summary and excluded the old body. This was the baseline before on-demand Entry reads.
+
+## On-demand Entry reads, 2026-12-12
+
+A same-host comparison against `29a1a68` alternated the two storage implementations over the same projected Session. It used real PostgreSQL, simulated Kafka acknowledgements and a simulated provider. After two exchanges and native compaction the context retained four entries. Each timing starts at storage open and ends when `root.context()` returns. The database cache may be warm. The median excludes the first sample of each version.
+
+| 20,006 historical Entries, seven samples each | Baseline | On demand |
+| --- | ---: | ---: |
+| Entry rows fetched through first context | 20,006 | 7 |
+| Encoded Entry bytes | 22,819,314 | 2,371 |
+| SQL statements including transaction setup | 10 | 12 |
+| Median elapsed | 84.5 ms | 2.1 ms |
+
+The seven rows include a two-row tail probe, one head marker and four entries in the selected range. Without a head marker the model can still need the whole Conversation, with additional page queries. Remote PostgreSQL latency will affect the tradeoff.
+
+A separate Worker test used 2,006 historical Entries, a fresh input and 100 sequential tools with projection paused. The first model request needed two Entry queries totaling five rows (1,605 bytes). The next 100 requests and an immediate warm continuation added zero Entry queries. The counts exclude control and non-Entry queries.

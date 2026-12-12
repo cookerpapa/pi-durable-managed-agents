@@ -197,11 +197,157 @@ export async function readConversationDocument(
 	if (row) return materializeDocument(executor, idFromNumber<DocumentId>(Number(row.id)), "current");
 }
 
+type EntryReadOptions = {
+	history?: EntryHistoryCache;
+	firstLocalId?: number;
+	conversation?: (id: ConversationId) => Promise<ConversationRecord | undefined>;
+	onRead?: (id: EntryId, bytes: number) => void;
+};
+
+export class PostgresEntries {
+	private readonly db: SessionQueries;
+	private readonly sessionId: string;
+	private readonly ceiling: number;
+	private readonly options: EntryReadOptions;
+
+	constructor(db: SessionQueries, sessionId: string, options: EntryReadOptions) {
+		this.db = db;
+		this.sessionId = sessionId;
+		this.options = options;
+		this.ceiling = options.firstLocalId === undefined ? Number.MAX_SAFE_INTEGER : options.firstLocalId - 1;
+	}
+
+	private decode(record: string): EntryRecord {
+		const entry = parseJson<EntryRecord>(record);
+		this.options.onRead?.(entry.id, Buffer.byteLength(record));
+		return entry;
+	}
+
+	private async readConversation(id: ConversationId): Promise<ConversationRecord | undefined> {
+		if (this.options.conversation) return this.options.conversation(id);
+		const row = await this.db.get<JsonRow>("SELECT record FROM pi_durable.conversations WHERE session_id = $1 AND id = $2", id);
+		return row === undefined ? undefined : parseJson<ConversationRecord>(row.record);
+	}
+
+	async readEntry(
+		idOrConversationId: EntryId | ConversationId,
+		idOrContext: EntryId | Context,
+		context?: Context,
+	): Promise<{ readonly entry: EntryRecord; readonly commitSeq: Seq } | undefined> {
+		const id =
+			context === undefined
+				? idFromNumber<EntryId>(idOrConversationId)
+				: typeof idOrContext === "number"
+					? idFromNumber<EntryId>(idOrContext)
+					: undefined;
+		if (id === undefined) throw new StorageRequestError("Storage.entry() requires an entry ID");
+		let conversation: ConversationRecord | undefined;
+		if (context !== undefined) {
+			const conversationId = idFromNumber<ConversationId>(idOrConversationId);
+			conversation = await this.readConversation(conversationId);
+			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
+		}
+		const row = await this.db.get<EntryJsonRow>("SELECT record, commit_seq FROM pi_durable.entries WHERE session_id = $1 AND id = $2", id);
+		if (row === undefined) return undefined;
+		const entry = parseJson<EntryRecord>(row.record);
+		if (conversation !== undefined) {
+			let upperEntryId = Number.POSITIVE_INFINITY;
+			while (conversation.id !== entry.conversationId) {
+				if (conversation.parent === undefined) return undefined;
+				upperEntryId = Math.min(upperEntryId, conversation.parent.at);
+				conversation = (await this.readConversation(conversation.parent.conversationId))!;
+			}
+			if (entry.id > upperEntryId) return undefined;
+		}
+		this.options.onRead?.(entry.id, Buffer.byteLength(row.record));
+		return { entry, commitSeq: readSequence(row.commit_seq) };
+	}
+
+	async readLatestHeadMarker(
+		conversationId: ConversationId,
+		atOrBeforeEntryId: EntryId | undefined,
+	): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
+		let conversation = await this.readConversation(conversationId);
+		if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
+		let upper = Math.min(atOrBeforeEntryId ?? this.ceiling, this.ceiling);
+		while (true) {
+			if (conversation.id <= this.ceiling) {
+				const row = await this.db.get<JsonRow>(
+					"SELECT record FROM pi_durable.entries WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL AND id <= $3 ORDER BY id DESC LIMIT 1",
+					conversation.id, upper,
+				);
+				if (row) return this.decode(row.record) as EntryRecord & { readonly head: EntryId };
+			}
+			if (conversation.parent === undefined) return undefined;
+			upper = Math.min(upper, conversation.parent.at);
+			conversation = (await this.readConversation(conversation.parent.conversationId))!;
+		}
+	}
+
+	async readEntries(
+		query: EntryQuery,
+		limit: number,
+		cursor: Cursor | undefined,
+		local: readonly EntryRecord[] = [],
+	): Promise<Page<EntryRecord, Cursor>> {
+		const { order, after, ascending, direction } = scanStart(cursor, query.order, "descending");
+		let lower = Number(query.minEntryId ?? 0);
+		let upper = Math.min(query.maxEntryId ?? this.ceiling, this.ceiling);
+		if (after !== undefined) {
+			if (ascending) lower = Math.max(lower, after + 1);
+			else upper = Math.min(upper, after - 1);
+		}
+		// A full descending page can lie entirely above the fixed PG range.
+		if (!ascending && local.length > limit) return page(local, limit, order);
+		const segments: { id: ConversationId; upper: number }[] = [];
+		let conversation = await this.readConversation(query.conversationId);
+		if (!conversation) throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
+		if (lower > upper) return page(local, limit, order);
+		while (true) {
+			if (conversation.id <= this.ceiling) segments.push({ id: conversation.id, upper });
+			if (!conversation.parent) break;
+			upper = Math.min(upper, conversation.parent.at);
+			if (upper < lower) break;
+			conversation = (await this.readConversation(conversation.parent.conversationId))!;
+		}
+		if (ascending) segments.reverse();
+		const values: EntryRecord[] = ascending ? [] : [...local];
+		for (const { id, upper } of segments) {
+			const remaining = limit + 1 - values.length;
+			const cached = this.options.history?.page(this.sessionId, id, lower, upper, remaining, ascending);
+			const params: SqlValue[] = [id, lower, upper, remaining];
+			let body = "record";
+			if (cached?.size) {
+				params.push([...cached.keys()], [...cached.values()].map((row) => row.seq));
+				body = `CASE WHEN (id, commit_seq) IN (SELECT * FROM unnest($6::bigint[], $7::bigint[]))
+					THEN NULL ELSE record END AS record`;
+			}
+			const rows = await this.db.all<EntryPageRow>(
+				`SELECT id,commit_seq,${body} FROM pi_durable.entries
+				 WHERE session_id = $1 AND conversation_id = $2 AND id BETWEEN $3 AND $4 ORDER BY id ${direction} LIMIT $5`,
+				...params,
+			);
+			for (const row of rows) {
+				if (row.record === null) {
+					values.push(this.options.history!.reused(cached!.get(idFromNumber<EntryId>(Number(row.id)))!));
+				} else {
+					const entry = this.decode(row.record);
+					this.options.history?.remember(this.sessionId, { entry, seq: readSequence(row.commit_seq), bytes: Buffer.byteLength(row.record) });
+					values.push(entry);
+				}
+			}
+			if (values.length > limit) break;
+		}
+		return page(ascending && local.length ? values.concat(local) : values, limit, order);
+	}
+}
+
 /** PostgreSQL implementation of Pi Durable's Storage contract for one Session. */
 export class PostgresStorage implements Storage {
 	private readonly pool: Pool;
 	private readonly sessionId: string;
 	private readonly db: SessionQueries;
+	private readonly entries: PostgresEntries;
 	private readonly lease?: SessionLease;
 	private readonly history?: EntryHistoryCache;
 	private nextId: number;
@@ -216,6 +362,7 @@ export class PostgresStorage implements Storage {
 		this.pool = pool;
 		this.sessionId = sessionId;
 		this.db = new SessionQueries(pool, sessionId);
+		this.entries = new PostgresEntries(this.db, sessionId, { history });
 		this.lease = lease;
 		this.history = history;
 		this.nextId = Number(metadata.next_id);
@@ -345,7 +492,7 @@ export class PostgresStorage implements Storage {
 		idOrContext: EntryId | Context,
 		context?: Context,
 	): Promise<{ readonly entry: EntryRecord; readonly commitSeq: Seq } | undefined> {
-		return this.admitOperation(() => this.readEntry(idOrConversationId, idOrContext, context));
+		return this.admitOperation(() => this.entries.readEntry(idOrConversationId, idOrContext, context));
 	}
 
 	findLatestHeadMarker(
@@ -353,7 +500,7 @@ export class PostgresStorage implements Storage {
 		atOrBeforeEntryId: EntryId | undefined,
 		_context: Context,
 	): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
-		return this.admitOperation(() => this.readLatestHeadMarker(conversationId, atOrBeforeEntryId));
+		return this.admitOperation(() => this.entries.readLatestHeadMarker(conversationId, atOrBeforeEntryId));
 	}
 
 	scanEntries(
@@ -362,130 +509,7 @@ export class PostgresStorage implements Storage {
 		cursor: Cursor | undefined,
 		_context: Context,
 	): Promise<Page<EntryRecord, Cursor>> {
-		return this.admitOperation(() => this.readEntries(query, limit, cursor));
-	}
-
-	private async readEntry(
-		idOrConversationId: EntryId | ConversationId,
-		idOrContext: EntryId | Context,
-		context?: Context,
-	): Promise<{ readonly entry: EntryRecord; readonly commitSeq: Seq } | undefined> {
-		const id =
-			context === undefined
-				? idFromNumber<EntryId>(idOrConversationId)
-				: typeof idOrContext === "number"
-					? idFromNumber<EntryId>(idOrContext)
-					: undefined;
-		if (id === undefined) throw new StorageRequestError("Storage.entry() requires an entry ID");
-		let conversation: ConversationRecord | undefined;
-		if (context !== undefined) {
-			const conversationId = idFromNumber<ConversationId>(idOrConversationId);
-			conversation = await this.readConversation(conversationId);
-			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
-		}
-		const row = await this.db.get<EntryJsonRow>("SELECT record, commit_seq FROM pi_durable.entries WHERE session_id = $1 AND id = $2", id);
-		if (row === undefined) return undefined;
-		const entry = parseJson<EntryRecord>(row.record);
-		if (conversation !== undefined) {
-			let upperEntryId = Number.POSITIVE_INFINITY;
-			while (conversation.id !== entry.conversationId) {
-				if (conversation.parent === undefined) return undefined;
-				upperEntryId = Math.min(upperEntryId, conversation.parent.at);
-				conversation = (await this.readConversation(conversation.parent.conversationId))!;
-			}
-			if (entry.id > upperEntryId) return undefined;
-		}
-		return { entry, commitSeq: readSequence(row.commit_seq) };
-	}
-
-	private async readLatestHeadMarker(
-		conversationId: ConversationId,
-		atOrBeforeEntryId: EntryId | undefined,
-	): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
-		let conversation = await this.readConversation(conversationId);
-		if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
-		let upper: number | undefined = atOrBeforeEntryId;
-		while (true) {
-			const row =
-				upper === undefined
-					? await this.db.get<JsonRow>(
-							"SELECT record FROM pi_durable.entries WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL ORDER BY id DESC LIMIT 1",
-							conversation.id,
-						)
-					: await this.db.get<JsonRow>(
-							"SELECT record FROM pi_durable.entries WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL AND id <= $3 ORDER BY id DESC LIMIT 1",
-							conversation.id,
-							upper,
-						);
-			if (row !== undefined) return parseJson<EntryRecord & { readonly head: EntryId }>(row.record);
-			if (conversation.parent === undefined) return undefined;
-			upper = upper === undefined ? conversation.parent.at : Math.min(upper, conversation.parent.at);
-			conversation = (await this.readConversation(conversation.parent.conversationId))!;
-		}
-	}
-
-	private async readEntries(
-		query: EntryQuery,
-		limit: number,
-		cursor: Cursor | undefined,
-	): Promise<Page<EntryRecord, Cursor>> {
-		const { order, after, ascending, direction } = scanStart(cursor, query.order, "descending");
-		let lower = query.minEntryId as number | undefined;
-		let upper = query.maxEntryId as number | undefined;
-		if (after !== undefined) {
-			if (ascending) lower = Math.max(lower ?? 0, after + 1);
-			else upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, after - 1);
-		}
-		const segments: { id: ConversationId; upper?: number }[] = [];
-		let conversation = await this.readConversation(query.conversationId);
-		if (!conversation) throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
-		while (true) {
-			segments.push({ id: conversation.id, upper });
-			if (!conversation.parent) break;
-			upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, conversation.parent.at);
-			if (lower !== undefined && upper < lower) break;
-			conversation = (await this.readConversation(conversation.parent.conversationId))!;
-		}
-		if (ascending) segments.reverse();
-		const values: EntryRecord[] = [];
-		for (const { id, upper } of segments) {
-			const clauses = ["conversation_id = $2"];
-			const params: SqlValue[] = [id];
-			if (lower !== undefined) {
-				clauses.push(`id >= $${params.length + 2}`);
-				params.push(lower);
-			}
-			if (upper !== undefined) {
-				clauses.push(`id <= $${params.length + 2}`);
-				params.push(upper);
-			}
-			const remaining = limit + 1 - values.length;
-			const cached = this.history?.page(this.sessionId, id, lower ?? 0, upper ?? Number.MAX_SAFE_INTEGER, remaining, ascending);
-			params.push(remaining);
-			const limitParam = params.length + 1;
-			let body = "record";
-			if (cached?.size) {
-				params.push([...cached.keys()], [...cached.values()].map((row) => row.seq));
-				body = `CASE WHEN (id, commit_seq) IN (SELECT * FROM unnest($${limitParam + 1}::bigint[], $${limitParam + 2}::bigint[]))
-					THEN NULL ELSE record END AS record`;
-			}
-			const rows = await this.db.all<EntryPageRow>(
-				`SELECT id,commit_seq,${body} FROM pi_durable.entries
-				 WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id ${direction} LIMIT $${limitParam}`,
-				...params,
-			);
-			for (const row of rows) {
-				if (row.record === null) {
-					values.push(this.history!.reused(cached!.get(idFromNumber<EntryId>(Number(row.id)))!));
-				} else {
-					const entry = parseJson<EntryRecord>(row.record);
-					this.history?.remember(this.sessionId, { entry, seq: readSequence(row.commit_seq), bytes: Buffer.byteLength(row.record) });
-					values.push(entry);
-				}
-			}
-			if (values.length > limit) break;
-		}
-		return page(values, limit, order);
+		return this.admitOperation(() => this.entries.readEntries(query, limit, cursor));
 	}
 
 	async task(id: TaskId, _context: Context): Promise<StoredTask | undefined> {
@@ -674,11 +698,6 @@ export class PostgresStorage implements Storage {
 		} finally {
 			if (--this.activeOperations === 0) this.operationsDrained?.();
 		}
-	}
-
-	private async readConversation(id: ConversationId): Promise<ConversationRecord | undefined> {
-		const row = await this.db.get<JsonRow>("SELECT record FROM pi_durable.conversations WHERE session_id = $1 AND id = $2", id);
-		return row === undefined ? undefined : parseJson<ConversationRecord>(row.record);
 	}
 
 	static async writeNativeBatch(

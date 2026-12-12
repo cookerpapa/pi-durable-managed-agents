@@ -170,6 +170,18 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
                 expect(await snapshot()).toEqual(afterFence);
                 const recovered = await grantTestLease(pool, sessionId, topic);
                 expect(recovered.epoch).toBe("3");
+                const current = await KafkaSessionStorage.open(pool, writer, recovered, deadline);
+                try {
+                    // A late PG read cannot make the newly projected tail visible to the previous Harness.
+                    expect(await replacement.entry(tailId, context)).toBeUndefined();
+                    expect((await replacement.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, 1, undefined, context))
+                        .items[0].id).toBeLessThan(tailId);
+                    expect((await current.entry(tailId, context))?.entry.data).toBe("ASYNC_TAIL");
+                    expect((await current.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, 1, undefined, context))
+                        .items[0].id).toBe(tailId);
+                } finally {
+                    await current.close(context);
+                }
                 expect(await new PlatformTurns(pool).finishEmpty(recovered, recovered.turn.id)).toBe(true);
             }
             await reopened.harness.close(context);
