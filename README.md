@@ -159,13 +159,15 @@ This lower-level interface is available for inputs that already belong to an ope
 
 ## Verification
 
+The [tool reply experiment](docs/performance/tool-reply-recovery.md) exercises delayed delivery, Kafka fencing and PostgreSQL rollback in an isolated database.
+
 ```sh
 npm ci
 npm run typecheck
 PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db npm test
 ```
 
-Use a disposable database for testing. The suite creates the `pi_durable` and `pma_platform` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, frozen configuration across follow-ups, lease races and takeover with separate Worker processes.
+Use a disposable database for testing. The suite creates the `pi_durable` and `pma_platform` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, per-run agent settings, shared Turn workspaces, lease races and takeover with separate Worker processes.
 
 The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the parent sees only the assignment acknowledgment. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
 
