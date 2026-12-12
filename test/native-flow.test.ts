@@ -17,7 +17,7 @@ const fixture = fileURLToPath(new URL("./fixtures/crash-worker.ts", import.meta.
 
 type CrashProgress = { text?: string; operationId?: string; childId?: number; submissionId?: number };
 
-async function crashWorker(target: Target, mode: "partial" | "tool" | "subagent" | "send_message"): Promise<CrashProgress> {
+async function crashWorker(target: Target, mode: "partial" | "tool" | "unsafe" | "subagent" | "send_message"): Promise<CrashProgress> {
     const child = fork(fixture, [JSON.stringify(target), mode], {
         execArgv: [],
         stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -147,6 +147,26 @@ for (const kind of ["sqlite", "postgres"] as const) {
                 const results = entries.filter((entry) => entry.kind === "pi.tool-result");
                 expect(results).toHaveLength(1);
                 expect(JSON.stringify(results[0])).toContain("Recovered tool " + operationId);
+            } finally {
+                await harness.close(context);
+            }
+        }, 12_000);
+
+        it("does not replay a call saved as unsafe even if the new registration is safe", async () => {
+            const destination = target();
+            expect((await crashWorker(destination, "unsafe")).operationId).toBeDefined();
+            let executions = 0;
+            const { root, harness, faux } = await openHarness(await openTarget(destination, pool), {
+                execute: async () => { executions++; return "duplicate"; },
+            });
+            try {
+                faux.setResponses([fauxAssistantMessage("The outcome is unknown")]);
+                harness.resume();
+                await root.waitForIdle(context);
+                expect(executions).toBe(0);
+                const results = (await root.entries({}, 100, undefined, context)).items.filter(e => e.kind === "pi.tool-result");
+                expect(results).toHaveLength(1);
+                expect(JSON.stringify(results[0])).toContain("interrupted");
             } finally {
                 await harness.close(context);
             }

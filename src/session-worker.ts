@@ -152,7 +152,7 @@ export function startSessionWorker(options: WorkerOptions) {
         const context = withAbortSignal(abort.signal, BACKGROUND_CONTEXT);
         let harness: Harness | undefined;
         let registry: ReturnType<typeof createRegistry> | undefined;
-        let unsubscribeCommit: (() => void) | undefined;
+        let observation: ReturnType<Harness["observeCommits"]> | undefined;
         let settled = false;
         let closingLease = false;
         let renewal: Promise<void> | undefined;
@@ -220,17 +220,26 @@ export function startSessionWorker(options: WorkerOptions) {
                 });
             registry.install(delivery.extension);
             if (!harness) {
-                harness = await Harness.open(storage, { models, registry }, context);
+                harness = await Harness.open(storage, { models, registry, settings: { progress: { persistWithinMs: 0 } } }, context);
                 stats.harnessOpens++;
             }
             const current = harness;
             let progress = 0;
             events.on("progress", () => { progress++; });
-            unsubscribeCommit = current.subscribeCommits((publication) => {
-                delivery.observe(publication);
-                if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
-                    events.emit("progress");
-                }
+            observation = current.observeCommits({
+                advance(publication) {
+                    delivery.observe(publication);
+                    if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
+                        // The publishing task still counts as active until its invocation unwinds.
+                        setImmediate(() => events.emit("progress"));
+                    }
+                },
+                end(reason) {
+                    if (abort.signal.aborted) return;
+                    const error = "error" in reason ? reason.error : new Error("Session observer ended");
+                    abort.abort(error);
+                    options.onError?.(error);
+                },
             });
             const prepare = async () => {
                 const turn = lease.turn;
@@ -257,7 +266,7 @@ export function startSessionWorker(options: WorkerOptions) {
             while (!settled && !abort.signal.aborted) {
                 const observed = progress;
                 await delivery.deliverReserved(context);
-                if ((await harness.inspect(context)).tasks.length === 0) {
+                if (!harness.wake().active && (await harness.inspect(context)).tasks.length === 0) {
                     const state = await turns.leaseState(lease, lease.turn.id);
                     if (state !== "running") {
                         settled = state === "completed";
@@ -275,7 +284,7 @@ export function startSessionWorker(options: WorkerOptions) {
             clearTimeout(deadlineTimer);
             watchCleanup();
             if (!completed) abort.abort();
-            unsubscribeCommit?.();
+            observation?.detach();
             let released = false;
             try {
                 let cached = false;

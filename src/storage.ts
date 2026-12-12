@@ -1,9 +1,12 @@
 // Adapted from Pi Durable 1.0.0 SQLite storage (Earendil Inc., MIT). See LICENSE-PI-DURABLE.
-import type { Context, JsonValue } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { apply, type Op } from "@earendil-works/chord/delta";
-import { StorageRejected } from "@earendil-works/pi-durable";
+import { StorageRequestError } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import type {
+	CommitResult,
+	ScanOrder,
 	ConversationId,
 	ConversationQuery,
 	ConversationRecord,
@@ -37,6 +40,8 @@ import type { CachedEntry, EntryHistoryCache } from "./entry-history-cache.ts";
 import { assertSessionWrite, ensureSessionFencing, type SessionLease } from "./session-leases.ts";
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
+class BatchRefused extends Error {}
+
 type TableName = "conversation" | "entry" | "task" | "submission" | "document";
 type RecordIdRow = { readonly record_type: TableName };
 type JsonRow = { readonly record: string };
@@ -76,18 +81,21 @@ const encodeJson = (value: unknown): string => JSON.stringify(value) as string;
 // Encoding identities as JSON keeps embedded NULs and lone UTF-16 surrogates lossless in PostgreSQL text.
 export const encodeIndexedString = (value: string): string => JSON.stringify(value);
 
-const cursorId = <I extends Id<string>>(cursor: Cursor | undefined): I | undefined => {
+function scanStart(cursor: Cursor | undefined, requested?: ScanOrder, fallback: ScanOrder = "ascending") {
+	const order = cursor ? (cursor.order === undefined ? fallback : cursor.order) : (requested ?? fallback);
 	const after = cursor?.after;
-	if (after === undefined) return undefined;
-	if (typeof after !== "number" || !Number.isSafeInteger(after)) throw new TypeError("Invalid storage cursor");
-	return idFromNumber<I>(after);
-};
+	if ((order !== "ascending" && order !== "descending") || (requested !== undefined && requested !== order)
+		|| (cursor && (typeof after !== "number" || !Number.isSafeInteger(after)))) {
+		throw new StorageRequestError("Invalid storage cursor or scan order");
+	}
+	const ascending = order === "ascending";
+	return { order: order as ScanOrder, after: typeof after === "number" ? after : undefined, ascending, direction: ascending ? "ASC" : "DESC" };
+}
 
-const page = <T extends { readonly id: Id<string> }>(values: readonly T[], limit: number): Page<T, Cursor> => {
+function page<T extends { readonly id: Id<string> }>(values: readonly T[], limit: number, order: ScanOrder = "ascending"): Page<T, Cursor> {
 	const items = values.slice(0, limit);
-	if (values.length <= limit) return { items };
-	return { items, next: { after: items.at(-1)!.id } };
-};
+	return values.length > limit ? { items, next: { after: items[items.length - 1]!.id, order } } : { items };
+}
 
 const scopeColumns = (scope: DocumentRecord["scope"]): ScopeColumns => {
 	switch (scope.kind) {
@@ -148,7 +156,7 @@ async function materializeDocument(
 	if (row === undefined) return undefined;
 	const record = parseJson<DocumentRecord>(row.record);
 	if (at !== "current" && isCurrentOnly(record)) {
-		throw new Error(`Document ${id} does not retain historical content`);
+		throw new StorageRequestError(`Document ${id} does not retain historical content`);
 	}
 	if (!isAliveAt(record, at)) return undefined;
 	const upper = at === "current" ? Number.MAX_SAFE_INTEGER : at;
@@ -230,44 +238,59 @@ export class PostgresStorage implements Storage {
 		return new PostgresStorage(pool, sessionId, metadata, lease, history);
 	}
 
-	commit(writes: readonly StorageWrite[], _context: Context): Promise<Seq> {
+	commit(batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, _context: Context): Promise<CommitResult> {
 		return this.admitOperation(() => {
-			const batch = structuredClone(writes);
-			const write = this.writes.then(() => this.persist(batch));
+			const detached = structuredClone(batches);
+			const write = this.writes.then(() => this.persist(detached, receive));
 			this.writes = write.catch(() => {});
 			return write;
 		});
 	}
 
-	private async persist(writes: readonly StorageWrite[]): Promise<Seq> {
-		const candidateNextId = nativeNextId(writes, this.nextId);
+	private async persist(batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void): Promise<CommitResult> {
+		const first = this.nextSeq;
+		let nextId = this.nextId;
 		const entries: CachedEntry[] | undefined = this.history ? [] : undefined;
-		const seq = await inTransaction(this.pool, "write", async (client) => {
+		const result = await inTransaction<CommitResult>(this.pool, "write", async (client) => {
 			await assertSessionWrite(client, this.sessionId, this.lease);
 			const transaction = new SessionQueries(client, this.sessionId);
-			const [only] = writes;
-			if (writes.length === 1 && only?.type === "document.change" && only.content.kind === "delta") {
-				await PostgresStorage.writeNativeBatch(transaction, writes, this.nextSeq, candidateNextId);
-				return this.nextSeq;
+			const only = batches[0]?.[0];
+			if (!(batches.length === 1 && batches[0].length === 1 && only?.type === "document.change" && only.content.kind === "delta")) {
+				const metadata = await transaction.get<MetadataRow & { kafka_partition: number | null }>(
+					`SELECT s.next_id, s.next_seq, f.kafka_partition
+					 FROM pi_durable.sessions s JOIN pma_platform.session_fencing f USING (session_id)
+					 WHERE s.session_id=$1 FOR UPDATE OF s`,
+				);
+				if (!metadata) throw new Error("Durable Session metadata is missing");
+				if (metadata.kafka_partition !== null) throw new Error("Session writes belong to the Kafka Projector");
+				if (readSequence(metadata.next_seq) !== first) throw new Error("A different storage instance advanced this Session; reopen before writing");
 			}
-			const metadata = await transaction.get<MetadataRow & { kafka_partition: number | null }>(
-				`SELECT s.next_id, s.next_seq, f.kafka_partition
-				 FROM pi_durable.sessions s JOIN pma_platform.session_fencing f USING (session_id)
-				 WHERE s.session_id=$1 FOR UPDATE OF s`,
-			);
-			if (metadata === undefined) throw new Error("Durable Session metadata is missing");
-			if (metadata.kafka_partition !== null) throw new Error("Session writes belong to the Kafka Projector");
-			const committedSeq = readSequence(metadata.next_seq);
-			if (committedSeq !== this.nextSeq) {
-				throw new Error("A different storage instance advanced this Session; reopen before writing");
+
+			for (const [index, writes] of batches.entries()) {
+				const candidate = nativeNextId(writes, nextId);
+				const previous = entries?.length ?? 0;
+				if (index) await client.query("SAVEPOINT next_batch");
+				try {
+					await PostgresStorage.writeNativeBatch(transaction, writes, (first + index) as Seq, candidate, entries);
+				} catch (error) {
+					if (!(error instanceof BatchRefused || (error instanceof Error && "code" in error && error.code === "PMA02"))) throw error;
+					if (!index) throw new BatchRefused(error.message, { cause: error });
+					await client.query("ROLLBACK TO SAVEPOINT next_batch");
+					if (entries) entries.length = previous;
+					return { kind: "refused", stored: index, refused: error };
+				}
+				nextId = candidate;
 			}
-			await PostgresStorage.writeNativeBatch(transaction, writes, committedSeq, candidateNextId, entries);
-			return committedSeq;
+			return { kind: "stored", stored: batches.length };
+		}).catch((error): CommitResult => {
+			if (error instanceof BatchRefused) return { kind: "refused", stored: 0, refused: error };
+			throw error;
 		});
-		this.nextSeq = (seq + 1) as Seq;
-		this.nextId = Math.max(this.nextId, candidateNextId);
+		this.nextSeq = (first + result.stored) as Seq;
+		this.nextId = Math.max(this.nextId, nextId);
 		for (const entry of entries ?? []) this.history?.remember(this.sessionId, entry);
-		return seq;
+		for (let i = 0; i < result.stored; i++) receive(i, (first + i) as Seq);
+		return result;
 	}
 
 	async mintId<I extends Id<string>>(): Promise<I> {
@@ -289,8 +312,9 @@ export class PostgresStorage implements Storage {
 		_context: Context,
 	): Promise<Page<ConversationRecord, Cursor>> {
 		this.assertOpen();
-		const clauses = ["id > $2"];
-		const params: SqlValue[] = [cursorId(cursor) ?? -1];
+		const { order, after, ascending, direction } = scanStart(cursor, query.order);
+		const clauses = [ascending ? "id > $2" : "id < $2"];
+		const params: SqlValue[] = [after ?? (ascending ? -1 : "9223372036854775807")];
 		if (query.ownerConversationId !== undefined) {
 			clauses.push(`owner_conversation_id = $${params.length + 2}`);
 			params.push(query.ownerConversationId);
@@ -301,12 +325,12 @@ export class PostgresStorage implements Storage {
 		}
 		params.push(limit + 1);
 		const rows = await this.db.all<JsonRow>(
-			`SELECT record FROM pi_durable.conversations WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id LIMIT $${params.length + 1}`,
+			`SELECT record FROM pi_durable.conversations WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id ${direction} LIMIT $${params.length + 1}`,
 			...params,
 		);
 		return page(
 			rows.map((row) => parseJson<ConversationRecord>(row.record)),
-			limit,
+			limit, order,
 		);
 	}
 
@@ -352,12 +376,12 @@ export class PostgresStorage implements Storage {
 				: typeof idOrContext === "number"
 					? idFromNumber<EntryId>(idOrContext)
 					: undefined;
-		if (id === undefined) throw new TypeError("Storage.entry() requires an entry ID");
+		if (id === undefined) throw new StorageRequestError("Storage.entry() requires an entry ID");
 		let conversation: ConversationRecord | undefined;
 		if (context !== undefined) {
 			const conversationId = idFromNumber<ConversationId>(idOrConversationId);
 			conversation = await this.readConversation(conversationId);
-			if (conversation === undefined) throw new Error(`Unknown conversation: ${conversationId}`);
+			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		}
 		const row = await this.db.get<EntryJsonRow>("SELECT record, commit_seq FROM pi_durable.entries WHERE session_id = $1 AND id = $2", id);
 		if (row === undefined) return undefined;
@@ -379,7 +403,7 @@ export class PostgresStorage implements Storage {
 		atOrBeforeEntryId: EntryId | undefined,
 	): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
 		let conversation = await this.readConversation(conversationId);
-		if (conversation === undefined) throw new Error(`Unknown conversation: ${conversationId}`);
+		if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		let upper: number | undefined = atOrBeforeEntryId;
 		while (true) {
 			const row =
@@ -405,25 +429,38 @@ export class PostgresStorage implements Storage {
 		limit: number,
 		cursor: Cursor | undefined,
 	): Promise<Page<EntryRecord, Cursor>> {
+		const { order, after, ascending, direction } = scanStart(cursor, query.order, "descending");
+		let lower = query.minEntryId as number | undefined;
+		let upper = query.maxEntryId as number | undefined;
+		if (after !== undefined) {
+			if (ascending) lower = Math.max(lower ?? 0, after + 1);
+			else upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, after - 1);
+		}
+		const segments: { id: ConversationId; upper?: number }[] = [];
 		let conversation = await this.readConversation(query.conversationId);
-		if (conversation === undefined) throw new Error(`Unknown conversation: ${query.conversationId}`);
-		const after = cursorId(cursor);
-		let upper: number | undefined = query.maxEntryId;
-		if (after !== undefined) upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, after - 1);
-		const values: EntryRecord[] = [];
+		if (!conversation) throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
 		while (true) {
+			segments.push({ id: conversation.id, upper });
+			if (!conversation.parent) break;
+			upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, conversation.parent.at);
+			if (lower !== undefined && upper < lower) break;
+			conversation = (await this.readConversation(conversation.parent.conversationId))!;
+		}
+		if (ascending) segments.reverse();
+		const values: EntryRecord[] = [];
+		for (const { id, upper } of segments) {
 			const clauses = ["conversation_id = $2"];
-			const params: SqlValue[] = [conversation.id];
-			if (query.minEntryId !== undefined) {
+			const params: SqlValue[] = [id];
+			if (lower !== undefined) {
 				clauses.push(`id >= $${params.length + 2}`);
-				params.push(query.minEntryId);
+				params.push(lower);
 			}
 			if (upper !== undefined) {
 				clauses.push(`id <= $${params.length + 2}`);
 				params.push(upper);
 			}
 			const remaining = limit + 1 - values.length;
-			const cached = this.history?.page(this.sessionId, conversation.id, query.minEntryId ?? 0, upper ?? Number.MAX_SAFE_INTEGER, remaining);
+			const cached = this.history?.page(this.sessionId, id, lower ?? 0, upper ?? Number.MAX_SAFE_INTEGER, remaining, ascending);
 			params.push(remaining);
 			const limitParam = params.length + 1;
 			let body = "record";
@@ -434,7 +471,7 @@ export class PostgresStorage implements Storage {
 			}
 			const rows = await this.db.all<EntryPageRow>(
 				`SELECT id,commit_seq,${body} FROM pi_durable.entries
-				 WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id DESC LIMIT $${limitParam}`,
+				 WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id ${direction} LIMIT $${limitParam}`,
 				...params,
 			);
 			for (const row of rows) {
@@ -446,12 +483,9 @@ export class PostgresStorage implements Storage {
 					values.push(entry);
 				}
 			}
-			if (values.length > limit || conversation.parent === undefined) break;
-			upper = upper === undefined ? conversation.parent.at : Math.min(upper, conversation.parent.at);
-			if (query.minEntryId !== undefined && upper < query.minEntryId) break;
-			conversation = (await this.readConversation(conversation.parent.conversationId))!;
+			if (values.length > limit) break;
 		}
-		return page(values, limit);
+		return page(values, limit, order);
 	}
 
 	async task(id: TaskId, _context: Context): Promise<StoredTask | undefined> {
@@ -467,8 +501,9 @@ export class PostgresStorage implements Storage {
 		_context: Context,
 	): Promise<Page<StoredTask, Cursor>> {
 		this.assertOpen();
-		const clauses = ["id > $2"];
-		const params: SqlValue[] = [cursorId(cursor) ?? -1];
+		const { order, after, ascending, direction } = scanStart(cursor, query.order);
+		const clauses = [ascending ? "id > $2" : "id < $2"];
+		const params: SqlValue[] = [after ?? (ascending ? -1 : "9223372036854775807")];
 		if (query.conversationId !== undefined) {
 			clauses.push(`conversation_id = $${params.length + 2}`);
 			params.push(query.conversationId);
@@ -491,12 +526,12 @@ export class PostgresStorage implements Storage {
 		}
 		params.push(limit + 1);
 		const rows = await this.db.all<JsonRow>(
-			`SELECT record FROM pi_durable.tasks WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id LIMIT $${params.length + 1}`,
+			`SELECT record FROM pi_durable.tasks WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id ${direction} LIMIT $${params.length + 1}`,
 			...params,
 		);
 		return page(
 			rows.map((row) => parseJson<StoredTask>(row.record)),
-			limit,
+			limit, order,
 		);
 	}
 
@@ -513,8 +548,9 @@ export class PostgresStorage implements Storage {
 		_context: Context,
 	): Promise<Page<SubmissionRecord, Cursor>> {
 		this.assertOpen();
-		const clauses = ["id > $2"];
-		const params: SqlValue[] = [cursorId(cursor) ?? -1];
+		const { order, after, ascending, direction } = scanStart(cursor, query.order);
+		const clauses = [ascending ? "id > $2" : "id < $2"];
+		const params: SqlValue[] = [after ?? (ascending ? -1 : "9223372036854775807")];
 		if (query.conversationId !== undefined) {
 			clauses.push(`conversation_id = $${params.length + 2}`);
 			params.push(query.conversationId);
@@ -525,12 +561,12 @@ export class PostgresStorage implements Storage {
 		}
 		params.push(limit + 1);
 		const rows = await this.db.all<JsonRow>(
-			`SELECT record FROM pi_durable.submissions WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id LIMIT $${params.length + 1}`,
+			`SELECT record FROM pi_durable.submissions WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id ${direction} LIMIT $${params.length + 1}`,
 			...params,
 		);
 		return page(
 			rows.map((row) => parseJson<SubmissionRecord>(row.record)),
-			limit,
+			limit, order,
 		);
 	}
 
@@ -589,7 +625,7 @@ export class PostgresStorage implements Storage {
 		this.assertOpen();
 		const scope = scopeColumns(query.scope);
 		const clauses = ["scope_kind = $2", "owner_id = $3", "id > $4"];
-		const params: SqlValue[] = [scope.scopeKind, scope.ownerId, cursorId(cursor) ?? -1];
+		const params: SqlValue[] = [scope.scopeKind, scope.ownerId, scanStart(cursor, "ascending").after ?? -1];
 		if (query.kind !== undefined) {
 			clauses.push(`kind = $${params.length + 2}`);
 			params.push(encodeIndexedString(query.kind));
@@ -680,12 +716,12 @@ export class PostgresStorage implements Storage {
 				?.record_type;
 			const earlier = claimed.get(id);
 			if (table === "conversation" || table === "entry" || table === "document") {
-				if (existing !== undefined) throw new Error(`ID ${id} already belongs to ${existing}`);
-				if (earlier !== undefined) throw new Error(`ID ${id} is written more than once`);
+				if (existing !== undefined) throw new BatchRefused(`ID ${id} already belongs to ${existing}`);
+				if (earlier !== undefined) throw new BatchRefused(`ID ${id} is written more than once`);
 			} else {
 				if (existing !== undefined && existing !== table)
-					throw new Error(`ID ${id} already belongs to ${existing}`);
-				if (earlier !== undefined && earlier !== table) throw new Error(`ID ${id} is written as two record types`);
+					throw new BatchRefused(`ID ${id} already belongs to ${existing}`);
+				if (earlier !== undefined && earlier !== table) throw new BatchRefused(`ID ${id} is written as two record types`);
 			}
 			claimed.set(id, table);
 		}
@@ -711,26 +747,26 @@ export class PostgresStorage implements Storage {
 			switch (write.type) {
 				case "document.create":
 					if (action.create !== undefined || action.content !== undefined || action.copy !== undefined) {
-						throw new Error(`Document ${id} has more than one content command`);
+						throw new BatchRefused(`Document ${id} has more than one content command`);
 					}
 					action.create = write.record;
 					action.content = write.content;
 					break;
 				case "document.copy":
 					if (action.create !== undefined || action.content !== undefined || action.copy !== undefined) {
-						throw new Error(`Document ${id} has more than one content command`);
+						throw new BatchRefused(`Document ${id} has more than one content command`);
 					}
 					action.create = write.record;
 					action.copy = write.source;
 					break;
 				case "document.change":
 					if (action.content !== undefined || action.copy !== undefined) {
-						throw new Error(`Document ${id} has more than one content command`);
+						throw new BatchRefused(`Document ${id} has more than one content command`);
 					}
 					action.content = write.content;
 					break;
 				case "document.retire":
-					if (action.retire) throw new Error(`Document ${id} is retired more than once`);
+					if (action.retire) throw new BatchRefused(`Document ${id} is retired more than once`);
 					action.retire = true;
 					break;
 			}
@@ -745,21 +781,21 @@ export class PostgresStorage implements Storage {
 		const liveCounts = new Map<string, number>();
 		for (const [id, action] of actions) {
 			if (action.copy !== undefined && actions.has(action.copy.id)) {
-				throw new StorageRejected(`Document copy ${id} source is changed in the copy batch`);
+				throw new BatchRefused(`Document copy ${id} source is changed in the copy batch`);
 			}
 			const row = await executor.get<JsonRow>("SELECT record FROM pi_durable.documents WHERE session_id = $1 AND id = $2", id);
 			const existing = row === undefined ? undefined : parseJson<DocumentRecord>(row.record);
-			if (action.create === undefined && existing === undefined) throw new Error(`Unknown document: ${id}`);
-			if (action.create !== undefined && existing !== undefined) throw new Error(`Document ${id} already exists`);
-			if (existing?.retiredAt !== undefined) throw new Error(`Document ${id} is retired`);
+			if (action.create === undefined && existing === undefined) throw new BatchRefused(`Unknown document: ${id}`);
+			if (action.create !== undefined && existing !== undefined) throw new BatchRefused(`Document ${id} already exists`);
+			if (existing?.retiredAt !== undefined) throw new BatchRefused(`Document ${id} is retired`);
 			if (action.content?.kind === "delta") {
 				const previous = await executor.get<{ readonly version: number }>(
 					"SELECT version FROM pi_durable.document_revisions WHERE session_id = $1 AND document_id = $2 ORDER BY seq DESC LIMIT 1",
 					id,
 				);
-				if (previous === undefined) throw new Error(`Document ${id} delta has no base`);
+				if (previous === undefined) throw new BatchRefused(`Document ${id} delta has no base`);
 				if (previous.version !== action.content.version) {
-					throw new Error(`Document ${id} version transition requires a base`);
+					throw new BatchRefused(`Document ${id} version transition requires a base`);
 				}
 			}
 			const record = action.create ?? existing!;
@@ -771,7 +807,7 @@ export class PostgresStorage implements Storage {
 			liveCounts.set(key, live);
 		}
 		for (const live of liveCounts.values()) {
-			if (live > 1) throw new Error("Document address already has a current incarnation");
+			if (live > 1) throw new BatchRefused("Document address already has a current incarnation");
 		}
 	}
 
@@ -873,7 +909,7 @@ export class PostgresStorage implements Storage {
 			if (action.copy !== undefined) {
 				try {
 					const stored = await materializeDocument(executor, action.copy.id, action.copy.at);
-					if (stored === undefined) throw new Error(`Fork source document ${action.copy.id} cannot be read`);
+					if (stored === undefined) throw new BatchRefused(`Fork source document ${action.copy.id} cannot be read`);
 					const create = action.create!;
 					if (
 						stored.record.scope.kind !== "conversation" ||
@@ -883,12 +919,12 @@ export class PostgresStorage implements Storage {
 						stored.record.history !== create.history ||
 						stored.record.fork !== create.fork
 					) {
-						throw new Error(`Fork source document ${action.copy.id} does not match the copied record`);
+						throw new BatchRefused(`Fork source document ${action.copy.id} does not match the copied record`);
 					}
 					content = { kind: "base", version: stored.version, value: stored.value };
 				} catch (error) {
-					if (error instanceof StorageRejected) throw error;
-					throw new StorageRejected(`Document copy ${id} was rejected`, { cause: error });
+					if (!(error instanceof BatchRefused || error instanceof StorageRequestError)) throw error;
+					throw new BatchRefused(`Document copy ${id} was rejected`, { cause: error });
 				}
 			}
 			let record: DocumentRecord;

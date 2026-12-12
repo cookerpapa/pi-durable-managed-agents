@@ -61,7 +61,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
                 extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
             });
             harness = opened.harness;
-            harness.subscribeCommits(delivery.observe);
+            harness.observeCommits({ advance: delivery.observe, end() {} });
             return { ...opened, delivery };
         }
         await turns.configure(target, { model: { provider: "pma-test", modelId: "faux-1" } });
@@ -88,8 +88,42 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             worker.harness.resume();
             await worker.harness.waitForIdle(context);
         };
-        return { first, send, status, claims, records, initial, turn, start, flush, takeover, executions: () => executions };
+        return { sessionId, first, send, status, claims, records, initial, turn, start, flush, takeover, executions: () => executions };
     }
+
+    it("holds the original lease through a sleeping model retry even if compaction finishes", async () => {
+        const { sessionId, initial, start, records, flush, claims, turn } = await scenario();
+        initial.faux.setResponses([
+            fauxAssistantMessage("temporary", { stopReason: "error", errorMessage: "429 Too Many Requests" }),
+            fauxAssistantMessage("recovered"),
+        ]);
+        try {
+            await start(initial);
+            const sleeping = records.findIndex(({ record }) => record.kind === "commit" &&
+                record.writes.some((write) => write.type === "task" && write.value.state.status === "sleeping"));
+            expect(sleeping).toBeGreaterThan(0);
+            await flush(sleeping + 1);
+            const client = await pool.connect();
+            try {
+                await client.query("BEGIN");
+                await client.query(`
+                    INSERT INTO pi_durable.tasks(session_id,id,conversation_id,kind,status,abort_requested,background,record)
+                    VALUES ($1,1000,1,'"pi.compaction"','terminal',false,true,'{}')
+                `, [sessionId]);
+                await client.query("SET CONSTRAINTS ALL IMMEDIATE");
+                expect((await client.query(
+                    "SELECT state,lease_id IS NOT NULL AS leased FROM pma_platform.turns WHERE id=$1", [turn],
+                )).rows).toEqual([{ state: "running", leased: true }]);
+            } finally {
+                await client.query("ROLLBACK");
+                client.release();
+            }
+            await flush();
+            expect(await claims()).toEqual([{ id: turn, state: "completed" }]);
+        } finally {
+            await initial.harness.close(context);
+        }
+    }, 12_000);
 
     it("adopts one steer after tools and the oldest remaining mail at yield while PG is behind", async () => {
         const { initial, start, first, send, status, claims, turn, flush } = await scenario();

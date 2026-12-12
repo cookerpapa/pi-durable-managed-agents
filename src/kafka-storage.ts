@@ -1,5 +1,5 @@
-import type { Context } from "@earendil-works/chord";
-import { MemoryStorage, StorageRejected, type DocumentContent, type DocumentRecord, type Id, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import { MemoryStorage, type CommitResult, type DocumentContent, type DocumentRecord, type Id, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { restoreDrafts, type DraftStart } from "./kafka-drafts.ts";
 import { inTransaction, SessionQueries } from "./postgres.ts";
@@ -166,38 +166,53 @@ export class KafkaSessionStorage extends MemoryStorage {
         return this.nextObjectId++ as I;
     }
 
-    override async commit(writes: readonly StorageWrite[], _context: Context): Promise<Seq> {
+    override async commit(
+        batches: readonly (readonly StorageWrite[])[], receive: (index: number, seq: Seq) => void, _context: Context,
+    ): Promise<CommitResult> {
         const owner = this.owner;
         this.assertOwner(owner);
-        const detached = structuredClone(writes);
-        const write = this.pending.then(async () => {
-            this.assertOwner(owner);
-            const prepared = this.prepareCommit(detached);
+        const detached = structuredClone(batches);
+        const write = this.pending.then(async (): Promise<CommitResult> => {
+            const seqs: Seq[] = [];
             try {
-                this.nextObjectId = nativeNextId(prepared.writes, this.nextObjectId);
-                const record = {
-                    kind: "commit", sessionId: this.sessionId, epoch: this.epoch,
-                    seq: prepared.seq, writes: prepared.writes, nextId: this.nextObjectId,
-                } as const;
-                const position = await this.writer.publish(record);
-                this.lastPosition = position;
-                const seq = prepared.apply();
-                this.nextSequence = seq + 1;
-                this.storedBytes += position.bytes ?? Buffer.byteLength(JSON.stringify(record));
-                return seq;
+                for (const batch of detached) {
+                    this.assertOwner(owner, true);
+                    let prepared;
+                    try {
+                        prepared = this.prepareCommit(batch);
+                    } catch (refused) {
+                        return { kind: "refused", stored: seqs.length, refused };
+                    }
+                    const record = {
+                        kind: "commit", sessionId: this.sessionId, epoch: this.epoch,
+                        seq: prepared.seq, writes: prepared.writes, nextId: nativeNextId(batch, this.nextObjectId),
+                    } as const;
+                    const position = await this.writer.publish(record);
+                    this.lastPosition = position;
+                    seqs.push(record.seq);
+                    prepared.apply();
+                    this.nextObjectId = Math.max(this.nextObjectId, record.nextId);
+                    this.nextSequence = record.seq + 1;
+                    this.storedBytes += position.bytes ?? Buffer.byteLength(JSON.stringify(record));
+                }
+                return { kind: "stored", stored: seqs.length };
             } catch (error) {
-                this.failed = error;
-                throw error;
+                this.failed = error || new Error("Unknown Kafka commit outcome", { cause: error });
+                throw this.failed;
+            } finally {
+                // An uncertain send cannot undo acknowledgements for earlier records.
+                for (const [index, seq] of seqs.entries()) receive(index, seq);
             }
         });
         this.pending = write.catch(() => {});
         return write;
     }
 
-    private assertOwner(owner?: Owner): void {
+    private assertOwner(owner?: Owner, admitted = false): void {
+        if (!admitted && this.closing) throw new Error("KafkaSessionStorage is closed");
         if (this.failed) throw this.failed;
-        if (!owner || owner !== this.owner || owner.signal.aborted || this.closing) {
-            throw new StorageRejected("Session Kafka writer has no active Turn lease");
+        if (!owner || owner !== this.owner || owner.signal.aborted) {
+            throw new Error("Session Kafka writer has no active Turn lease");
         }
     }
 

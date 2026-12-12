@@ -4,7 +4,9 @@ import { Pool } from "pg";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, UserEntry, type DocumentId, type EntryId, type StorageWrite } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
+import { commitWrites, registerStorageConformance } from "@earendil-works/pi-durable/testing";
+import { KafkaSessionStorage } from "../src/kafka-storage.ts";
+import type { KafkaWriter } from "../src/kafka-writer.ts";
 import { migratePostgres, PostgresStorage, SessionLeaseLost } from "../src/index.ts";
 import { EntryHistoryCache } from "../src/entry-history-cache.ts";
 import { openHarness } from "./fixtures/harness.ts";
@@ -28,6 +30,70 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
     });
     afterAll(() => pool?.end());
 
+    async function withKafkaStorage(
+        use: (storage: KafkaSessionStorage) => Promise<void>,
+        publish: KafkaWriter["publish"] = async () => ({ offset: 0n, partition: 0 }),
+        expectedFailure?: Error,
+    ) {
+        const sessionId = randomUUID(), leaseId = randomUUID();
+        await pool.query(`
+            WITH f AS (INSERT INTO pma_platform.session_fencing (session_id) VALUES ($1)),
+                 s AS (INSERT INTO pi_durable.sessions (session_id) VALUES ($1))
+            INSERT INTO pma_platform.turns (id,session_id,state,model_snapshot,lease_id,lease_until)
+            VALUES (gen_random_uuid(),$1,'running','{}',$2,clock_timestamp()+interval '5 minutes')
+        `, [sessionId, leaseId]);
+        const storage = await KafkaSessionStorage.open(pool, {
+            topic: randomUUID(), publish, async disconnect() {}, async *readSession() {},
+        }, { sessionId, leaseId, epoch: "1" }, new AbortController().signal);
+        try {
+            await use(storage);
+        } finally {
+            await pool.query("DELETE FROM pma_platform.turns WHERE session_id=$1", [sessionId]);
+            if (expectedFailure) await expect(storage.close(context)).rejects.toBe(expectedFailure);
+            else await storage.close(context);
+        }
+    }
+
+    registerStorageConformance({ describe, it, expect }, "Kafka storage contract", withKafkaStorage);
+
+    const note = (id: number): StorageWrite[] => [{
+        type: "entry", value: { id: id as EntryId, conversationId: ROOT_CONVERSATION_ID, kind: "test.note", data: id },
+    }];
+
+    it("receipts only acknowledged Kafka batches and retires the writer after an uncertain send", async () => {
+        const receipts: number[][] = [];
+        const failure = new Error("ACK lost");
+        let sent = 0;
+        await withKafkaStorage(async (storage) => {
+            const receive = (index: number, seq: number) => receipts.push([index, seq]);
+            await expect(storage.commit([note(2), note(3), note(4)], receive, context)).rejects.toBe(failure);
+            await expect(storage.commit([note(5)], receive, context)).rejects.toBe(failure);
+            expect(await storage.entry(2 as EntryId, context)).toBeDefined();
+            expect(await storage.entry(3 as EntryId, context)).toBeUndefined();
+        }, async () => {
+            if (++sent === 2) throw failure;
+            return { offset: 0n, partition: 0 };
+        }, failure);
+        expect(sent).toBe(2);
+        expect(receipts).toEqual([[0, 1]]);
+    });
+
+    it("does not receipt a PG prefix on an unexpected statement failure", async () => {
+        const sessionId = randomUUID();
+        const storage = await PostgresStorage.open(pool, sessionId);
+        try {
+            // A physical conflict outside Durable's record ID checks forces an SQL error in batch two.
+            await pool.query("INSERT INTO pi_durable.entries VALUES ($1,3,1,NULL,1,'{}')", [sessionId]);
+            const receipts: number[] = [];
+            await expect(storage.commit([note(2), note(3)], (_, seq) => receipts.push(seq), context))
+                .rejects.toMatchObject({ code: "23505" });
+            expect(receipts).toEqual([]);
+            expect(await storage.entry(2 as EntryId, context)).toBeUndefined();
+        } finally {
+            await storage.close(context);
+        }
+    });
+
     registerStorageConformance({ describe, it, expect }, "native storage contract", async (use) => {
         const storage = await PostgresStorage.open(pool, randomUUID());
         try {
@@ -43,7 +109,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
         try {
             const results = await Promise.all([left, right].map(async (store, index) => {
                 const id = await store.mintId<EntryId>();
-                const seq = await store.commit([
+                const seq = await commitWrites(store, [
                     { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
                     { type: "entry", value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "test.note", data: index } },
                 ], context);
@@ -108,8 +174,8 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
         const first = await PostgresStorage.open(pool, sessionId);
         const stale = await PostgresStorage.open(pool, sessionId);
         try {
-            await first.commit([{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], context);
-            await expect(stale.commit([], context)).rejects.toThrow("advanced this Session");
+            await commitWrites(first, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], context);
+            await expect(commitWrites(stale, [], context)).rejects.toThrow("advanced this Session");
             const id = await first.mintId<EntryId>();
             const entry = { type: "entry" as const, value: {
                 id, conversationId: ROOT_CONVERSATION_ID, kind: "test.note",
@@ -120,7 +186,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
                 scope: { kind: "conversation" as const, conversationId: ROOT_CONVERSATION_ID },
                 kind: "test.doc", history: "rewindable" as const, fork: "asOf" as const,
             } };
-            await expect(first.commit([entry, {
+            await expect(commitWrites(first, [entry, {
                 ...invalid,
                 source: {
                     id: await first.mintId<import("@earendil-works/pi-durable").DocumentId>(),
@@ -128,7 +194,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
                 },
             }], context)).rejects.toThrow("Document copy");
             expect(await first.entry(id, context)).toBeUndefined();
-            expect(await first.commit([entry], context)).toBe(2);
+            expect(await commitWrites(first, [entry], context)).toBe(2);
         } finally {
             await Promise.all([first.close(context), stale.close(context)]);
         }
@@ -139,7 +205,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
         const first = await PostgresStorage.open(pool, sessionId);
         try {
             const id = await first.mintId<DocumentId>();
-            await first.commit([{
+            await commitWrites(first, [{
                 type: "document.create",
                 record: { id, scope: { kind: "session" }, kind: "test.live" },
                 content: { kind: "base", version: 1, value: { text: "" } },
@@ -151,11 +217,11 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
                 content: { kind: "delta", version: 1, ops: [["s", ["text"], "draft"]] },
             };
             try {
-                await expect(first.commit([{
+                await expect(commitWrites(first, [{
                     ...delta, content: { ...delta.content, version: 2 },
                 }], context)).rejects.toThrow("version transition requires a base");
-                expect(await first.commit([delta], context)).toBe(2);
-                await expect(stale.commit([delta], context)).rejects.toThrow("advanced this Session");
+                expect(await commitWrites(first, [delta], context)).toBe(2);
+                await expect(commitWrites(stale, [delta], context)).rejects.toThrow("advanced this Session");
             } finally {
                 await stale.close(context);
             }
@@ -166,14 +232,14 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
                 INSERT INTO pma_platform.turns (id,session_id,model_snapshot,state,lease_id,lease_until)
                 VALUES (gen_random_uuid(),$1,'{}','running',$2,clock_timestamp()+interval '30 seconds')
             `, [sessionId, leaseId]);
-            await expect(first.commit([delta], context)).rejects.toBeInstanceOf(SessionLeaseLost);
+            await expect(commitWrites(first, [delta], context)).rejects.toBeInstanceOf(SessionLeaseLost);
 
             const successor = await PostgresStorage.open(pool, sessionId, { sessionId, epoch: "1", leaseId });
             try {
                 expect(await successor.document(id, "current", context)).toMatchObject({
                     value: { text: "draft" }, deltasSinceBase: 1,
                 });
-                expect(await successor.commit([delta], context)).toBe(3);
+                expect(await commitWrites(successor, [delta], context)).toBe(3);
             } finally {
                 await successor.close(context);
             }

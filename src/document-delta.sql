@@ -31,10 +31,10 @@ BEGIN
     SELECT retired_at INTO retired_at_seq
     FROM pi_durable.documents WHERE session_id = target_session AND id = target_document;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'Unknown document: %', target_document;
+        RAISE EXCEPTION 'Unknown document: %', target_document USING ERRCODE='PMA02';
     END IF;
     IF retired_at_seq IS NOT NULL THEN
-        RAISE EXCEPTION 'Document % is retired', target_document;
+        RAISE EXCEPTION 'Document % is retired', target_document USING ERRCODE='PMA02';
     END IF;
 
     SELECT version INTO previous_version
@@ -42,10 +42,10 @@ BEGIN
     WHERE session_id = target_session AND document_id = target_document
     ORDER BY seq DESC LIMIT 1;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'Document % delta has no base', target_document;
+        RAISE EXCEPTION 'Document % delta has no base', target_document USING ERRCODE='PMA02';
     END IF;
     IF previous_version <> delta_version THEN
-        RAISE EXCEPTION 'Document % version transition requires a base', target_document;
+        RAISE EXCEPTION 'Document % version transition requires a base', target_document USING ERRCODE='PMA02';
     END IF;
 
     INSERT INTO pi_durable.document_revisions (session_id, document_id, seq, kind, version, content)

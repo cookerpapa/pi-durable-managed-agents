@@ -1,4 +1,5 @@
-import type { Context, JsonValue } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
 import {
     AgentDoc,
@@ -111,7 +112,7 @@ export function createSubagentExtension(storage: Storage, sendPlatform?: Platfor
                 const settled = await request.wait(context);
                 if (settled.status !== "done" || settled.type !== "input") {
                     return {
-                        content: [{ type: "text", text: "Subagent did not finish: " + (settled.reason ?? settled.status) }],
+                        output: [{ type: "text", text: "Subagent did not finish: " + (settled.reason ?? settled.status) }],
                         details,
                         isError: true,
                     };
@@ -122,7 +123,7 @@ export function createSubagentExtension(storage: Storage, sendPlatform?: Platfor
                     .flatMap((message) => message.content.filter((part) => part.type === "text"));
                 if (!content?.length) throw new Error("The subagent's saved answer has no text");
                 return {
-                    content: [{ type: "text" as const, text: "Answer from subagent conversation " + childId + "." }, ...content],
+                    output: [{ type: "text" as const, text: "Answer from subagent conversation " + childId + "." }, ...content],
                     details,
                 };
             },

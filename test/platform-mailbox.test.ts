@@ -43,7 +43,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
         const delivery = createPlatformMailDelivery(mailbox, address.sessionId, () => harness, undefined, hints);
         const opened = await openHarness(storage, { extensions: [delivery.extension] });
         harness = opened.harness;
-        harness.subscribeCommits(delivery.observe);
+        harness.observeCommits({ advance: delivery.observe, end() {} });
         return { ...opened, storage, delivery };
     }
 

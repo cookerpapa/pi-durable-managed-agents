@@ -17,10 +17,11 @@ async function openControlledHarness() {
     const storage = await openNodeSqliteStorage(":memory:");
     const writes: StorageWrite[] = [];
     const commit = storage.commit.bind(storage);
-    storage.commit = async (batch, context) => {
-        const seq = await commit(batch, context);
-        writes.push(...structuredClone(batch));
-        return seq;
+    storage.commit = async (batches, receive, context) => {
+        return commit(batches, (index, seq) => {
+            writes.push(...structuredClone(batches[index]));
+            receive(index, seq);
+        }, context);
     };
 
     const base = createModels();
@@ -56,14 +57,14 @@ async function openControlledHarness() {
             return typeof value === "function" ? value.bind(target) : value;
         },
     });
-    const execute = vi.fn(async ({ text }: { text: string }) => ({ content: [{ type: "text" as const, text }] }));
+    const execute = vi.fn(async ({ text }: { text: string }) => ({ output: [{ type: "text" as const, text }] }));
     const registry = createRegistry();
     registry.install(defineExtension({
         name: "tool-stream-test",
         tools: [defineTool({ name: "echo", description: "Echo text", parameters: Type.Object({ text: Type.String() }), execute })],
     }));
     const harness = await Harness.open(storage, { registry, models: withCompleteToolCalls(models), settings: {
-        retry: { enabled: false },
+        retry: { enabled: false }, progress: { persistWithinMs: 0 },
     } }, context);
     const model = faux.getModel();
     const root = await harness.root(context, { agent: { model: { provider: model.provider, modelId: model.id } } });

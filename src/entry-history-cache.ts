@@ -78,14 +78,14 @@ export class EntryHistoryCache {
         while (this.usedBytes > this.maxBytes) this.discard(this.sessions.keys().next().value!);
     }
 
-    page(sessionId: string, conversationId: ConversationId, lower: number, upper: number, limit: number) {
+    page(sessionId: string, conversationId: ConversationId, lower: number, upper: number, limit: number, ascending = false) {
         const rows = [] as CachedEntry[];
         const history = this.get(sessionId);
         for (const row of history?.entries.values() ?? []) {
             const entry = row.entry;
             if (entry.conversationId === conversationId && entry.id >= lower && entry.id <= upper) rows.push(row);
         }
-        rows.sort((a, b) => b.entry.id - a.entry.id);
+        rows.sort((a, b) => ascending ? a.entry.id - b.entry.id : b.entry.id - a.entry.id);
         return new Map(rows.slice(0, limit).map((row) => [row.entry.id, row]));
     }
 

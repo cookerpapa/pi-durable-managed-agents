@@ -1,4 +1,4 @@
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import {
     ConversationBusy,
     defineExtension,
@@ -37,7 +37,8 @@ async function resumeQueued(conversation: Conversation, requestId: string, conte
         tx.placeSubmission(receipt.id, entry.id);
         inbox.items.splice(index, 1);
         const taskId = await tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId: id });
-        live.run = { taskId, inputs: [receipt.id] };
+        live.run = { taskId, inputs: [receipt.id], first: entry.id, turns: 0 };
+        delete live.runFailure;
         return receipt.id;
     }, context);
 }
@@ -117,7 +118,7 @@ export function createPlatformMailDelivery(
         extension: defineExtension({
             name: "platform-mail",
             hooks: [hook(GenerationTask, {
-                async afterTools(_assistant, _results, api, context) {
+                async afterTools(_assistant, _results, api, context): Promise<undefined> {
                     const id = api.conversationId;
                     const existing = reserved.get(id)?.[0];
                     const hint = steerHints?.get(id);

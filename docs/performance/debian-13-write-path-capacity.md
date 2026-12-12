@@ -62,3 +62,26 @@ The follow-up used the production Worker storage and Projector on the same host,
 | 4,608 | 2 | 45 s | 15,458 | 15,452 | 6 ms | 566 → 858 |
 
 Before bulk SQL, one Projector applied 5,721 batches/s at 3,072 loops while Kafka confirmed 10,286 batches/s. With bulk SQL it kept pace in the same load shape. At 4,608 loops the single Projector fell slightly behind and two approximately kept pace over the measured window. All four runs drained completely and verified the native commit and tool result counts.
+
+## Pi Durable 1.10.0 upgrade check, 2026-12-12
+
+This run checks the two storage paths under the same simulated load. It uses eight Node 24.12.0 load processes, a real Harness per Session and a single claimed Turn per loop. The model generates four characters per simulated token at 12 tokens/s, calls an echo tool, and returns a 196-character answer. One in four tool results contains 16 KiB of base64 text. The driver continues through `onYield`, so the measured loop excludes mailbox admission, scheduling, and cold start. Automatic compaction is off. The adapter delivers complete tool calls and streams text. On 1.10.0, `progress.persistWithinMs=0` keeps text checkpoints in the write stream.
+
+PostgreSQL 17 used 128 MiB shared buffers and fsync. Direct writes used 24 connections per pool at most. Each Kafka process used one producer with 2 ms linger and all ISR acknowledgements. Three brokers, 12 partitions, replication factor 3, minimum ISR 2 and two Projectors shared the host. Each Projector used a pool of six and the native bulk projection with asynchronous PG commit. Pure draft deltas stayed in Kafka. PostgreSQL recorded the reference needed to replay them.
+
+After 10 seconds of warmup, the driver counted accepted native batches and timed each storage call through completion. Tool start spans the model response hook through the operation memo commit. Backlog estimates subtract the sum of sampled partition positions from confirmed records. Startup may already have built up a queue. Every run drained and matched the native sequence totals, completed Turn counts and tool result counts in PostgreSQL.
+
+| SDK | Path | Loops | Window | Batches/s | Commit P95 | Tool start P95 | Backlog at start → end |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.0.0 at `2bdda99` | PG | 768 | 45 s | 3,705 | 83 ms | 505 ms | — |
+| 1.0.0 at `2bdda99` | Kafka | 768 | 45 s | 4,474 | 4 ms | 17 ms | 2,797 → 760 |
+| 1.10.0 | PG | 768 | 45 s | 4,560 | 19 ms | 112 ms | — |
+| 1.10.0 | Kafka | 768 | 45 s | 4,646 | 5 ms | 22 ms | 5,784 → 857 |
+| 1.10.0 | PG | 1,792 | 45 s | 9,158 | 370 ms | 2,196 ms | — |
+| 1.10.0 | Kafka | 1,792 | 45 s | 9,449 | 75 ms | 356 ms | 86,614 → 1,406 |
+
+The earlier 25-second samples at 1,792 loops returned 5,387 batches/s for direct PG and 10,242 for Kafka, with commit P95 of 408 and 57 ms. At 4,608 loops, Kafka reached 18,121 batches/s over 25 seconds with 476 ms commit P95 and 2,433 ms tool startup P95. The driver waits for each loop to complete work before issuing more. Slower loops therefore reduce offered load. Short windows, different starting backlogs and host contention limit capacity comparisons. The older capacity sweep used a different workload. The 768-loop Kafka sample met both latency targets in this run. Neither 1,792-loop sample did.
+
+A separate Worker test used PostgreSQL, a simulated Kafka acknowledgement and delayed projection. One hundred sequential echo calls produced 906 native commits, four Harness inspections and nine local submission scans through settlement. The next Turn reused the Harness. The first tool boundary adopted the steer and the answer boundary adopted the follow-up. These are in-memory API counts, independent of PostgreSQL query counts.
+
+For a separate cold start, the harness created 2,000 one-KiB user entries followed by two exchanges and a native compaction. A fresh Kafka-backed storage instance loaded 2,006 entry rows (2,281,092 encoded bytes) in ten SQL statements total for the snapshot, including transaction setup. The reopened Harness read one latest entry and four entries in its context range from memory. The resulting context contained the summary and excluded the old body. This separates the remaining cold load cost from the SDK's hot reads.

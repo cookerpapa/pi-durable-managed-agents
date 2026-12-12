@@ -1,3 +1,4 @@
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { execFile, fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -236,13 +237,13 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
         "SELECT pg_postmaster_start_time()::text AS started",
     )).rows[0].started;
     try {
-        await first.commit([
+        await commitWrites(first, [
             { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
             { type: "document.create", record: { id: docId, kind: "pi.live", history: "latest", fork: "initial",
                 scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } },
             content: { ...base, value: { generation: { attempt: 1 } } } },
         ], context);
-        const draftSeq = await first.commit([{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
+        const draftSeq = await commitWrites(first, [{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
             ops: [["s", ["generation", "message"], { content: [{ type: "text", text: "first" }] }]] } }], context);
         await first.waitUntilProjected(signal);
         const anchor = await readDraft();
@@ -254,14 +255,14 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
             [applicationName],
         );
         expect(disconnected.some(row => row.closed)).toBe(true);
-        await first.commit([{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
+        await commitWrites(first, [{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
             ops: [["a", textPath, " second"]] } }], context);
         await first.waitUntilProjected(signal);
         expect(await readPostmaster()).toBe(started);
         expect(await readDraft()).toEqual(anchor);
 
         expect(await first.park(firstLease)).toBe(true);
-        await expect(first.commit([], context)).rejects.toThrow("no active Turn lease");
+        await expect(commitWrites(first, [], context)).rejects.toThrow("no active Turn lease");
         await first.close(context);
         const reopened = await KafkaSessionStorage.open(pool, writer, firstLease, signal);
         try {
@@ -282,7 +283,7 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
             const stale = { ...thirdDraft, content: { kind: "delta", version: 1, ops: [["a", textPath, " stale"]] } } as const;
             await writer.publish({ kind: "commit", sessionId, epoch: "1", nextId: docId+1,
                 seq: (draftSeq+2) as Seq, writes: [stale] });
-            await second.commit([thirdDraft], context);
+            await commitWrites(second, [thirdDraft], context);
             await second.waitUntilProjected(signal);
             expect(await readDraft()).toEqual(anchor);
 
@@ -291,7 +292,7 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
                 expect((await third.document(docId, "current", context))?.value).toMatchObject({
                     generation: { message: { content: [{ text: "first second third" }] } },
                 });
-                await third.commit([{ type: "document.change", id: docId, content: base }], context);
+                await commitWrites(third, [{ type: "document.change", id: docId, content: base }], context);
                 await third.waitUntilProjected(signal);
                 expect(await readDraft()).toEqual({ start: null, count: 1 });
             } finally { await third.close(context); }
@@ -349,7 +350,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
                 replay: "safe",
                 execute: async () => {
                     executions++;
-                    return { content: [{ type: "text", text: "MANAGED_TOOL" }] };
+                    return { output: [{ type: "text", text: "MANAGED_TOOL" }] };
                 },
             })],
         })],

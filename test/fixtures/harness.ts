@@ -27,6 +27,7 @@ export async function openTarget(target: Target, pool?: Pool): Promise<Storage> 
 
 export async function openHarness(storage: Storage, options: {
     slow?: boolean;
+    replay?: "safe" | "unsafe";
     subagents?: boolean;
     hooks?: readonly HookRegistration[];
     extensions?: readonly Extension[];
@@ -48,11 +49,11 @@ export async function openHarness(storage: Storage, options: {
             name: "echo",
             description: "Return a test value",
             parameters: Type.Object({ text: Type.String() }),
-            replay: "safe",
+            replay: options.replay ?? "safe",
             execute: async ({ text }, api, toolContext) => {
                 const operationId = await api.memo("operation-id", randomUUID(), toolContext);
                 const result = options.execute ? await options.execute(operationId, text) : text;
-                return { content: [{ type: "text", text: result }] };
+                return { output: [{ type: "text", text: result }] };
             },
         })],
     }));
@@ -61,7 +62,7 @@ export async function openHarness(storage: Storage, options: {
     const harness = await Harness.open(storage, {
         models,
         registry,
-        settings: { compaction: { enabled: false, keepRecentTokens: 40 } },
+        settings: { progress: { persistWithinMs: 0 }, compaction: { enabled: false, keepRecentTokens: 40 } },
     }, context);
     const model = faux.getModel();
     const root = await harness.root(context, { agent: { model: { provider: model.provider, modelId: model.id } } });

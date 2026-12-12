@@ -17,3 +17,5 @@ Wake estimates expire independently of WebSocket liveness. A late claim still ne
 The fence publisher scans pending Sessions in key order with bounded concurrent deliveries. A delayed acknowledgement consumes one slot. An uncertain producer retires and its replacement can restart the scan from the beginning. Only projection clears a reservation.
 
 Loss of a lease starts a local cleanup deadline. A stuck Harness retains its slot. Once that deadline passes, the Worker stops claiming, lets healthy Sessions renew and finish within a bounded drain, then exits for replacement. Long-running work under a healthy lease has no cleanup deadline.
+
+Pi Durable 1.10.0 may group several ordered commits. Each accepted batch keeps its own sequence and Kafka record. The Worker acknowledges only the durable prefix. A validation refusal stops the group, and an uncertain write ends the writer. The PG path commits the accepted prefix together. Sleeping tasks keep their Turn and lease through retry. Pi owns in-process timers. Worker wake hints only reduce inspection work. Progress uses immediate persistence after the SDK throttle.

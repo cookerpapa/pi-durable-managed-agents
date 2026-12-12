@@ -8,7 +8,7 @@ BEGIN
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = target_session FOR UPDATE;
 
     IF EXISTS (SELECT 1 FROM pi_durable.tasks
-               WHERE session_id = target_session AND status IN ('pending','running','waiting','completing'))
+               WHERE session_id = target_session AND status IN ('pending','running','waiting','sleeping','completing'))
         OR EXISTS (SELECT 1 FROM pma_platform.user_or_agent_messages
                    WHERE session_id = target_session AND (state = 'sending' OR (empty_only AND state = 'pending'))) THEN
         RETURN false;

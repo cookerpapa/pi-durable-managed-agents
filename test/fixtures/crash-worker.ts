@@ -1,7 +1,6 @@
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { hook, LiveDoc, ROOT_CONVERSATION_ID, ToolTask } from "@earendil-works/pi-durable";
+import { hook, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type LiveState } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
-import { setTimeout } from "node:timers/promises";
 import { context, openHarness, openTarget, type Target } from "./harness.ts";
 
 const target = JSON.parse(process.argv[2]) as Target;
@@ -10,6 +9,7 @@ const pool = target.kind === "postgres" ? new Pool({ connectionString: process.e
 const store = await openTarget(target, pool);
 const { harness, root, faux } = await openHarness(store, {
     slow: mode === "partial",
+    replay: mode === "unsafe" ? "unsafe" : "safe",
     subagents: mode === "subagent" || mode === "send_message",
     hooks: mode === "send_message" ? [hook(ToolTask, {
         async afterTool(call, result) {
@@ -65,19 +65,25 @@ if (mode === "send_message") {
         ? [fauxAssistantMessage("Visible draft. ".repeat(100))]
         : [fauxAssistantMessage(fauxToolCall("echo", { text: "incomplete tool" }), { stopReason: "toolUse" })]);
 }
-await root.submit({ type: "input", content: "Begin the crash test", requestId: "crash-test" }, context);
-
 if (mode === "partial") {
-    while (true) {
-        const live = await harness.snapshot(LiveDoc, root.id, context);
-        const text = live?.generation?.message?.content.find((item) => item.type === "text")?.text;
-        if (text && text.startsWith("Visible draft.")) {
-            process.send?.({ text });
-            break;
-        }
-        await setTimeout(20);
-    }
+    // A snapshot can lead the durable commit, even with a zero persistence window.
+    const observation = harness.observeCommits({
+        advance({ changes }) {
+            for (const change of changes) {
+                if (change.type !== "document" || change.kind !== "change" || change.record.kind !== LiveDoc.definition.kind) continue;
+                const live = change.value as LiveState;
+                const text = live.generation?.message?.content.find((item) => item.type === "text")?.text;
+                if (text?.startsWith("Visible draft.")) {
+                    observation.detach();
+                    process.send?.({ text });
+                    return;
+                }
+            }
+        },
+        end() {},
+    });
 }
+await root.submit({ type: "input", content: "Begin the crash test", requestId: "crash-test" }, context);
 
 // The parent terminates this process without running Harness.close().
 setInterval(() => {}, 60_000);

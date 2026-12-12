@@ -18,7 +18,7 @@ type PendingRevision = { seq: number; content: DocumentChange["content"] };
 type PendingDocument = ObjectId & { changes: PendingRevision[] };
 type SessionRange = { session_id: string; epoch: string; first_seq: number; next_seq: string; next_id: number };
 
-const taskStates = new Set(["pending", "running", "waiting", "completing", "terminal"]);
+const taskStates = new Set(["pending", "running", "waiting", "sleeping", "completing", "terminal"]);
 const submissionStates = new Set(["queued", "placed", "done", "unanswered"]);
 const objectKey = (sessionId: string, id: string | number) => sessionId + "/" + id;
 

@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS pi_durable.tasks (
     id bigint NOT NULL,
     conversation_id bigint NOT NULL,
     kind text COLLATE "C" NOT NULL,
-    status text NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'completing', 'terminal')),
+    status text NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
     abort_requested boolean NOT NULL,
     background boolean NOT NULL,
     record text NOT NULL,

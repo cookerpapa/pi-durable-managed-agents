@@ -40,7 +40,7 @@ export function createSendMessageTool(storage: Storage, sendPlatform?: PlatformS
             const requestKey = "send_message:" + api.taskId;
             const messageId = await sendPlatform?.({ target: targetId, sender: api.conversationId, mode: args.mode, content, requestKey });
             if (messageId) return {
-                content: [{ type: "text", text: "Message delivered to conversation " + targetId + "." }],
+                output: [{ type: "text", text: "Message delivered to conversation " + targetId + "." }],
                 details: { conversationId: targetId, messageId },
             };
             // submit() waits for durable admission, including when the receiver is busy.
@@ -52,7 +52,7 @@ export function createSendMessageTool(storage: Storage, sendPlatform?: PlatformS
                 requestId: requestKey,
             }, context);
             return {
-                content: [{
+                output: [{
                     type: "text",
                     text: "Message accepted by conversation " + targetId + " as submission " + submission.id + ".",
                 }],

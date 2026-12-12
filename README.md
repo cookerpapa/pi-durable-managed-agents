@@ -1,6 +1,6 @@
 # Pi Durable managed agents
 
-This prototype runs Pi Durable 1.0.0 with a direct PostgreSQL implementation of its public `Storage` interface. The PostgreSQL schema follows Pi's SQLite model. Entries are appended, task and submission records hold their latest values, and documents retain bases and deltas according to Pi's document policy. A fork keeps its parent's entry IDs and cutoff.
+This prototype runs Pi Durable 1.10.0 with direct PostgreSQL and Kafka-backed implementations of its public `Storage` interface. The PostgreSQL schema follows Pi's SQLite model. Entries are appended, task and submission records hold their latest values, and documents retain bases and deltas according to Pi's document policy. A fork keeps its parent's entry IDs and cutoff.
 
 ## Open a Session
 
@@ -21,11 +21,11 @@ harness.resume();
 
 Supply the model collection and tool registry when opening the Harness, including after a restart. Call `harness.close(context)` before ending the application-owned connection pool.
 
-Each commit locks its Session metadata row and updates Pi's records and numbering in one synchronous transaction. The adapter expects one driving Harness per Session. If a different storage handle advances the sequence, the older handle must reopen before making another write. Different Sessions can commit concurrently.
+Pi can submit multiple batches together. Each accepted batch receives its own sequence. Direct PostgreSQL writes lock the Session once per group, stop at the first validation refusal and acknowledge the accepted prefix after synchronous commit. Kafka writes keep one record per batch. An uncertain send retires the writer and preserves receipts for previously confirmed batches. The adapter expects one driving Harness per Session. Different Sessions can commit concurrently.
 
 When a commit contains just one document delta, the adapter calls a PostgreSQL function to validate the document, append the revision and advance the Session counters in one round trip after acquiring the lease lock.
 
-The Worker streams text and thinking to Pi and forwards tool calls with the successful final model response. Pi then persists and validates the complete calls through its native tool path.
+The Worker streams text and thinking to Pi and forwards tool calls with the successful final model response. It sets `progress.persistWithinMs` to zero to avoid extra buffering after Pi's progress throttle. A live snapshot may still precede the durable commit. Only confirmed progress is recoverable.
 
 ## Subagents
 
@@ -74,7 +74,7 @@ Each Conversation takes at most one platform message per boundary.
 - After a tool batch, `afterTools` uses a local hint to check for a steer. A reserved steer goes through Pi's native Inbox. On recovery a steer already queued there gets its original boundary.
 - Before committing an answer, `onYield` reserves the oldest pending steer or follow-up in mailbox order. Once the answer or failure commits locally and that Conversation's run clears, the Worker submits just that reservation under the same Turn. A late arrival remains pending for a later boundary or the next Turn.
 
-The Worker tracks reservations through `harness.subscribeCommits`. Hooks select pending mail even when PostgreSQL still shows earlier inputs as `sending`. On takeover, the projected prefix and stable request IDs identify which mail still needs delivery. If a failed run left an input queued in an idle Conversation, a Pi transaction places the original submission and starts its generation. Changes to desired Session settings apply to the root at the next Turn admission. A child Conversation uses its own native settings. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
+The Worker tracks reservations through `harness.observeCommits`. Hooks select pending mail even when PostgreSQL still shows earlier inputs as `sending`. On takeover, the projected prefix and stable request IDs identify which mail still needs delivery. If a failed run left an input queued in an idle Conversation, a Pi transaction places the original submission and starts its generation. Changes to desired Session settings apply to the root at the next Turn admission. A child Conversation uses its own native settings. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
 
 Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.
 
@@ -103,6 +103,8 @@ When a Session loses its lease, the Worker interrupts that Harness and keeps its
 Configure a supervisor to replace failed processes and restart containers on failed liveness checks. The image probes the local event loop on `127.0.0.1:8319` (`PMA_LIVENESS_PORT`). The probe runs every 15 seconds with a three-second timeout and three retries. The Docker health status alone does not restart a hung container.
 
 ## Kafka-backed Worker and Projector
+
+For the 1.10.0 upgrade, check `PMA_MODEL_ID` and saved model settings against the pinned provider catalog. For example, the new default OpenAI catalog omits `gpt-4`. Drain old writers and run `migratePostgres` before starting the new roles together. The migration updates the Task status constraint, document delta checks and Turn settlement function. A sleeping retry holds its Worker slot and lease until Pi's timer resumes the Task. A quiet Harness can have sleeping work. Keep old binaries out of the upgraded deployment once it starts writing the new task and document versions.
 
 Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on the Worker, Projector, and fence publisher. The scheduler only needs the topic name. Create the topic with a fixed partition count, replication factor 3, and `min.insync.replicas=2`. The Projector and fence publisher run as separate roles with the same `PMA_DATABASE_URL`.
 

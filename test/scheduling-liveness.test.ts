@@ -211,7 +211,7 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
                         if (scenario === "closes") releaseTool();
                     });
                     await tool;
-                    return { content: [{ type: "text", text: "closed" }] };
+                    return { output: [{ type: "text", text: "closed" }] };
                 },
             })] })],
         });

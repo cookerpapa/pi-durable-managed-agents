@@ -1,3 +1,4 @@
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -7,7 +8,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, defineExtension, defineTool, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, defineTool, Harness, LiveDoc, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { Client, Pool } from "pg";
 import { Type } from "typebox";
 import { WebSocket } from "ws";
@@ -93,17 +94,17 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         await expect(PostgresStorage.open(pool, address.sessionId)).rejects.toBeInstanceOf(SessionLeaseLost);
         await pool.query("UPDATE pma_platform.turns SET lease_until=clock_timestamp()-interval '1 second' WHERE session_id=$1 AND lease_id IS NOT NULL",
             [address.sessionId]);
-        await expect(old.commit(rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
+        await expect(commitWrites(old, rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
         expect(await leases.renew(a)).toBe(false);
         const b = (await leases.claimNext())!;
         expect(b).toMatchObject({ sessionId: address.sessionId, epoch: "2", turn: { id: a.turn.id } });
-        await expect(old.commit(rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
+        await expect(commitWrites(old, rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.reserveSession(address.sessionId, a, false)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.reserve(address, undefined, a)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.accept(address, { ...input, requestKey: "stale-owner" }, a)).rejects.toBeInstanceOf(SessionLeaseLost);
         expect(await leases.expire(a)).toBe(false);
         const fresh = await PostgresStorage.open(pool, address.sessionId, b);
-        expect(await fresh.commit(rootWrite, context)).toBe(1);
+        expect(await commitWrites(fresh, rootWrite, context)).toBe(1);
         await old.close(context);
         await fresh.close(context);
         expect(await leases.expire(b)).toBe(true);
@@ -291,6 +292,28 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect(await activeTurnId(address.sessionId)).toBe(first);
     });
 
+    it("upgrades both the Task constraint and the existing settlement function for sleeping tasks", async () => {
+        await pool.query(`
+            ALTER TABLE pi_durable.tasks DROP CONSTRAINT tasks_status_check,
+                ADD CONSTRAINT tasks_status_check CHECK (status IN ('pending','running','waiting','completing','terminal'));
+            CREATE OR REPLACE FUNCTION pma_platform.settle_session_turn(target_session uuid, empty_only boolean)
+            RETURNS boolean LANGUAGE sql AS 'SELECT true'
+        `);
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        const address = target();
+        const { sessionId } = address;
+        await admit(address);
+        const lease = await new SessionLeases(pool, 30_000).claimNext();
+        expect(lease?.sessionId).toBe(sessionId);
+        await pool.query(`
+            INSERT INTO pi_durable.tasks(session_id,id,conversation_id,kind,status,abort_requested,background,record)
+            VALUES ($1,42,1,'"pi.generation"','sleeping',false,false,'{}')
+        `, [sessionId]);
+        const { rows } = await pool.query("SELECT pma_platform.settle_session_turn($1,false) AS settled", [sessionId]);
+        expect(rows[0].settled).toBe(false);
+    });
+
     it("migrates strict inputs into follow-ups and keeps their existing Turn", async () => {
         const address = target();
         const opening = await admit(address);
@@ -359,10 +382,10 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             await root.waitForIdle(context);
             if (lastRevision === "delta") {
                 await pool.query(`
-                    SELECT pi_durable.append_document_delta(s.session_id,s.next_seq,s.next_id,d.id,1,'[]')
+                    SELECT pi_durable.append_document_delta(s.session_id,s.next_seq,s.next_id,d.id,$3,'[]')
                     FROM pi_durable.sessions s JOIN pi_durable.documents d USING (session_id)
                     WHERE s.session_id=$1 AND d.kind=$2
-                `, [address.sessionId, JSON.stringify("pi.live")]);
+                `, [address.sessionId, JSON.stringify(LiveDoc.definition.kind), LiveDoc.definition.version]);
             }
             connects.mockClear();
             const next = await mailbox.accept(address, { ...input, mode: "followUp", requestKey: "next" });
@@ -518,7 +541,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         try {
             await hold.query("BEGIN");
             await hold.query("SELECT 1 FROM pi_durable.sessions WHERE session_id=$1 FOR UPDATE", [address.sessionId]);
-            pending = old.commit([{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], context);
+            pending = commitWrites(old, [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } }], context);
             void pending.catch(() => {});
             await expect.poll(async () => {
                 try {
@@ -638,7 +661,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
                 name: "steer-test",
                 tools: [defineTool({
                     name: "echo", description: "Give Pi a tool boundary", parameters: Type.Object({}),
-                    async execute() { return { content: [{ type: "text", text: "Tool completed" }] }; },
+                    async execute() { return { output: [{ type: "text", text: "Tool completed" }] }; },
                 })],
             })],
         });
@@ -888,7 +911,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const delivery = createPlatformMailDelivery(mailbox, address.sessionId, () => harness, lease);
         const opened = await openHarness(storage, { extensions: [delivery.extension] });
         harness = opened.harness;
-        harness.subscribeCommits(delivery.observe);
+        harness.observeCommits({ advance: delivery.observe, end() {} });
         let answerFirst!: (answer: AssistantMessage) => void;
         let answerLast!: (answer: AssistantMessage) => void;
         const firstAnswer = new Promise<AssistantMessage>((resolve) => { answerFirst = resolve; });

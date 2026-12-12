@@ -83,7 +83,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             base: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.turns') IS NOT NULL AS base,
                 to_regclass('pma_platform.platform_turns_queued') IS NOT NULL
@@ -91,6 +91,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 to_regclass('pma_platform.platform_messages_one_sending') IS NOT NULL AS single_reservation,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
                 to_regprocedure('pma_platform.settle_session_turn(uuid,boolean)') IS NOT NULL AS session_turns,
+                EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('pi_durable.tasks')
+                    AND conname='tasks_status_check' AND strpos(pg_get_constraintdef(oid), '''sleeping''')>0) AS sleeping,
                 to_regprocedure('pma_platform.settle_on_terminal_task()') IS NOT NULL AS turn_task_settlement,
                 to_regprocedure('pma_platform.requeue_on_projected_fence()') IS NOT NULL AS turn_recovery,
                 to_regprocedure('pma_platform.turn_writer_is_live(uuid,uuid)') IS NOT NULL AS turn_leases,
@@ -118,6 +120,10 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                       AND strpos(pg_get_constraintdef(oid), '''input''')>0) AS legacy_input
         `);
         if (!schema.base) await client.query(await readFile(new URL("./schema.sql", import.meta.url), "utf8"));
+        if (schema.base && !schema.sleeping) await client.query(`
+            ALTER TABLE pi_durable.tasks DROP CONSTRAINT tasks_status_check,
+            ADD CONSTRAINT tasks_status_check CHECK (status IN ('pending','running','waiting','sleeping','completing','terminal'));
+        `);
         if (schema.legacy_input) await client.query(`
             ALTER TABLE pma_platform.user_or_agent_messages DROP CONSTRAINT user_or_agent_messages_mode_check;
             UPDATE pma_platform.user_or_agent_messages SET mode='followUp' WHERE mode='input';
@@ -126,7 +132,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         `);
         if (!schema.projection) await client.query(await readFile(new URL("./projection.sql", import.meta.url), "utf8"));
         else if (!schema.kafka_drafts) await client.query("ALTER TABLE pi_durable.documents ADD COLUMN kafka_draft_start jsonb");
-        if (!schema.document_delta || !schema.projection || schema.legacy_projection_state) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
+        if (!schema.sleeping || !schema.document_delta || !schema.projection || schema.legacy_projection_state) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
         if (!schema.turn_recovery) await client.query(await readFile(new URL("./turn-recovery.sql", import.meta.url), "utf8"));
         if (!schema.session_turns) {
             for (const file of ["session-turns.sql", "turn-admission.sql"]) {
@@ -191,7 +197,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                   AND s.request_id=to_json('platform-mail:' || m.id::text)::text
             `);
         }
-        if (!schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
+        if (!schema.sleeping || !schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
             await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         }
         if (!schema.session_turns || schema.single_reservation) {
