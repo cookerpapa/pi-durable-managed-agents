@@ -47,8 +47,8 @@ export class KafkaSessionStorage extends MemoryStorage {
         signal.throwIfAborted();
         const { nextId, nextSeq, snapshot, before } = await inTransaction(pool, "snapshot", async (client) => {
             const db = new SessionQueries(client, lease.sessionId);
-            const state = await db.get<{ next_id: string; next_seq: string; projected_epoch: string; projected_open: boolean }>(
-                "SELECT next_id,next_seq,projected_epoch,projected_open FROM pi_durable.sessions WHERE session_id=$1",
+            const state = await db.get<{ next_id: string; next_seq: string }>(
+                "SELECT next_id,next_seq FROM pi_durable.sessions WHERE session_id=$1",
             );
             const grant = await db.get<{
                 epoch: string; lease_id: string; kafka_partition: number | null; next_offset: string | null;
@@ -59,7 +59,7 @@ export class KafkaSessionStorage extends MemoryStorage {
                  WHERE f.session_id=$1 AND NOT f.epoch_reserved AND t.lease_until>clock_timestamp() AND t.lease_id IS NOT NULL`,
                 writer.topic,
             );
-            if (!state?.projected_open || state.projected_epoch !== lease.epoch || grant?.epoch !== lease.epoch || grant.lease_id !== lease.leaseId) {
+            if (!state || grant?.epoch !== lease.epoch || grant.lease_id !== lease.leaseId) {
                 throw new Error("Session Kafka writer no longer owns its lease");
             }
             const nextId = Number(state.next_id);

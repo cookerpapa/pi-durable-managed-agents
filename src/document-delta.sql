@@ -11,16 +11,17 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     committed_seq bigint;
-    kafka_epoch bigint;
+    kafka_partition integer;
     retired_at_seq bigint;
     previous_version integer;
 BEGIN
-    SELECT next_seq, projected_epoch INTO committed_seq, kafka_epoch
-    FROM pi_durable.sessions WHERE session_id = target_session FOR UPDATE;
+    SELECT s.next_seq, f.kafka_partition INTO committed_seq, kafka_partition
+    FROM pi_durable.sessions s LEFT JOIN pma_platform.session_fencing f USING (session_id)
+    WHERE s.session_id = target_session FOR UPDATE OF s;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Durable Session metadata is missing';
     END IF;
-    IF kafka_epoch IS NOT NULL AND current_setting('pma.projecting', true) IS DISTINCT FROM 'on' THEN
+    IF kafka_partition IS NOT NULL AND current_setting('pma.projecting', true) IS DISTINCT FROM 'on' THEN
         RAISE EXCEPTION 'Session writes belong to the Kafka Projector';
     END IF;
     IF committed_seq <> expected_seq THEN

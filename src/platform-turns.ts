@@ -2,7 +2,7 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { type MailTarget } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
-import { assertSessionWrite, claimableDirectLease, claimableKafkaLease, kafkaLeaseProjection, lockSessionFencing, type SessionLease } from "./session-leases.ts";
+import { assertSessionWrite, claimableDirectLease, claimableKafkaLease, lockSessionFencing, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { turnFromRow, type TurnConfiguration, type TurnRow } from "./turn-record.ts";
 
@@ -75,7 +75,6 @@ export class PlatformTurns {
         if (!findClaimable) return { claimable: [] };
         const { rows } = await this.pool.query<{ session_id: string }>(`
             SELECT l.session_id FROM pma_platform.session_fencing l
-            ${kafkaLeaseProjection}
             WHERE (${kafkaTopic ? claimableKafkaLease : claimableDirectLease})
               AND EXISTS (SELECT 1 FROM pma_platform.turns t WHERE t.session_id=l.session_id
                 AND (${kafkaTopic ? "t.state='queued'" : "t.state IN ('queued','running')"}))

@@ -41,19 +41,18 @@ export async function assertSessionWrite(client: PoolClient, sessionId: string, 
 }
 
 export const claimableKafkaLease = `
-    NOT l.epoch_reserved AND ((s.projected_open AND s.projected_epoch=l.epoch)
-        OR (s.projected_epoch IS NULL AND l.epoch=1))
+    l.epoch>0 AND NOT l.epoch_reserved
     AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL)
 `;
 export const claimableDirectLease = `
-    NOT EXISTS (SELECT 1 FROM pma_platform.turns held
+    l.kafka_partition IS NULL AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held
         WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL AND held.lease_until>clock_timestamp())
 `;
 export const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
 
 export async function pendingKafkaFences(pool: Pool, limit: number): Promise<SessionRecord[]> {
     const { rows } = await pool.query<{ session_id: string; epoch: string }>(`
-        SELECT session_id,epoch FROM pma_platform.session_fencing
+        SELECT session_id,epoch+1 AS epoch FROM pma_platform.session_fencing
         WHERE epoch_reserved ORDER BY session_id LIMIT $1
     `, [limit]);
     return rows.map(({ session_id, epoch }) => ({ kind: "fence", sessionId: session_id, epoch }));
@@ -84,7 +83,7 @@ export class SessionLeases {
         const kafka = this.kafkaTopic !== undefined;
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query<{ session_id: string; uninitialized: boolean }>(`
-                SELECT l.session_id,s.projected_epoch IS NULL AS uninitialized FROM pma_platform.session_fencing l
+                SELECT l.session_id,s.session_id IS NULL AS uninitialized FROM pma_platform.session_fencing l
                 ${kafkaLeaseProjection}
                 JOIN LATERAL (
                     SELECT created_at FROM pma_platform.turns
@@ -102,10 +101,9 @@ export class SessionLeases {
             if (kafka) {
                 const initial = locked.rows.filter((row) => row.uninitialized).map((row) => row.session_id);
                 if (initial.length) await client.query(`
-                    INSERT INTO pi_durable.sessions (session_id,projected_epoch,projected_open)
-                    SELECT session_id,1,true FROM unnest($1::uuid[]) AS initial(session_id)
-                    ON CONFLICT (session_id) DO UPDATE SET projected_epoch=1,projected_open=true
-                    WHERE sessions.projected_epoch IS NULL
+                    INSERT INTO pi_durable.sessions (session_id)
+                    SELECT unnest($1::uuid[])
+                    ON CONFLICT (session_id) DO NOTHING
                 `, [initial]);
             } else {
                 const eligible = await client.query<{ session_id: string }>(`

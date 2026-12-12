@@ -216,6 +216,9 @@ export class PostgresStorage implements Storage {
 
 	static async open(pool: Pool, sessionId: string, lease?: SessionLease, history?: EntryHistoryCache): Promise<PostgresStorage> {
 		const metadata = await inTransaction(pool, "write", async (client) => {
+			if (lease && "projectedNextSeq" in lease && lease.projectedNextSeq !== undefined) {
+				throw new Error("Session writes belong to the Kafka Projector");
+			}
 			if (!lease) await ensureSessionFencing(client, sessionId);
 			await assertSessionWrite(client, sessionId, lease);
 			const db = new SessionQueries(client, sessionId);
@@ -247,11 +250,13 @@ export class PostgresStorage implements Storage {
 				await PostgresStorage.writeNativeBatch(transaction, writes, this.nextSeq, candidateNextId);
 				return this.nextSeq;
 			}
-			const metadata = await transaction.get<MetadataRow & { projected_epoch: string | null }>(
-				"SELECT next_id, next_seq, projected_epoch FROM pi_durable.sessions WHERE session_id = $1 FOR UPDATE",
+			const metadata = await transaction.get<MetadataRow & { kafka_partition: number | null }>(
+				`SELECT s.next_id, s.next_seq, f.kafka_partition
+				 FROM pi_durable.sessions s JOIN pma_platform.session_fencing f USING (session_id)
+				 WHERE s.session_id=$1 FOR UPDATE OF s`,
 			);
 			if (metadata === undefined) throw new Error("Durable Session metadata is missing");
-			if (metadata.projected_epoch !== null) throw new Error("Session writes belong to the Kafka Projector");
+			if (metadata.kafka_partition !== null) throw new Error("Session writes belong to the Kafka Projector");
 			const committedSeq = readSequence(metadata.next_seq);
 			if (committedSeq !== this.nextSeq) {
 				throw new Error("A different storage instance advanced this Session; reopen before writing");

@@ -30,21 +30,6 @@ BEFORE UPDATE OF state ON pma_platform.turns FOR EACH ROW
 WHEN (OLD.state = 'queued' AND NEW.state = 'running')
 EXECUTE FUNCTION pma_platform.grant_turn_lease();
 
-CREATE OR REPLACE FUNCTION pma_platform.requeue_on_projected_fence()
-RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    UPDATE pma_platform.session_fencing SET epoch_reserved = false
-    WHERE session_id = NEW.session_id AND epoch = NEW.projected_epoch AND epoch_reserved;
-    IF FOUND THEN
-        UPDATE pma_platform.turns
-        SET state = CASE WHEN state = 'running' THEN 'queued' ELSE state END, lease_id = NULL, lease_until = NULL
-        WHERE session_id = NEW.session_id AND (state = 'running' OR lease_id IS NOT NULL);
-        PERFORM pg_notify('pma_turn_ready', '');
-    END IF;
-    RETURN NULL;
-END
-$$;
-
 CREATE FUNCTION pma_platform.turn_writer_is_live(target_session uuid, owner_lease uuid)
 RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
 DECLARE

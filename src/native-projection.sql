@@ -1,4 +1,4 @@
-CREATE FUNCTION pi_durable.apply_native_projection(data jsonb)
+CREATE OR REPLACE FUNCTION pi_durable.apply_native_projection(data jsonb)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     updated integer;
@@ -59,7 +59,8 @@ BEGIN
     UPDATE pi_durable.sessions s SET next_id = greatest(s.next_id, r.next_id), next_seq = r.next_seq
     FROM jsonb_to_recordset(data->'sessions') AS r(
         session_id uuid, epoch bigint, first_seq bigint, next_seq bigint, next_id bigint)
-    WHERE s.session_id = r.session_id AND s.projected_epoch = r.epoch AND s.projected_open AND s.next_seq = r.first_seq;
+    JOIN pma_platform.session_fencing f ON (f.session_id,f.epoch)=(r.session_id,r.epoch)
+    WHERE s.session_id = r.session_id AND s.next_seq = r.first_seq;
     GET DIAGNOSTICS updated = ROW_COUNT;
     IF updated <> jsonb_array_length(data->'sessions') THEN
         RAISE EXCEPTION 'Kafka projection Session position changed';

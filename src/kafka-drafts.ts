@@ -73,24 +73,15 @@ export async function restoreDrafts(
     const first = [...starts.values()].reduce((a, b) => BigInt(a.offset) < BigInt(b.offset) ? a : b);
     const pending = new Set(starts.keys());
     let epoch = BigInt(first.epoch);
-    let open = true;
     let expected = first.seq;
     for await (const { offset, record } of read(BigInt(first.offset))) {
         const incoming = BigInt(record.epoch);
         if (incoming < epoch) continue;
         if (record.kind === "fence") {
-            if (incoming > epoch) {
-                epoch = incoming;
-                open = true;
-            }
+            epoch = incoming;
             continue;
         }
         if (incoming !== epoch) throw new Error("Kafka draft recovery found a writer without a fence");
-        if (!open) continue;
-        if (record.kind === "seal") {
-            open = false;
-            continue;
-        }
         if (record.kind !== "commit" || record.seq !== expected) throw new Error("Missing Session commit during Kafka draft recovery");
         const draft = draftChange(record.writes);
         if (draft) {

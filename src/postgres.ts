@@ -73,7 +73,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             base: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            turn_task_settlement: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            turn_task_settlement: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
@@ -90,6 +90,9 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 EXISTS(SELECT 1 FROM information_schema.columns
                     WHERE table_schema='pma_platform' AND table_name='session_fencing'
                       AND column_name='epoch' AND column_default='1') AS initial_epoch,
+                EXISTS(SELECT 1 FROM pg_attribute
+                    WHERE attrelid=to_regclass('pi_durable.sessions') AND attname='projected_epoch'
+                      AND NOT attisdropped) AS legacy_projection_state,
                 EXISTS(SELECT 1 FROM pg_attribute
                     WHERE attrelid=to_regclass('pi_durable.sessions') AND attname='fence_offset'
                       AND NOT attisdropped) AS legacy_fence_position,
@@ -110,7 +113,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         `);
         if (!schema.projection) await client.query(await readFile(new URL("./projection.sql", import.meta.url), "utf8"));
         else if (!schema.kafka_drafts) await client.query("ALTER TABLE pi_durable.documents ADD COLUMN kafka_draft_start jsonb");
-        if (!schema.document_delta || !schema.projection) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
+        if (!schema.document_delta || !schema.projection || schema.legacy_projection_state) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
         if (!schema.turn_recovery) await client.query(await readFile(new URL("./turn-recovery.sql", import.meta.url), "utf8"));
         if (!schema.session_turns) {
             for (const file of ["session-turns.sql", "turn-admission.sql"]) {
@@ -122,19 +125,23 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             UPDATE pma_platform.session_fencing f SET kafka_partition=s.fence_partition
             FROM pi_durable.sessions s
             WHERE f.session_id=s.session_id AND f.kafka_partition IS NULL AND s.fence_partition IS NOT NULL;
-            DROP TRIGGER requeue_on_projected_fence ON pi_durable.sessions;
             ALTER TABLE pi_durable.sessions DROP COLUMN fence_offset, DROP COLUMN fence_partition;
         `);
-        if (!schema.turn_recovery || schema.legacy_fence_position) await client.query(`
-            CREATE CONSTRAINT TRIGGER requeue_on_projected_fence
-            AFTER INSERT OR UPDATE OF projected_epoch ON pi_durable.sessions
-            DEFERRABLE INITIALLY DEFERRED
-            FOR EACH ROW WHEN (NEW.projected_open)
-            EXECUTE FUNCTION pma_platform.requeue_on_projected_fence();
+        if (schema.legacy_projection_state) await client.query(`
+            DROP TRIGGER IF EXISTS requeue_on_projected_fence ON pi_durable.sessions;
+            -- A pending row stored the target epoch. Retain its reservation and restore the effective epoch.
+            -- An old first-epoch reservation is superseded by the initial epoch of one.
+            UPDATE pma_platform.session_fencing
+            SET epoch=greatest(1,epoch-1), epoch_reserved=epoch>1
+            WHERE epoch_reserved;
+            ALTER TABLE pi_durable.sessions DROP COLUMN projected_epoch, DROP COLUMN projected_open;
         `);
+        if (!schema.turn_recovery || schema.legacy_projection_state) {
+            await client.query(await readFile(new URL("./fence-projection.sql", import.meta.url), "utf8"));
+        }
         if (schema.legacy_handoff_offset) await client.query(`
             -- Put a fence after any legacy handoff whose acknowledged tail may still need projection.
-            UPDATE pma_platform.session_fencing f SET epoch=epoch+1, epoch_reserved=true
+            UPDATE pma_platform.session_fencing f SET epoch_reserved=true
             WHERE f.kafka_offset IS NOT NULL AND NOT f.epoch_reserved
               AND NOT EXISTS (
                   SELECT 1 FROM pma_platform.turns t WHERE t.session_id=f.session_id AND t.lease_id IS NOT NULL
@@ -151,7 +158,6 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             WHERE f.epoch=0 AND EXISTS (
                 SELECT 1 FROM pma_platform.conversation_settings c WHERE c.session_id=f.session_id
             );
-            UPDATE pma_platform.session_fencing SET epoch_reserved=false WHERE epoch=1 AND epoch_reserved;
         `);
         await client.query(await readFile(new URL("./turn-lease-expiry.sql", import.meta.url), "utf8"));
         if (!schema.session_turns || !schema.turn_leases || !schema.initial_epoch) {
@@ -164,6 +170,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             await client.query(`SELECT pma_platform.open_next_turn(session_id)
                 FROM (SELECT DISTINCT session_id FROM pma_platform.user_or_agent_messages WHERE state IN ('pending','sending')) waiting`);
         }
-        if (!schema.native_projection) await client.query(await readFile(new URL("./native-projection.sql", import.meta.url), "utf8"));
+        if (!schema.native_projection || schema.legacy_projection_state) {
+            await client.query(await readFile(new URL("./native-projection.sql", import.meta.url), "utf8"));
+        }
     });
 }
