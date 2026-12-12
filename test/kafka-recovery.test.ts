@@ -123,13 +123,21 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
             await first.harness.close(context);
 
             const b = await takeOverTestSession(pool, writer, { sessionId, epoch: "2" }, deadline);
-            const replacement = await KafkaSessionStorage.open(pool, writer, b, deadline);
+            const replacement = await KafkaSessionStorage.open(pool, {
+                ...writer,
+                // Trigger refresh with one small record. The draft case below crosses the actual byte threshold.
+                async publish(record) { return { ...await writer.publish(record), bytes: 3 * 1024 * 1024 }; },
+            }, b, deadline);
             const reopened = await openHarness(replacement);
             expect(JSON.stringify(await reopened.root.context(context))).toContain("Final answer");
             const retry = await reopened.root.submit(input, context);
             expect(retry.id).toBe(original.id);
             expect(await retry.wait(context)).toMatchObject({ status: "done" });
+            const checkpoint = await reopened.root.commit(tx =>
+                tx.appendEntry(reopened.root.id, { kind: "test.checkpoint", data: "before refresh" }), context);
             await replacement.waitUntilProjected(deadline);
+            const renewal = await new SessionLeases(pool, 60_000, undefined, topic).renewWithProjection(b);
+            expect(await replacement.refresh(renewal!)).toBe(true);
             const fenced = await snapshot();
             const stale = await writer.publish({
                 kind: "commit", ...a, seq: Number(fenced.next_seq) as Seq, nextId: Number(fenced.next_id), writes: [],
@@ -165,6 +173,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
                 try {
                     await promisify(execFile)(crashPostgres, []);
                     expect(await snapshot()).toEqual(fenced);
+                    expect((await replacement.entry(checkpoint.id, context))?.entry.data).toBe("before refresh");
                     expect(await pendingKafkaFences(pool, 128)).toContainEqual(fence);
                     expect(await projectionOffset(pool, topic, boundary.partition)).toBe(tailStart);
                 } finally {
@@ -271,11 +280,29 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
                 scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } },
             content: { ...base, value: { generation: { attempt: 1 } } } },
         ], context);
+        const notes: EntryId[] = [];
+        for (let i = 0; i < 4; i++) {
+            const id = await first.mintId<EntryId>();
+            notes.push(id);
+            await commitWrites(first, [{ type: "entry", value: {
+                id, conversationId: ROOT_CONVERSATION_ID, kind: "test.large", data: "x".repeat(720 * 1024),
+            } }], context);
+        }
         const draftSeq = await commitWrites(first, [{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
             ops: [["s", ["generation", "message"], { content: [{ type: "text", text: "first" }] }]] } }], context);
         await first.waitUntilProjected(signal);
         const anchor = await readDraft();
         expect(anchor).toMatchObject({ start: { seq: draftSeq }, count: 1 });
+        const leases = new SessionLeases(pool, 60_000, undefined, writer.topic);
+        const renewed = await leases.renewWithProjection(firstLease);
+        expect(renewed?.nextSeq).toBe(String(draftSeq + 1));
+        expect(await first.refresh(renewed!)).toBe(true);
+        expect(first.estimatedBytes).toBeLessThan(100_000);
+        expect((await first.entry(notes[0], context))?.entry.data).toHaveLength(720 * 1024);
+        expect((await first.document(docId, "current", context))?.value).toMatchObject({
+            generation: { message: { content: [{ text: "first" }] } },
+        });
+        expect(await readDraft()).toEqual(anchor);
 
         const started = await readPostmaster();
         const { rows: disconnected } = await pool.query<{ closed: boolean }>(

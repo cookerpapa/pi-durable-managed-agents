@@ -84,7 +84,7 @@ export function startSessionWorker(options: WorkerOptions) {
     const turns = new PlatformTurns(options.pool);
     const leases = new SessionLeases(options.pool, options.leaseMs, wake, options.kafka?.topic);
     const sessions = new Map<string, OwnedSession>();
-    const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0 };
+    const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0, storageRefreshes: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
     let socket: WebSocket | undefined;
     function notifyWarm(id: string, ttl: number) {
@@ -170,21 +170,28 @@ export function startSessionWorker(options: WorkerOptions) {
         const loseLease = () => abort.abort(new SessionLeaseLost(lease.sessionId));
         const deadline = setTimeout(loseLease, Math.max(0, claimedAt + options.leaseMs - performance.now()));
         let deadlineTimer = deadline;
+        let kafkaStorage: KafkaSessionStorage | undefined;
         const heartbeat = setInterval(() => {
             if (closingLease || abort.signal.aborted || renewal) return;
             const began = performance.now();
-            renewal = leases.renew(lease).then((renewed) => {
+            const storage = kafkaStorage?.refreshDue && !stopped && !retiring ? kafkaStorage : undefined;
+            const result = storage ? leases.renewWithProjection(lease) : leases.renew(lease);
+            renewal = result.then((renewed) => {
                 if (closingLease || abort.signal.aborted) return;
                 if (!renewed) { loseLease(); return; }
                 clearTimeout(deadlineTimer);
                 deadlineTimer = setTimeout(loseLease, Math.max(0, began + options.leaseMs - performance.now()));
+                if (storage && typeof renewed === "object" && !stopped && !retiring) {
+                    void storage.refresh(renewed).then(changed => {
+                        if (changed) stats.storageRefreshes++;
+                    }).catch(error => options.onError?.(error));
+                }
             }).catch((error) => {
                 options.onError?.(error);
                 loseLease();
             }).finally(() => { renewal = undefined; });
         }, cadenceMs);
 
-        let kafkaStorage: KafkaSessionStorage | undefined;
         try {
             await bootstrap;
             if (options.kafka) {

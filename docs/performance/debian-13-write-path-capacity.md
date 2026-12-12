@@ -115,3 +115,19 @@ Compared with `eb82bc2`, alternating the two implementations on the same project
 Each longer sample included ten native compactions. All previous work was settled. The 1,000-tool snapshot went from 619,422 encoded Task and Submission bytes to zero for those two tables. Other snapshot data and context reads still apply. The Worker still retains records created during the current Harness lifetime.
 
 In a separate delayed-projection test, the Worker delivered an opening input, a steer and a follow-up without additional receipt lookups, both on a cold open with 100 tools and on a warm continuation. A retry of an older settled input used one indexed lookup, no new commit and no model request. A takeover with twelve completed parallel tools used two Task queries, one for live work and one for all twelve results. The same counts held just before and just after the parent woke.
+
+## Running Harness memory, 2026-12-12
+
+Compared with `ff3cc0d` on the same host. Three processes per version each ran one Worker, one Session and one Turn against an isolated PostgreSQL database. Each Turn made 600 sequential echo calls with a 60 ms delay and 64 KiB of synthetic output per call before Pi's output limits. The tests used the real scheduler, mailbox, lease renewals and partition projection, with an in-memory Kafka transport and simulated model. Projected records were removed from the test transport. The default 30-second lease renewed every 10 seconds.
+
+The table shows medians across the three runs, measured inside call 600 before its result. MB uses decimal bytes. The process heap includes the test driver and model. It was measured with Node 24.12.0 after forced garbage collection. Local Entry bytes are the sum of serialized Entry records in the active view.
+
+| Metric | Baseline | Background refresh |
+| --- | ---: | ---: |
+| Local Entries | 1,439 | 328 |
+| Local Entry bodies | 31.50 MB | 7.20 MB |
+| Local Tasks | 1,319 | 303 |
+| Node heap used | 55.60 MB | 29.94 MB |
+| Harness opens | 1 | 1 |
+
+Each run produced 119 summaries and completed with 600 projected tool results, no outstanding tasks and no unsettled submissions. The new runs refreshed 1, 1 and 3 times. Their heap samples at call 600 ranged from 29.92 to 38.53 MB. The median of the highest samples taken every 100 calls was 38.53 MB after the change and 55.60 MB before it. Sampling misses short-lived peaks, including overlap while building a candidate. The result depends on projection keeping up and the availability of quiet intervals. It does not establish a per-Session memory limit.

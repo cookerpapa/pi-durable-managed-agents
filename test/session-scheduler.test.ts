@@ -27,6 +27,8 @@ import {
     startWakeScheduler,
 } from "../src/index.ts";
 import { SessionQueries } from "../src/postgres.ts";
+import { KafkaStorageView } from "../src/kafka-storage-view.ts";
+import { PartitionProjection } from "../src/postgres-projector.ts";
 import { readConversationDocument } from "../src/storage.ts";
 import { SESSION_WAKE_CHANNEL } from "../src/session-wake-notifier.ts";
 import { SteerHints } from "../src/steer-hints.ts";
@@ -864,6 +866,67 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             await scheduler.close();
         }
     });
+
+    it("keeps renewing the same Turn through a failed refresh and switches views on the next renewal", async () => {
+        const address = target();
+        const mail = await admit(address);
+        const topic = randomUUID();
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", pollMs: 50, kafkaTopic: topic });
+        const projection = new PartitionProjection(pool, topic, 0, 0n);
+        const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+        const models = createModels();
+        models.setProvider(faux.provider);
+        let release!: () => void;
+        const hold = new Promise<void>(resolve => { release = resolve; });
+        const respond = vi.fn(async () => {
+            await hold;
+            return fauxAssistantMessage("completed after refresh");
+        });
+        faux.setResponses([respond]);
+        let offset = 0n;
+        const errors: unknown[] = [];
+        const failure = new Error("optional snapshot failed");
+        const load = KafkaStorageView.load;
+        let injected = false;
+        const loader = vi.spyOn(KafkaStorageView, "load").mockImplementation(async (...args) => {
+            if (args[4] && !injected) {
+                injected = true;
+                throw failure;
+            }
+            return load(...args);
+        });
+        const worker = startSessionWorker({
+            pool, models, agent: defaultConfiguration, secret: "test", maxSessions: 1, leaseMs: 1_500,
+            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: error => errors.push(error),
+            kafka: {
+                topic, async disconnect() {}, async *readSession() { throw new Error("Unexpected draft"); },
+                async publish(record) {
+                    const current = offset++;
+                    await projection.apply([{ offset: current, record }]);
+                    return { partition: 0, offset: current, bytes: 3 * 1024 * 1024 };
+                },
+            },
+        });
+        try {
+            await expect.poll(() => respond.mock.calls.length).toBe(1);
+            const identity = async () => (await pool.query("SELECT id,lease_id FROM pma_platform.turns WHERE state='running'")).rows[0];
+            const original = await identity();
+            expect(original?.lease_id).toBeTruthy();
+            await expect.poll(() => worker.stats.storageRefreshes, { timeout: 5_000 }).toBe(1);
+            expect(errors).toEqual([failure]);
+            expect(await identity()).toEqual(original);
+            expect(worker.stats).toMatchObject({ claims: 1, harnessOpens: 1 });
+            release();
+            await expect.poll(async () => (await mailbox.status(address, mail.id))?.submissionStatus).toBe("done");
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            expect(respond).toHaveBeenCalledTimes(1);
+        } finally {
+            release();
+            loader.mockRestore();
+            await worker.stop(1_000);
+            await scheduler.close();
+        }
+    }, 10_000);
 
     it("reclaims the Turn if the Worker loses PG confirmation of a yield reservation", async () => {
         const address = target();

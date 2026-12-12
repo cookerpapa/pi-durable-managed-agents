@@ -5,6 +5,7 @@ import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { turnFromRow, type PlatformTurn, type TurnRow } from "./turn-record.ts";
 
 export type SessionLease = Readonly<{ sessionId: string; epoch: string; leaseId: string }>;
+export type RenewedProjection = Readonly<{ lease: SessionLease; nextSeq: string; deadline: number }>;
 export type TurnClaim = SessionLease & { turn: PlatformTurn; projectedNextSeq?: string };
 
 export class SessionLeaseLost extends Error {
@@ -186,27 +187,36 @@ export class SessionLeases {
         });
     }
 
-    renew(lease: SessionLease): Promise<boolean> {
-        return this.updateDeadline(lease, this.durationMs);
+    async renew(lease: SessionLease): Promise<boolean> {
+        return !!await this.updateDeadline(lease, this.durationMs);
+    }
+
+    async renewWithProjection(lease: SessionLease): Promise<RenewedProjection | undefined> {
+        const deadline = performance.now() + this.durationMs;
+        const row = await this.updateDeadline(lease, this.durationMs, true);
+        if (!row) return;
+        if (row.next_seq == null) throw new Error("Kafka Session metadata missing at renewal");
+        return { lease, nextSeq: row.next_seq, deadline };
     }
 
     async expire(lease: SessionLease): Promise<boolean> {
-        const expired = await this.updateDeadline(lease, 0);
+        const expired = !!await this.updateDeadline(lease, 0);
         if (expired) this.wake?.markDirty();
         return expired;
     }
 
-    private updateDeadline(lease: SessionLease, durationMs: number): Promise<boolean> {
+    private updateDeadline(lease: SessionLease, durationMs: number, projection = false) {
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query(`
-                SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 AND NOT epoch_reserved FOR UPDATE
-            `, [lease.sessionId]);
-            if (locked.rowCount !== 1) return false;
-            const changed = await client.query(`
+                SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 AND epoch=$2 AND NOT epoch_reserved FOR UPDATE
+            `, [lease.sessionId, lease.epoch]);
+            if (locked.rowCount !== 1) return;
+            const changed = await client.query<{ next_seq?: string }>(`
                 UPDATE pma_platform.turns SET lease_until=clock_timestamp()+$3::bigint*interval '1 millisecond'
                 WHERE session_id=$1 AND lease_id=$2::uuid AND lease_until>clock_timestamp()
+                RETURNING ${projection ? "(SELECT next_seq FROM pi_durable.sessions WHERE session_id=$1) AS next_seq" : "1"}
             `, [lease.sessionId, lease.leaseId, durationMs]);
-            return changed.rowCount === 1;
+            return changed.rows[0];
         });
     }
 }
