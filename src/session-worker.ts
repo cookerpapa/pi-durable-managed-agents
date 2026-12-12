@@ -217,7 +217,7 @@ export function startSessionWorker(options: WorkerOptions) {
                     if (abort.signal.aborted) return;
                     abort.abort(error);
                     if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
-                });
+                }, kafkaStorage?.beginReservedDelivery.bind(kafkaStorage));
             registry.install(delivery.extension);
             if (!harness) {
                 harness = await Harness.open(storage, { models, registry, settings: { progress: { persistWithinMs: 0 } } }, context);

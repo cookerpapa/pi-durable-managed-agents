@@ -2,16 +2,17 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import {
     MemoryStorage, ROOT_CONVERSATION_ID, type CommitResult, type ConversationId, type Cursor, type DocumentContent,
     type DocumentRecord, type EntryId, type EntryQuery, type EntryRecord, type Id, type Seq, type StorageWrite,
+    type SubmissionId, type SubmissionQuery, type TaskId, type TaskQuery,
 } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { restoreDrafts, type DraftStart } from "./kafka-drafts.ts";
 import { inTransaction, SessionQueries } from "./postgres.ts";
 import { waitForProjection, type KafkaWriter } from "./kafka-writer.ts";
 import type { SessionLease, TurnClaim } from "./session-leases.ts";
-import { nativeNextId, PostgresEntries } from "./storage.ts";
+import { nativeNextId, PostgresEntries, PostgresWork } from "./storage.ts";
 import type { LogPosition } from "./session-log.ts";
 
-type Owner = { lease: SessionLease; signal: AbortSignal };
+type Owner = { lease: SessionLease; signal: AbortSignal; deliveries?: Map<string, ConversationId> };
 
 type Revision = { id: string; seq: string; kind: DocumentContent["kind"]; version: number; content: string };
 
@@ -32,13 +33,14 @@ export class KafkaSessionStorage extends MemoryStorage {
     private nextObjectId: number;
     private readonly firstLocalId: number;
     private readonly history?: PostgresEntries;
+    private readonly work?: PostgresWork;
     private readonly reads = new Set<Promise<unknown>>();
     private lastPosition?: LogPosition;
     private pending: Promise<unknown> = Promise.resolve();
     private failed: unknown;
     private closing: Promise<void> | undefined;
 
-    private constructor(pool: Pool, writer: KafkaWriter, owner: Owner, nextId: number, nextSeq: number) {
+    private constructor(pool: Pool, writer: KafkaWriter, owner: Owner, nextId: number, nextSeq: number, restored: number[]) {
         super();
         this.pool = pool;
         this.writer = writer;
@@ -50,15 +52,18 @@ export class KafkaSessionStorage extends MemoryStorage {
         // Keep this split fixed even as the Projector catches up and a warm Harness takes another Turn.
         this.firstLocalId = nextId;
         if (nextSeq > 1) {
-            const counted = new Set<EntryId>();
-            this.history = new PostgresEntries(new SessionQueries(pool, this.sessionId), this.sessionId, {
+            const db = new SessionQueries(pool, this.sessionId);
+            const counted = new Set<number>();
+            const onRead = (id: number, bytes: number) => {
+                if (counted.has(id)) return;
+                counted.add(id);
+                this.storedBytes += bytes;
+            };
+            this.work = new PostgresWork(db, { firstLocalId: nextId, restored, onRead });
+            this.history = new PostgresEntries(db, this.sessionId, {
                 firstLocalId: nextId,
                 conversation: (id) => super.conversation(id, BACKGROUND_CONTEXT),
-                onRead: (id, bytes) => {
-                    if (counted.has(id)) return;
-                    counted.add(id);
-                    this.storedBytes += bytes;
-                },
+                onRead,
             });
         }
     }
@@ -101,7 +106,7 @@ export class KafkaSessionStorage extends MemoryStorage {
                 });
         }
         signal.throwIfAborted();
-        const storage = new KafkaSessionStorage(pool, writer, { lease, signal }, nextId, nextSeq);
+        const storage = new KafkaSessionStorage(pool, writer, { lease, signal }, nextId, nextSeq, snapshot.restored);
         storage.storedBytes = snapshot.bytes + recoveredBytes;
         for (const [seq, writes] of [...snapshot.batches].sort(([a], [b]) => a - b)) {
             storage.prepareCommit(writes, seq as Seq).apply();
@@ -112,6 +117,7 @@ export class KafkaSessionStorage extends MemoryStorage {
     private static async readSnapshot(db: SessionQueries, last: number) {
         const batches = new Map<number, StorageWrite[]>();
         const drafts = new Map<string, DraftStart>();
+        const restored: number[] = [];
         let bytes = 0;
         const count = (encoded: string) => { bytes += Buffer.byteLength(encoded); };
         const add = (seq: number, write: StorageWrite) => {
@@ -119,12 +125,43 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (!batch) batches.set(seq, batch = []);
             batch.push(write);
         };
-        if (!last) return { batches, drafts, add, bytes };
-        for (const [table, type] of [["conversations","conversation"],["tasks","task"],["submissions","submission"]] as const) {
-            for (const row of await db.all<{ record: string }>(`SELECT record FROM pi_durable.${table} WHERE session_id=$1`)) {
-                count(row.record);
-                add(last, { type, value: JSON.parse(row.record) });
+        if (!last) return { batches, drafts, add, bytes, restored };
+        for (const row of await db.all<{ record: string }>(
+            "SELECT record FROM pi_durable.conversations WHERE session_id=$1",
+        )) {
+            count(row.record);
+            add(last, { type: "conversation", value: JSON.parse(row.record) });
+        }
+        const dependencies = new Set<number>();
+        const restoreTask = (record: string) => {
+            count(record);
+            const value = JSON.parse(record) as Extract<StorageWrite, { type: "task" }>["value"];
+            restored.push(value.id);
+            add(last, { type: "task", value });
+            const { state } = value;
+            if (state.status === "waiting") {
+                for (const id of state.on) dependencies.add(id);
+            } else if ((state.status === "pending" || state.status === "running") && state.wake?.reason === "tasks") {
+                for (const id of state.wake.ended) dependencies.add(id);
             }
+        };
+        for (const row of await db.all<{ record: string }>(
+            `SELECT record FROM pi_durable.tasks WHERE session_id=$1
+             AND status IN ('pending','running','waiting','sleeping','completing')`,
+        )) restoreTask(row.record);
+        if (dependencies.size) {
+            for (const row of await db.all<{ record: string }>(
+                "SELECT record FROM pi_durable.tasks WHERE session_id=$1 AND id=ANY($2::bigint[]) AND status='terminal'",
+                [...dependencies],
+            )) restoreTask(row.record);
+        }
+        for (const row of await db.all<{ record: string }>(
+            "SELECT record FROM pi_durable.submissions WHERE session_id=$1 AND status IN ('queued','placed')",
+        )) {
+            count(row.record);
+            const value = JSON.parse(row.record) as Extract<StorageWrite, { type: "submission" }>["value"];
+            restored.push(value.id);
+            add(last, { type: "submission", value });
         }
         const revisions = new Map<string, Revision[]>();
         for (const row of await db.all<Revision>(
@@ -151,7 +188,7 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (retiredAt !== undefined) add(retiredAt, { type: "document.retire", id: record.id });
         }
         if (!batches.has(last)) batches.set(last, []);
-        return { batches, drafts, add, bytes };
+        return { batches, drafts, add, bytes, restored };
     }
 
     private async read<T>(run: () => Promise<T>): Promise<T> {
@@ -193,6 +230,60 @@ export class KafkaSessionStorage extends MemoryStorage {
             const local = await super.scanEntries(query, limit + 1, cursor, context);
             return history.readEntries(query, limit, cursor, local.items);
         });
+    }
+
+    override task(id: TaskId, context: Context) {
+        const work = this.work;
+        if (!work || id >= this.firstLocalId) return super.task(id, context);
+        return this.read(async () => (await super.task(id, context)) ?? work.task(id));
+    }
+
+    override scanTasks(query: TaskQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+        const work = this.work;
+        if (!work || (query.status !== undefined && query.status !== "terminal")) {
+            return super.scanTasks(query, limit, cursor, context);
+        }
+        return this.read(async () => {
+            const local = await super.scanTasks(query, limit + 1, cursor, context);
+            return work.scan("tasks", query, limit, cursor, local.items);
+        });
+    }
+
+    override submission(id: SubmissionId, context: Context) {
+        const work = this.work;
+        if (!work || id >= this.firstLocalId) return super.submission(id, context);
+        return this.read(async () => (await super.submission(id, context)) ?? work.submission(id));
+    }
+
+    override scanSubmissions(query: SubmissionQuery, limit: number, cursor: Cursor | undefined, context: Context) {
+        const work = this.work;
+        if (!work || query.status === "queued" || query.status === "placed") {
+            return super.scanSubmissions(query, limit, cursor, context);
+        }
+        return this.read(async () => {
+            const local = await super.scanSubmissions(query, limit + 1, cursor, context);
+            return work.scan("submissions", query, limit, cursor, local.items);
+        });
+    }
+
+    override submissionByRequest(conversationId: ConversationId, requestId: string, context: Context) {
+        const work = this.work;
+        const owner = this.owner;
+        if (!work || conversationId >= this.firstLocalId ||
+            (owner && !owner.signal.aborted && owner.deliveries?.get(requestId) === conversationId)) {
+            return super.submissionByRequest(conversationId, requestId, context);
+        }
+        return this.read(async () => (await super.submissionByRequest(conversationId, requestId, context))
+            ?? work.submissionByRequest(conversationId, requestId));
+    }
+
+    beginReservedDelivery(lease: SessionLease, conversationId: ConversationId, requestId: string) {
+        const owner = this.owner;
+        if (!owner || owner.lease !== lease) throw new Error("Platform mail no longer belongs to this Turn");
+        this.assertOwner(owner);
+        const deliveries = owner.deliveries ??= new Map();
+        deliveries.set(requestId, conversationId);
+        return () => deliveries.delete(requestId);
     }
 
     get estimatedBytes(): number {

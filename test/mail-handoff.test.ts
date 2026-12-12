@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ROOT_CONVERSATION_ID, type Harness } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
     createPlatformMailDelivery, migratePostgres, PlatformMailbox, PlatformTurns,
     SessionLeases, type TurnClaim,
@@ -10,6 +10,8 @@ import {
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
 import { PartitionProjection, type ProjectionRecord } from "../src/postgres-projector.ts";
+import { SessionQueries } from "../src/postgres.ts";
+import { platformMailRequestId } from "../src/platform-mailbox.ts";
 import { context, openHarness } from "./fixtures/harness.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
@@ -23,7 +25,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
     });
     afterAll(() => pool?.end());
 
-    async function scenario() {
+    async function scenario(subagents = false) {
         const sessionId = randomUUID();
         const target = { sessionId, conversationId: ROOT_CONVERSATION_ID };
         const records: ProjectionRecord[] = [];
@@ -56,13 +58,14 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         async function open(lease: TurnClaim) {
             const storage = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
             let harness: Harness;
-            const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease);
+            const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease,
+                undefined, undefined, undefined, storage.beginReservedDelivery.bind(storage));
             const opened = await openHarness(storage, {
-                extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
+                subagents, extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
             });
             harness = opened.harness;
             harness.observeCommits({ advance: delivery.observe, end() {} });
-            return { ...opened, delivery };
+            return { ...opened, delivery, storage };
         }
         await turns.configure(target, { model: { provider: "pma-test", modelId: "faux-1" } });
         const first = await send("M1");
@@ -90,6 +93,99 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         };
         return { sessionId, first, send, status, claims, records, initial, turn, start, flush, takeover, executions: () => executions };
     }
+
+    it.each(["waiting", "running"])("restores a %s generation's completed parallel tools in one batch", async (phase) => {
+        const { initial, start, records, takeover, flush, executions, status, first } = await scenario();
+        const tools = Array.from({ length: 12 }, (_, i) => ({
+            ...fauxToolCall("echo", { text: String(i) }), id: "call_" + i,
+        }));
+        initial.faux.setResponses([fauxAssistantMessage(tools, { stopReason: "toolUse" }), fauxAssistantMessage("Done")]);
+        await start(initial);
+        const last = records.findLastIndex(({ record }) => record.kind === "commit"
+            && record.writes.some(w => w.type === "entry" && w.value.kind === "pi.tool-result"));
+        expect(last).toBeGreaterThan(0);
+        const cut = last + (phase === "waiting" ? 1 : 2);
+        const query = vi.spyOn(SessionQueries.prototype, "all");
+        let replacement: typeof initial | undefined;
+        try {
+            replacement = await takeover(cut);
+            let results = 0;
+            replacement.faux.setResponses([({ messages }) => {
+                results = messages.filter(m => m.role === "toolResult").length;
+                return fauxAssistantMessage("Recovered");
+            }]);
+            await start(replacement);
+            expect(results).toBe(12);
+            expect(executions()).toBe(12);
+            const reads = query.mock.calls.filter(([sql]) => /FROM pi_durable\.tasks\b/.test(sql));
+            expect(reads).toHaveLength(2);
+            expect(reads[1][1]).toHaveLength(12);
+            await flush();
+            expect(await status(first)).toMatchObject({ submissionStatus: "done" });
+        } finally {
+            query.mockRestore();
+            await replacement?.harness.close(context);
+        }
+    });
+
+    it("uses a reservation only for the current delivery and resolves a historical retry without a new run", async () => {
+        const { initial, start, send, first, status, records, takeover, flush } = await scenario();
+        const second = await send("M2");
+        initial.faux.setResponses([fauxAssistantMessage("Answer one")]);
+        await start(initial);
+        const next = await takeover(records.length);
+        const original = await status(first);
+        const query = vi.spyOn(SessionQueries.prototype, "all");
+        try {
+            next.faux.setResponses([fauxAssistantMessage("Answer two")]);
+            await start(next);
+            const lookups = () => query.mock.calls.filter(([sql]) => sql.includes("FROM pi_durable.submissions"));
+            expect(lookups()).toHaveLength(0);
+            const at = records.length;
+            const retry = await next.root.submit({
+                type: "input", content: "M1", requestId: platformMailRequestId(first.id),
+            }, context);
+            expect(retry.id).toBe(original?.submissionId);
+            expect(await retry.wait(context)).toMatchObject({ status: "done", entry: original?.entryId });
+            expect(records).toHaveLength(at);
+            expect(lookups()).toHaveLength(1);
+            await flush();
+            expect(await status(second)).toMatchObject({ submissionStatus: "done" });
+        } finally {
+            query.mockRestore();
+            await next.harness.close(context);
+        }
+    });
+
+    it.each(["branch", "fresh"])("reuses a %s child's settled receipt on parent recovery", async (mode) => {
+        const { initial, start, records, takeover, flush, first, status } = await scenario(true);
+        initial.faux.setResponses([
+            fauxAssistantMessage(fauxToolCall("subagent", { task: "check", context: mode }), { stopReason: "toolUse" }),
+            fauxAssistantMessage("child answer"), fauxAssistantMessage("parent answer"),
+        ]);
+        await start(initial);
+        const cut = records.findIndex(({ record }) => record.kind === "commit" && record.writes.some(w =>
+            w.type === "submission" && w.value.conversationId !== ROOT_CONVERSATION_ID && w.value.status === "done"));
+        expect(cut).toBeGreaterThan(0);
+        const next = await takeover(cut + 1);
+        try {
+            const requests: string[] = [];
+            next.faux.setResponses([({ messages }) => {
+                requests.push(JSON.stringify(messages.filter(m => m.role === "toolResult")));
+                return fauxAssistantMessage("continued");
+            }]);
+            await start(next);
+            expect(requests).toEqual([expect.stringContaining("child answer")]);
+            const children = await next.storage.scanConversations({ ownerConversationId: ROOT_CONVERSATION_ID }, 2, undefined, context);
+            expect(children.items).toHaveLength(1);
+            const inputs = await next.storage.scanSubmissions({ conversationId: children.items[0].id }, 2, undefined, context);
+            expect(inputs.items).toHaveLength(1);
+            await flush();
+            expect((await status(first))?.submissionStatus).toBe("done");
+        } finally {
+            await next.harness.close(context);
+        }
+    });
 
     it("holds the original lease through a sleeping model retry even if compaction finishes", async () => {
         const { sessionId, initial, start, records, flush, claims, turn } = await scenario();

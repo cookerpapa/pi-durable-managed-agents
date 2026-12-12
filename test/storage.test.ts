@@ -4,7 +4,7 @@ import { Pool } from "pg";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import {
     ROOT_CONVERSATION_ID, UserEntry, type ConversationId, type Cursor, type DocumentId, type EntryId,
-    type StorageWrite, type TaskId,
+    type StorageWrite, type SubmissionId, type TaskId,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { commitWrites, registerStorageConformance } from "@earendil-works/pi-durable/testing";
@@ -70,7 +70,10 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
         type: "entry", value: { id: id as EntryId, conversationId: root, kind: "test.marker", head: head as EntryId },
     });
 
-    async function withHistory(run: (store: KafkaSessionStorage, flush: () => Promise<void>, lease: SessionLease) => Promise<void>) {
+    async function withHistory(
+        run: (store: KafkaSessionStorage, flush: () => Promise<void>, lease: SessionLease) => Promise<void>,
+        work: StorageWrite[] = [],
+    ) {
         const pending: ProjectionRecord[] = [];
         let offset = 0n;
         await withKafkaStorage(async (first, lease, writer) => {
@@ -79,7 +82,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
             await commitWrites(first, [
                 { type: "conversation", value: { id: root } },
                 { type: "entry", value: { id: 2 as EntryId, conversationId: root, kind: "test.old", data: "x".repeat(200_000) } },
-                ...note(4), marker(5, 4), ...note(7),
+                ...note(4), marker(5, 4), ...note(7), ...work,
             ], context);
             await first.close(context);
             await flush();
@@ -153,8 +156,77 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
             await check();
         }));
 
+    it("merges historical settlements and live IDs in either order, including across projection", async () => {
+        const child = 8 as ConversationId;
+        const task = (id: number, live = false): StorageWrite => ({ type: "task", value: {
+            id: id as TaskId<null>, conversationId: root, kind: "test.job", version: 1,
+            input: id === 9 ? "x".repeat(100_000) : {}, background: id === 10, abortRequested: false,
+            ...(live ? { state: { status: "pending", checkpoint: {} } } as const
+                : { state: { status: "terminal", outcome: { status: "completed", result: null } } } as const),
+        } });
+        const receipt = (id: number, live = false): StorageWrite => ({ type: "submission", value: {
+            id: id as SubmissionId, type: "input", conversationId: id === 16 ? child : root,
+            requestId: id === 16 ? "m13" : "m" + id,
+            ...(live ? { status: "placed" as const, entry: 4 as EntryId }
+                : { status: "unanswered" as const, reason: "stopped", detail: id === 13 ? "y".repeat(100_000) : null }),
+        } });
+        await withHistory(async (store, flush) => {
+            const before = store.estimatedBytes;
+            expect(before).toBeLessThan(100_000);
+            expect((await store.task(9 as TaskId, context))?.state.status).toBe("terminal");
+            const old = await store.submissionByRequest(root, "m13", context);
+            expect(old?.id).toBe(13);
+            expect(await store.submission(13 as SubmissionId, context)).toEqual(old);
+            expect((await store.submissionByRequest(child, "m13", context))?.id).toBe(16);
+            const loaded = store.estimatedBytes;
+            expect(loaded - before).toBeGreaterThan(600_000);
+            await store.task(9 as TaskId, context);
+            await store.submission(13 as SubmissionId, context);
+            expect(store.estimatedBytes).toBe(loaded);
+            await commitWrites(store, [task(10), receipt(14), task(17), receipt(18)], context);
+            const check = async () => {
+                expect((await store.submissionByRequest(root, "m14", context))?.status).toBe("unanswered");
+                expect((await store.task(10 as TaskId, context))?.state.status).toBe("terminal");
+                expect((await store.scanTasks({ status: "pending" }, 5, undefined, context)).items.map(t => t.id)).toEqual([12]);
+                expect((await store.scanTasks({ background: true }, 5, undefined, context)).items.map(t => t.id)).toEqual([10]);
+                for (const order of ["ascending", "descending"] as const) {
+                    let cursor: Cursor | undefined;
+                    const jobs = [], inputs = [];
+                    do {
+                        const result = await store.scanTasks({ kind: "test.job", status: "terminal", abortRequested: false,
+                            order: cursor ? undefined : order }, 2, cursor, context);
+                        jobs.push(...result.items.map(t => t.id));
+                        cursor = result.next;
+                    } while (cursor);
+                    do {
+                        const result = await store.scanSubmissions({ conversationId: root, status: "unanswered",
+                            order: cursor ? undefined : order }, 2, cursor, context);
+                        inputs.push(...result.items.map(t => t.id));
+                        cursor = result.next;
+                    } while (cursor);
+                    expect(jobs).toEqual(order === "ascending" ? [9, 10, 11, 17] : [17, 11, 10, 9]);
+                    expect(inputs).toEqual(order === "ascending" ? [13, 14, 15, 18] : [18, 15, 14, 13]);
+                }
+            };
+            await check();
+            await flush();
+            await check();
+        }, [{ type: "conversation", value: { id: child } }, task(9), task(10, true), task(11), task(12, true),
+            receipt(13), receipt(14, true), receipt(15), receipt(16)]);
+    });
+
     it("keeps the original history split when the same storage takes another Turn", () =>
         withHistory(async (store, flush, lease) => {
+            const lookup = () => store.submissionByRequest(root, "platform-mail:test", context);
+            const query = vi.mocked(SessionQueries.prototype.all);
+            const lookups = () => query.mock.calls.filter(([sql]) => sql.includes("request_id")).length;
+            const end = store.beginReservedDelivery(lease, root, "platform-mail:test");
+            expect(await lookup()).toBeUndefined();
+            expect(lookups()).toBe(0);
+            end();
+            expect(await lookup()).toBeUndefined();
+            expect(lookups()).toBe(1);
+            store.beginReservedDelivery(lease, root, "platform-mail:test");
             await commitWrites(store, note(8), context);
             await flush();
             expect(await store.park(lease)).toBe(true);
@@ -167,6 +239,9 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
                     model: { provider: "pma-test", modelId: "faux-1" }, workspace: null },
             };
             expect(store.rebind(next, new AbortController().signal)).toBe(true);
+            expect(await lookup()).toBeUndefined();
+            expect(lookups()).toBe(2);
+            expect(() => store.beginReservedDelivery(lease, root, "platform-mail:test")).toThrow();
             const id = await store.mintId<EntryId>();
             expect(id).toBe(9);
             await commitWrites(store, note(id), context);

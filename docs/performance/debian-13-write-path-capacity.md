@@ -100,3 +100,18 @@ A same-host comparison against `29a1a68` alternated the two storage implementati
 The seven rows include a two-row tail probe, one head marker and four entries in the selected range. Without a head marker the model can still need the whole Conversation, with additional page queries. Remote PostgreSQL latency will affect the tradeoff.
 
 A separate Worker test used 2,006 historical Entries, a fresh input and 100 sequential tools with projection paused. The first model request needed two Entry queries totaling five rows (1,605 bytes). The next 100 requests and an immediate warm continuation added zero Entry queries. The counts exclude control and non-Entry queries.
+
+## On-demand Task and Submission reads, 2026-12-12
+
+Compared with `eb82bc2`, alternating the two implementations on the same projected Session. Each sample opened fresh Kafka-backed storage and a Pi Harness, inspected live work and submitted an input with a new request ID. The median covers 21 samples per version after two warmups, from storage open to the simulated provider receiving the first request. PostgreSQL 17 ran locally. Kafka acknowledgements and the provider were simulated. The driver bypassed platform reservations, so the new path includes a historical request lookup. These timings exclude scheduling and model generation.
+
+| Previous activity | Tasks | Submissions | Baseline | On demand |
+| --- | ---: | ---: | ---: | ---: |
+| 1 tool, 1 input | 4 | 2 | 2.79 ms | 2.76 ms |
+| 100 tools, 2 inputs | 203 | 3 | 3.08 ms | 2.50 ms |
+| 1,000 tools, 20 inputs | 2,030 | 30 | 10.10 ms | 2.64 ms |
+| 1,000 inputs without tools | 1,010 | 1,010 | 6.36 ms | 2.43 ms |
+
+Each longer sample included ten native compactions. All previous work was settled. The 1,000-tool snapshot went from 619,422 encoded Task and Submission bytes to zero for those two tables. Other snapshot data and context reads still apply. The Worker still retains records created during the current Harness lifetime.
+
+In a separate delayed-projection test, the Worker delivered an opening input, a steer and a follow-up without additional receipt lookups, both on a cold open with 100 tools and on a warm continuation. A retry of an older settled input used one indexed lookup, no new commit and no model request. A takeover with twelve completed parallel tools used two Task queries, one for live work and one for all twelve results. The same counts held just before and just after the parent woke.

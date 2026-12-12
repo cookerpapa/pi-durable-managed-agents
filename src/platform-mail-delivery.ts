@@ -51,6 +51,7 @@ export function createPlatformMailDelivery(
     steerHints?: SteerHints,
     signal?: AbortSignal,
     onReservationError?: (error: unknown) => void,
+    beginDelivery?: (lease: SessionLease, id: ConversationId, requestId: string) => () => void,
 ) {
     const reserved = new Map<ConversationId, Reservation[]>();
 
@@ -78,14 +79,14 @@ export function createPlatformMailDelivery(
         const conversation = await harness.conversation(id, context);
         if (!conversation) throw new Error("The target Pi Conversation is not open");
         const requestId = platformMailRequestId(mail.id);
-        if (!steer) {
-            if ((await harness.snapshot(LiveDoc, id, context))?.run) return;
-            if ((await harness.snapshot(InboxDoc, id, context))?.items.length) {
+        if (!steer && (await harness.snapshot(LiveDoc, id, context))?.run) return;
+        // Projection retires a reservation in the same transaction as adoption.
+        const endDelivery = lease && beginDelivery?.(lease, id, requestId);
+        try {
+            if (!steer && (await harness.snapshot(InboxDoc, id, context))?.items.length) {
                 const resumed = await resumeQueued(conversation, requestId, context);
                 if (resumed !== undefined) return resumed;
             }
-        }
-        try {
             signal?.throwIfAborted();
             const submission = await conversation.submit({
                 type: "input", content: mail.content, whenBusy: steer ? "steer" : "reject", requestId,
@@ -94,6 +95,8 @@ export function createPlatformMailDelivery(
         } catch (error) {
             if (!steer && error instanceof ConversationBusy) return;
             throw error;
+        } finally {
+            endDelivery?.();
         }
     }
 

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId, type DocumentId, type EntryId, type Seq, type TaskId, type StorageWrite } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId, type DocumentId, type EntryId, type Seq, type TaskId, type StorageWrite, type SubmissionId } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { expect, it, vi } from "vitest";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
@@ -108,7 +108,8 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
                 fauxAssistantMessage(fauxToolCall("echo", { text: "test" }), { stopReason: "toolUse" }),
                 fauxAssistantMessage("Final answer"),
             ]);
-            await first.root.submit({ type: "input", content: "test input" }, context);
+            const input = { type: "input", content: "test input", requestId: "handoff" } as const;
+            const original = await first.root.submit(input, context);
             await first.root.waitForIdle(context);
             expect(executions).toBe(1);
             expect(await snapshot()).toEqual(stored);
@@ -125,6 +126,9 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
             const replacement = await KafkaSessionStorage.open(pool, writer, b, deadline);
             const reopened = await openHarness(replacement);
             expect(JSON.stringify(await reopened.root.context(context))).toContain("Final answer");
+            const retry = await reopened.root.submit(input, context);
+            expect(retry.id).toBe(original.id);
+            expect(await retry.wait(context)).toMatchObject({ status: "done" });
             await replacement.waitUntilProjected(deadline);
             const fenced = await snapshot();
             const stale = await writer.publish({
@@ -138,10 +142,17 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
                 // The synchronous reservation flushes the prefix before the asynchronous commit and fence.
                 await reserveTestFence(pool, sessionId);
                 const tailId = Number(fenced.next_id) as EntryId;
+                const taskId = (tailId + 1) as TaskId<null>;
+                const receiptId = (tailId + 2) as SubmissionId;
                 await writer.publish({
-                    kind: "commit", ...b, seq: Number(fenced.next_seq) as Seq, nextId: tailId + 1,
+                    kind: "commit", ...b, seq: Number(fenced.next_seq) as Seq, nextId: tailId + 3,
                     writes: [{ type: "entry", value: { id: tailId, conversationId: ROOT_CONVERSATION_ID,
-                        kind: "test.replayed", data: "ASYNC_TAIL" } }],
+                        kind: "test.replayed", data: "ASYNC_TAIL" } },
+                    { type: "task", value: { id: taskId, conversationId: ROOT_CONVERSATION_ID, kind: "pi.tool",
+                        input: {}, version: 1, abortRequested: false, background: false,
+                        state: { status: "terminal", outcome: { status: "completed", result: null } } } },
+                    { type: "submission", value: { id: receiptId, conversationId: ROOT_CONVERSATION_ID,
+                        type: "input", status: "unanswered", requestId: "tail", reason: "interrupted" } }],
                 });
                 const fence = { kind: "fence", sessionId, epoch: "3" } as const;
                 const boundary = await writer.publish(fence);
@@ -174,9 +185,14 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
                 try {
                     // A late PG read cannot make the newly projected tail visible to the previous Harness.
                     expect(await replacement.entry(tailId, context)).toBeUndefined();
+                    expect(await replacement.task(taskId, context)).toBeUndefined();
+                    expect(await replacement.submissionByRequest(ROOT_CONVERSATION_ID, "tail", context)).toBeUndefined();
                     expect((await replacement.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, 1, undefined, context))
                         .items[0].id).toBeLessThan(tailId);
                     expect((await current.entry(tailId, context))?.entry.data).toBe("ASYNC_TAIL");
+                    expect((await current.task(taskId, context))?.state.status).toBe("terminal");
+                    expect(await current.submissionByRequest(ROOT_CONVERSATION_ID, "tail", context))
+                        .toMatchObject({ id: receiptId, status: "unanswered" });
                     expect((await current.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, 1, undefined, context))
                         .items[0].id).toBe(tailId);
                 } finally {

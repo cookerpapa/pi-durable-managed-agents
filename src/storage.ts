@@ -342,12 +342,118 @@ export class PostgresEntries {
 	}
 }
 
+type WorkRecords = { tasks: StoredTask; submissions: SubmissionRecord };
+type WorkHistory = {
+	firstLocalId: number;
+	restored: readonly number[];
+	onRead: (id: number, bytes: number) => void;
+};
+
+// SessionQueries binds the Session ID at $1.
+function bindWorkValue(params: SqlValue[], value: SqlValue) {
+	return "$" + (params.push(value) + 1);
+}
+
+export class PostgresWork {
+	private readonly db: SessionQueries;
+	private readonly history?: WorkHistory;
+	private lastReceipt?: SubmissionRecord;
+
+	constructor(db: SessionQueries, history?: WorkHistory) {
+		this.db = db;
+		this.history = history;
+	}
+
+	private bounds(table: keyof WorkRecords, params: SqlValue[]) {
+		if (!this.history) return "";
+		const status = table === "tasks" ? "status='terminal'" : "status IN ('done','unanswered')";
+		const boundary = bindWorkValue(params, this.history.firstLocalId);
+		// Tasks and receipts that were live on open can settle locally before projection catches up.
+		const omit = this.history.restored.length ? ` AND id <> ALL(${bindWorkValue(params, this.history.restored)}::bigint[])` : "";
+		return ` AND ${status} AND id < ${boundary}${omit}`;
+	}
+
+	private decode<R extends WorkRecords[keyof WorkRecords]>(row: JsonRow): R {
+		const value = parseJson<R>(row.record);
+		this.history?.onRead(value.id, Buffer.byteLength(row.record));
+		return value;
+	}
+
+	private async byId<T extends keyof WorkRecords>(table: T, id: number): Promise<WorkRecords[T] | undefined> {
+		const params: SqlValue[] = [id];
+		const bounds = this.bounds(table, params);
+		const row = await this.db.get<JsonRow>(
+			`SELECT record FROM pi_durable.${table} WHERE session_id=$1 AND id=$2${bounds}`, ...params,
+		);
+		return row && this.decode<WorkRecords[T]>(row);
+	}
+
+	task(id: TaskId) {
+		return this.byId("tasks", id);
+	}
+
+	async submission(id: SubmissionId) {
+		if (this.lastReceipt?.id === id) return structuredClone(this.lastReceipt);
+		return this.byId("submissions", id);
+	}
+
+	async submissionByRequest(conversationId: ConversationId, requestId: string) {
+		const params: SqlValue[] = [conversationId, encodeIndexedString(requestId)];
+		const bounds = this.bounds("submissions", params);
+		const row = await this.db.get<JsonRow>(
+			`SELECT record FROM pi_durable.submissions WHERE session_id=$1 AND conversation_id=$2 AND request_id=$3${bounds}`,
+			...params,
+		);
+		if (!row) return undefined;
+		const receipt = this.decode<SubmissionRecord>(row);
+		// Pi follows a duplicate admission with a lookup by ID. Only historical settlements are immutable.
+		if (this.history) this.lastReceipt = structuredClone(receipt);
+		return receipt;
+	}
+
+	async scan<T extends keyof WorkRecords>(
+		table: T, query: TaskQuery | SubmissionQuery, limit: number, cursor: Cursor | undefined,
+		local: readonly WorkRecords[T][] = [],
+	): Promise<Page<WorkRecords[T], Cursor>> {
+		const { order, after, ascending, direction } = scanStart(cursor, query.order);
+		if (this.history) {
+			const first = this.history.firstLocalId;
+			if ((query.conversationId ?? 0) >= first || (ascending && after !== undefined && after >= first - 1)
+				|| (!ascending && local.length > limit && local[limit].id >= first)) return page(local, limit, order);
+		}
+		const params: SqlValue[] = [after ?? (ascending ? -1 : "9223372036854775807")];
+		const clauses = [ascending ? "id > $2" : "id < $2"];
+		const filter = (name: string, value?: SqlValue) => {
+			if (value !== undefined) clauses.push(`${name} = ${bindWorkValue(params, value)}`);
+		};
+		filter("conversation_id", query.conversationId);
+		filter("status", query.status);
+		if (table === "tasks") {
+			const task = query as TaskQuery;
+			if (task.kind !== undefined) filter("kind", encodeIndexedString(task.kind));
+			filter("abort_requested", task.abortRequested);
+			filter("background", task.background);
+		}
+		const bounds = this.bounds(table, params);
+		const take = bindWorkValue(params, limit + 1);
+		const rows = await this.db.all<JsonRow>(
+			`SELECT record FROM pi_durable.${table} WHERE session_id=$1 AND ${clauses.join(" AND ")}${bounds}
+			 ORDER BY id ${direction} LIMIT ${take}`, ...params,
+		);
+		const values = rows.map(row => this.decode<WorkRecords[T]>(row));
+		if (!local.length) return page(values, limit, order);
+		const merged = values.concat(local).sort((a, b) => ascending ? a.id - b.id : b.id - a.id);
+		return page(merged, limit, order);
+	}
+}
+
 /** PostgreSQL implementation of Pi Durable's Storage contract for one Session. */
 export class PostgresStorage implements Storage {
 	private readonly pool: Pool;
 	private readonly sessionId: string;
 	private readonly db: SessionQueries;
 	private readonly entries: PostgresEntries;
+	private readonly work: PostgresWork;
 	private readonly lease?: SessionLease;
 	private readonly history?: EntryHistoryCache;
 	private nextId: number;
@@ -363,6 +469,7 @@ export class PostgresStorage implements Storage {
 		this.sessionId = sessionId;
 		this.db = new SessionQueries(pool, sessionId);
 		this.entries = new PostgresEntries(this.db, sessionId, { history });
+		this.work = new PostgresWork(this.db);
 		this.lease = lease;
 		this.history = history;
 		this.nextId = Number(metadata.next_id);
@@ -512,100 +619,29 @@ export class PostgresStorage implements Storage {
 		return this.admitOperation(() => this.entries.readEntries(query, limit, cursor));
 	}
 
-	async task(id: TaskId, _context: Context): Promise<StoredTask | undefined> {
+	async task(id: TaskId, _context: Context) {
 		this.assertOpen();
-		const row = await this.db.get<JsonRow>("SELECT record FROM pi_durable.tasks WHERE session_id = $1 AND id = $2", id);
-		return row === undefined ? undefined : parseJson<StoredTask>(row.record);
+		return this.work.task(id);
 	}
 
-	async scanTasks(
-		query: TaskQuery,
-		limit: number,
-		cursor: Cursor | undefined,
-		_context: Context,
-	): Promise<Page<StoredTask, Cursor>> {
+	async scanTasks(query: TaskQuery, limit: number, cursor: Cursor | undefined, _context: Context) {
 		this.assertOpen();
-		const { order, after, ascending, direction } = scanStart(cursor, query.order);
-		const clauses = [ascending ? "id > $2" : "id < $2"];
-		const params: SqlValue[] = [after ?? (ascending ? -1 : "9223372036854775807")];
-		if (query.conversationId !== undefined) {
-			clauses.push(`conversation_id = $${params.length + 2}`);
-			params.push(query.conversationId);
-		}
-		if (query.kind !== undefined) {
-			clauses.push(`kind = $${params.length + 2}`);
-			params.push(encodeIndexedString(query.kind));
-		}
-		if (query.status !== undefined) {
-			clauses.push(`status = $${params.length + 2}`);
-			params.push(query.status);
-		}
-		if (query.abortRequested !== undefined) {
-			clauses.push(`abort_requested = $${params.length + 2}`);
-			params.push(query.abortRequested);
-		}
-		if (query.background !== undefined) {
-			clauses.push(`background = $${params.length + 2}`);
-			params.push(query.background);
-		}
-		params.push(limit + 1);
-		const rows = await this.db.all<JsonRow>(
-			`SELECT record FROM pi_durable.tasks WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id ${direction} LIMIT $${params.length + 1}`,
-			...params,
-		);
-		return page(
-			rows.map((row) => parseJson<StoredTask>(row.record)),
-			limit, order,
-		);
+		return this.work.scan("tasks", query, limit, cursor);
 	}
 
-	async submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {
+	async submission(id: SubmissionId, _context: Context) {
 		this.assertOpen();
-		const row = await this.db.get<JsonRow>("SELECT record FROM pi_durable.submissions WHERE session_id = $1 AND id = $2", id);
-		return row === undefined ? undefined : parseJson<SubmissionRecord>(row.record);
+		return this.work.submission(id);
 	}
 
-	async scanSubmissions(
-		query: SubmissionQuery,
-		limit: number,
-		cursor: Cursor | undefined,
-		_context: Context,
-	): Promise<Page<SubmissionRecord, Cursor>> {
+	async scanSubmissions(query: SubmissionQuery, limit: number, cursor: Cursor | undefined, _context: Context) {
 		this.assertOpen();
-		const { order, after, ascending, direction } = scanStart(cursor, query.order);
-		const clauses = [ascending ? "id > $2" : "id < $2"];
-		const params: SqlValue[] = [after ?? (ascending ? -1 : "9223372036854775807")];
-		if (query.conversationId !== undefined) {
-			clauses.push(`conversation_id = $${params.length + 2}`);
-			params.push(query.conversationId);
-		}
-		if (query.status !== undefined) {
-			clauses.push(`status = $${params.length + 2}`);
-			params.push(query.status);
-		}
-		params.push(limit + 1);
-		const rows = await this.db.all<JsonRow>(
-			`SELECT record FROM pi_durable.submissions WHERE session_id = $1 AND ${clauses.join(" AND ")} ORDER BY id ${direction} LIMIT $${params.length + 1}`,
-			...params,
-		);
-		return page(
-			rows.map((row) => parseJson<SubmissionRecord>(row.record)),
-			limit, order,
-		);
+		return this.work.scan("submissions", query, limit, cursor);
 	}
 
-	async submissionByRequest(
-		conversationId: ConversationId,
-		requestId: string,
-		_context: Context,
-	): Promise<SubmissionRecord | undefined> {
+	async submissionByRequest(conversationId: ConversationId, requestId: string, _context: Context) {
 		this.assertOpen();
-		const row = await this.db.get<JsonRow>(
-			"SELECT record FROM pi_durable.submissions WHERE session_id = $1 AND conversation_id = $2 AND request_id = $3",
-			conversationId,
-			encodeIndexedString(requestId),
-		);
-		return row === undefined ? undefined : parseJson<SubmissionRecord>(row.record);
+		return this.work.submissionByRequest(conversationId, requestId);
 	}
 
 	async findDocument(
