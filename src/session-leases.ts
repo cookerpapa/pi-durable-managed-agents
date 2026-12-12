@@ -50,11 +50,12 @@ export const claimableDirectLease = `
 `;
 export const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
 
-export async function pendingKafkaFences(pool: Pool, limit: number): Promise<SessionRecord[]> {
+export async function pendingKafkaFences(pool: Pool, limit: number, after?: string): Promise<SessionRecord[]> {
     const { rows } = await pool.query<{ session_id: string; epoch: string }>(`
         SELECT session_id,epoch+1 AS epoch FROM pma_platform.session_fencing
-        WHERE epoch_reserved ORDER BY session_id LIMIT $1
-    `, [limit]);
+        WHERE epoch_reserved ${after ? "AND session_id > $2" : ""}
+        ORDER BY session_id LIMIT $1
+    `, after ? [limit, after] : [limit]);
     return rows.map(({ session_id, epoch }) => ({ kind: "fence", sessionId: session_id, epoch }));
 }
 
@@ -81,7 +82,7 @@ export class SessionLeases {
             throw new Error("Invalid Turn claim batch size");
         }
         const kafka = this.kafkaTopic !== undefined;
-        return inTransaction(this.pool, "write", async (client) => {
+        return inTransaction(this.pool, "claim", async (client) => {
             const locked = await client.query<{ session_id: string; uninitialized: boolean }>(`
                 SELECT l.session_id,s.session_id IS NULL AS uninitialized FROM pma_platform.session_fencing l
                 ${kafkaLeaseProjection}

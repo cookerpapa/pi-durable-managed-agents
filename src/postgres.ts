@@ -28,11 +28,15 @@ export class SessionQueries {
 
 export async function inTransaction<T>(
     pool: Pool,
-    mode: "write" | "snapshot" | "projection",
+    mode: "write" | "snapshot" | "projection" | "claim",
     work: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
     const client = await pool.connect();
     let discard = false;
+    // PG can terminate an idle transaction between two queries on a checked-out client.
+    let disconnected: Error | undefined;
+    const lost = (error: Error) => { disconnected ??= error; };
+    client.on("error", lost);
     try {
         try {
             await client.query(mode === "snapshot" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
@@ -43,11 +47,15 @@ export async function inTransaction<T>(
         let result: T;
         try {
             if (mode === "write") await client.query("SET LOCAL synchronous_commit = on");
+            if (mode === "claim") await client.query(
+                "SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = '10s'; SET LOCAL idle_in_transaction_session_timeout = '10s'",
+            );
             if (mode === "projection") await client.query(
                 "SET LOCAL synchronous_commit = off; SET LOCAL pma.projecting = 'on'; SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '10s'",
             );
             result = await work(client);
         } catch (error) {
+            if (disconnected) throw disconnected;
             try {
                 await client.query("ROLLBACK");
             } catch (rollbackError) {
@@ -56,6 +64,7 @@ export async function inTransaction<T>(
             }
             throw error;
         }
+        if (disconnected) throw disconnected;
         try {
             await client.query("COMMIT");
         } catch (error) {
@@ -64,7 +73,8 @@ export async function inTransaction<T>(
         }
         return result;
     } finally {
-        client.release(discard);
+        client.off("error", lost);
+        client.release(discard || !!disconnected);
     }
 }
 

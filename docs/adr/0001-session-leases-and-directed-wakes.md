@@ -11,3 +11,9 @@ In Kafka mode, the fence publisher invokes an indexed expiration check every sec
 A cached Harness has released its Turn lease and cannot write. The scheduler uses the existing warm hint to prefer its Worker when capacity is available. The next claim supplies a fresh lease and the projected native sequence. The Worker reuses the instance only when the Session epoch and sequence still match, installs the new Turn's mail and cancellation bindings, and applies its configuration before submitting input. Mismatched state, time and budget evictions, and Worker shutdown close the cached instance. The direct PostgreSQL path retains its existing Entry cache.
 
 The Worker image hosts multiple Harnesses with a local Session slot limit. Directed wakes preserve the topology validated by the earlier [Worker wake study](https://github.com/cookerpapa/pi-managed-agents/blob/1a3ec83e/scripts/experiments/minimal-session-storage/segment-wake.integration.spec.mjs). PostgreSQL remains authoritative for claims and mailbox contents.
+
+Wake estimates expire independently of WebSocket liveness. A late claim still needs the same PG transaction. During a same-epoch reconnect, all connections reporting that Session at that epoch may receive hints. The active lease alone permits mailbox reservation.
+
+The fence publisher scans pending Sessions in key order with bounded concurrent deliveries. A delayed acknowledgement consumes one slot. An uncertain producer retires and its replacement can restart the scan from the beginning. Only projection clears a reservation.
+
+Loss of a lease starts a local cleanup deadline. A stuck Harness retains its slot. Once that deadline passes, the Worker stops claiming, lets healthy Sessions renew and finish within a bounded drain, then exits for replacement. Long-running work under a healthy lease has no cleanup deadline.

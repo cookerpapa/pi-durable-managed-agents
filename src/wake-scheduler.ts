@@ -12,7 +12,7 @@ const sessionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const pollPageSize = 128;
 const defaultPollMs = 1_000;
 
-type Owner = { socket: WebSocket; epoch: string };
+type Owner = { sockets: Set<WebSocket>; epoch: string };
 
 export async function startWakeScheduler(options: {
     databaseUrl: string;
@@ -20,18 +20,22 @@ export async function startWakeScheduler(options: {
     host?: string;
     port?: number;
     pollMs?: number;
+    claimTimeoutMs?: number;
+    heartbeatMs?: number;
     kafkaTopic?: string;
     onError?: (error: unknown) => void;
 }) {
     if (!options.secret) throw new Error("The Worker socket requires a management secret");
     const waiting = new Map<WebSocket, number>();
-    const claiming = new Map<WebSocket, number>();
+    const claiming = new Map<WebSocket, { capacity: number; timeout: NodeJS.Timeout }>();
+    const awaitingPong = new Set<WebSocket>();
     const owners = new Map<string, Owner>();
     const warmWorkers = new Map<string, { socket: WebSocket; expires: number }>();
     // Workers can keep claiming a discovered backlog between polls.
     let readySessions = new Set<string>();
     const claimedDuringPoll = new Set<string>();
-    const pool = new Pool({ connectionString: options.databaseUrl, connectionTimeoutMillis: 2_000 });
+    const pool = new Pool({ connectionString: options.databaseUrl, connectionTimeoutMillis: 2_000,
+        statement_timeout: 10_000, query_timeout: 12_000 });
     const turns = new PlatformTurns(pool);
     let polling: Promise<void> | undefined;
     let scheduled: ReturnType<typeof setImmediate> | undefined;
@@ -58,15 +62,24 @@ export async function startWakeScheduler(options: {
         sockets.handleUpgrade(request, socket, head, (connection) => sockets.emit("connection", connection, request));
     });
 
+    function clearClaim(socket: WebSocket): boolean {
+        clearTimeout(claiming.get(socket)?.timeout);
+        return claiming.delete(socket);
+    }
+
     function wakeWorkers(): void {
         let available = readySessions.size;
-        for (const capacity of claiming.values()) available -= capacity;
+        for (const claim of claiming.values()) available -= claim.capacity;
         function wake(socket: WebSocket, sessionId?: string): void {
             const capacity = waiting.get(socket);
             if (capacity === undefined) return;
             waiting.delete(socket);
             if (socket.readyState !== WebSocket.OPEN) return;
-            claiming.set(socket, capacity);
+            const timeout = setTimeout(() => {
+                claiming.delete(socket);
+                requestCheck();
+            }, options.claimTimeoutMs ?? 1_000);
+            claiming.set(socket, { capacity, timeout });
             available -= capacity;
             send(socket, sessionId ? "wake:" + sessionId : "wake");
         }
@@ -87,7 +100,7 @@ export async function startWakeScheduler(options: {
 
     function routeSteers(payload?: string): void {
         if (payload === STEER_REFRESH_FRAME) {
-            const sockets = new Set([...owners.values()].map((owner) => owner.socket));
+            const sockets = new Set([...owners.values()].flatMap((owner) => [...owner.sockets]));
             for (const socket of sockets) {
                 if (socket.readyState === WebSocket.OPEN) send(socket, STEER_REFRESH_FRAME);
             }
@@ -103,8 +116,9 @@ export async function startWakeScheduler(options: {
             const [id, conversationId] = target;
             if (typeof id !== "string" || !Number.isSafeInteger(conversationId) || conversationId <= 0) continue;
             const owner = owners.get(id);
-            if (owner?.socket.readyState === WebSocket.OPEN) {
-                send(owner.socket, "steer:" + id + ":" + owner.epoch + ":" + conversationId);
+            if (!owner) continue;
+            for (const socket of owner.sockets) {
+                if (socket.readyState === WebSocket.OPEN) send(socket, "steer:" + id + ":" + owner.epoch + ":" + conversationId);
             }
         }
     }
@@ -147,14 +161,18 @@ export async function startWakeScheduler(options: {
             if (!sessionIdPattern.test(id) || !epoch || !/^[1-9][0-9]{0,18}$/.test(epoch) || trailing !== undefined) return;
             const previous = owners.get(id);
             if (previous && BigInt(previous.epoch) > BigInt(epoch)) return;
-            owners.set(id, { socket, epoch });
+            // Normal successor Turns reuse the epoch. A reconnect cannot displace the new owner.
+            if (previous?.epoch === epoch) previous.sockets.add(socket);
+            else owners.set(id, { sockets: new Set([socket]), epoch });
             owned.add(id);
             return id;
         }
         function forget(id: string): void {
-            if (owners.get(id)?.socket === socket) owners.delete(id);
+            const owner = owners.get(id);
+            if (owner?.sockets.delete(socket) && !owner.sockets.size) owners.delete(id);
             owned.delete(id);
         }
+        socket.on("pong", () => awaitingPong.delete(socket));
         socket.on("message", (message) => {
             const frame = message.toString();
             if (frame.startsWith("ready:")) {
@@ -165,12 +183,15 @@ export async function startWakeScheduler(options: {
                     if (readySessions.size === 0 && (!offered || moreClaimable)) requestCheck();
                     offered = true;
                 }
+            } else if (frame === "draining") {
+                waiting.delete(socket);
+                if (clearClaim(socket)) requestCheck();
             } else if (frame.startsWith("claimed:")) {
-                claiming.delete(socket);
+                const expected = clearClaim(socket);
                 const ids = frame.slice("claimed:".length).split(",").map(remember).filter((id) => id !== undefined);
                 // After an empty claim, refresh readiness before offering the
                 // same work again. A row may be locked or have settled.
-                if (ids.length === 0) {
+                if (expected && ids.length === 0) {
                     readySessions.clear();
                     moreClaimable = false;
                 }
@@ -197,7 +218,8 @@ export async function startWakeScheduler(options: {
         });
         socket.on("close", () => {
             waiting.delete(socket);
-            claiming.delete(socket);
+            awaitingPong.delete(socket);
+            if (clearClaim(socket)) requestCheck();
             for (const id of owned) forget(id);
             for (const [id, warm] of warmWorkers) if (warm.socket === socket) warmWorkers.delete(id);
         });
@@ -220,7 +242,9 @@ export async function startWakeScheduler(options: {
                 if (channel !== SESSION_WAKE_CHANNEL) return;
                 if (payload?.startsWith("session:")) {
                     const owner = owners.get(payload.slice("session:".length));
-                    if (owner?.socket.readyState === WebSocket.OPEN) send(owner.socket, payload);
+                    for (const socket of owner?.sockets ?? []) {
+                        if (socket.readyState === WebSocket.OPEN) send(socket, payload);
+                    }
                 } else {
                     routeSteers(payload);
                 }
@@ -253,6 +277,16 @@ export async function startWakeScheduler(options: {
     const port = (server.address() as { port: number }).port;
     const listener = listen();
     requestCheck();
+    const heartbeat = setInterval(() => {
+        for (const socket of sockets.clients) {
+            if (socket.readyState !== WebSocket.OPEN) continue;
+            if (awaitingPong.has(socket)) socket.terminate();
+            else {
+                awaitingPong.add(socket);
+                socket.ping();
+            }
+        }
+    }, options.heartbeatMs ?? 15_000);
     const timer = setInterval(() => {
         const now = Date.now();
         for (const [id, warm] of warmWorkers) if (warm.expires <= now) warmWorkers.delete(id);
@@ -264,6 +298,8 @@ export async function startWakeScheduler(options: {
         get listening() { return listening; },
         get waitingWorkers() { return waiting.size; },
         async close(): Promise<void> {
+            clearInterval(heartbeat);
+            for (const socket of claiming.keys()) clearClaim(socket);
             clearInterval(timer);
             clearImmediate(scheduled);
             abort.abort();

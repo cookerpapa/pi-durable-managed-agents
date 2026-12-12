@@ -1,0 +1,265 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { defineExtension, defineTool, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { Pool } from "pg";
+import { Type } from "typebox";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import { migratePostgres, PlatformMailbox, PlatformTurns, SessionLeases, startSessionWorker, startWakeScheduler } from "../src/index.ts";
+import { startFencePublisher } from "../src/fence-publisher.ts";
+import { inTransaction } from "../src/postgres.ts";
+import type { KafkaWriter } from "../src/kafka-writer.ts";
+import { PartitionProjection } from "../src/postgres-projector.ts";
+
+const connectionString = process.env.PMA_TEST_DATABASE_URL;
+const target = () => ({ sessionId: randomUUID(), conversationId: ROOT_CONVERSATION_ID });
+const agent = { model: { provider: "faux", modelId: "faux-1" } };
+const secret = "test";
+
+describe.skipIf(!connectionString)("scheduling progress", () => {
+    let admin: Pool, pool: Pool, database: string, databaseUrl: string;
+    async function admit(address: ReturnType<typeof target>) {
+        await new PlatformTurns(pool).configure(address, agent);
+        return new PlatformMailbox(pool).accept(address, {
+            source: "user", senderId: "alice", requestKey: "first", mode: "followUp", content: address.sessionId,
+        });
+    }
+    beforeEach(async () => {
+        admin = new Pool({ connectionString });
+        database = "pma_liveness_" + randomUUID().replaceAll("-", "");
+        await admin.query("CREATE DATABASE " + database);
+        const url = new URL(connectionString!);
+        url.pathname = "/" + database;
+        databaseUrl = url.href;
+        pool = new Pool({ connectionString: databaseUrl });
+        await migratePostgres(pool);
+    });
+    afterEach(async () => {
+        await pool.end();
+        await admin.query("DROP DATABASE " + database);
+        await admin.end();
+    });
+
+    function connect(port: number, autoPong = true) {
+        return new WebSocket("ws://127.0.0.1:" + port + "/worker", {
+            headers: { Authorization: "Bearer " + secret }, autoPong,
+        });
+    }
+
+    it("expires only the wake estimate even when A keeps answering pings", async () => {
+        await admit(target());
+        const scheduler = await startWakeScheduler({ databaseUrl, secret, pollMs: 60_000, claimTimeoutMs: 120, heartbeatMs: 40 });
+        const a = connect(scheduler.port), b = connect(scheduler.port);
+        try {
+            await Promise.all([once(a, "open"), once(b, "open")]);
+            a.send("ready:8");
+            expect(String((await once(a, "message"))[0])).toBe("wake");
+            const wakes: string[] = [];
+            b.on("message", (frame) => wakes.push(frame.toString()));
+            b.send("ready:8");
+            await delay(40);
+            expect(wakes).toEqual([]);
+            await expect.poll(() => wakes).toEqual(["wake"]);
+            expect(a.readyState).toBe(WebSocket.OPEN);
+            const leases = new SessionLeases(pool, 30_000);
+            const winner = await leases.claimNext();
+            expect(winner).toBeDefined();
+            expect(await leases.claimNext()).toBeUndefined();
+            a.send("claimed:");
+            b.send("claimed:" + winner!.sessionId + "@" + winner!.epoch);
+        } finally {
+            a.terminate();
+            b.terminate();
+            await scheduler.close();
+        }
+    });
+
+    it("releases a stalled claim lock and rejects the old transaction without taking down the Worker", async () => {
+        const address = target();
+        await admit(address);
+        const leases = new SessionLeases(pool, 30_000);
+        await expect(inTransaction(pool, "claim", async (client) => {
+            const { rows } = await client.query("SHOW idle_in_transaction_session_timeout");
+            expect(rows[0].idle_in_transaction_session_timeout).toBe("10s");
+            await client.query("SET LOCAL idle_in_transaction_session_timeout='150ms'");
+            await client.query("SELECT * FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE", [address.sessionId]);
+            expect(await leases.claimNext()).toBeUndefined();
+            await expect.poll(async () => (await leases.claimNext())?.sessionId).toBe(address.sessionId);
+        })).rejects.toMatchObject({ code: "25P03" });
+        expect((await pool.query("SELECT state FROM pma_platform.turns")).rows).toEqual([{ state: "running" }]);
+    });
+
+    it("removes a silent socket and keeps same-epoch hints routed during reconnect", async () => {
+        const scheduler = await startWakeScheduler({ databaseUrl, secret, heartbeatMs: 60 });
+        const silent = connect(scheduler.port, false), current = connect(scheduler.port), old = connect(scheduler.port);
+        const id = randomUUID();
+        try {
+            await Promise.all([once(silent, "open"), once(current, "open"), once(old, "open")]);
+            const closed = once(silent, "close");
+            silent.send("ready:1");
+            await expect.poll(() => scheduler.listening).toBe(true);
+            for (const socket of [current, old]) {
+                socket.send("owned:" + id + "@7");
+                expect(String((await once(socket, "message"))[0])).toBe("session:" + id);
+            }
+            const hint = once(current, "message");
+            await pool.query("SELECT pg_notify('pma_turn_ready',$1)", [JSON.stringify([[id, 1]])]);
+            expect(String((await hint)[0])).toBe("steer:" + id + ":7:1");
+            await closed;
+            await expect.poll(() => scheduler.waitingWorkers).toBe(0);
+            expect(current.readyState).toBe(WebSocket.OPEN);
+        } finally {
+            silent.terminate();
+            current.terminate();
+            old.terminate();
+            await scheduler.close();
+        }
+    });
+
+    it("scans past 128 reservations while the first ACK is delayed and retries the same epoch", async () => {
+        await pool.query(`INSERT INTO pma_platform.session_fencing(session_id, epoch, epoch_reserved)
+            SELECT gen_random_uuid(),7,true FROM generate_series(1,140)`);
+        let unblock!: () => void;
+        const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+        let active = 0, peak = 0;
+        const attempts = new Map<string, string[]>();
+        const publisher = startFencePublisher({ pool, refreshMs: 40, kafka: {
+            async publish(record) {
+                const first = attempts.size === 0;
+                const epochs = attempts.get(record.sessionId) ?? [];
+                epochs.push(record.epoch);
+                attempts.set(record.sessionId, epochs);
+                peak = Math.max(peak, ++active);
+                if (first) await blocked;
+                else await delay(5);
+                active--;
+                return { partition: 0, offset: 0n };
+            },
+        } });
+        try {
+            await expect.poll(() => attempts.size).toBe(140);
+            await expect.poll(() => [...attempts.values()].at(-1)!.length).toBeGreaterThan(1);
+            expect([...attempts.values()][0]).toEqual(["8"]);
+            expect(new Set([...attempts.values()].flat())).toEqual(new Set(["8"]));
+            expect(peak).toBeLessThanOrEqual(128);
+        } finally {
+            unblock();
+            await publisher.close();
+        }
+    });
+
+    it("retires a hung publisher and leaves the same fence available after restart", async () => {
+        const sessionId = randomUUID();
+        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch_reserved) VALUES ($1,true)", [sessionId]);
+        const onTimeout = vi.fn();
+        const send = vi.fn(async () => new Promise<never>(() => {}));
+        const hung = startFencePublisher({ pool, kafka: { publish: send }, refreshMs: 10, ackTimeoutMs: 60, onTimeout });
+        try {
+            await expect.poll(() => onTimeout.mock.calls.length).toBe(1);
+            expect(send).toHaveBeenCalledTimes(1);
+        } finally { await hung.close(); }
+        const retry = vi.fn(async () => ({ partition: 0, offset: 1n }));
+        const next = startFencePublisher({ pool, kafka: { publish: retry } });
+        try {
+            await expect.poll(() => retry.mock.calls.length).toBe(1);
+            expect(retry).toHaveBeenCalledWith({ kind: "fence", sessionId, epoch: "2" });
+        } finally { await next.close(); }
+    });
+    it.each(["closes", "drains", "times out"])("handles a lost lease when cleanup %s", async (scenario) => {
+        const stuck = target(), healthy = target(), later = target();
+        const topic = randomUUID();
+        const projection = new PartitionProjection(pool, topic, 0, 0n);
+        let offset = 0n;
+        let chain = Promise.resolve();
+        const kafka: KafkaWriter = {
+            topic,
+            async publish(record) {
+                const position = offset++;
+                chain = chain.then(() => projection.apply([{ offset: position, record }]));
+                await chain;
+                return { partition: 0, offset: position };
+            },
+            async disconnect() {},
+            async *readSession() { throw new Error("Unexpected draft"); },
+        };
+        let releaseTool!: () => void, answer!: () => void;
+        const tool = new Promise<void>((resolve) => { releaseTool = resolve; });
+        const gate = new Promise<void>((resolve) => { answer = resolve; });
+        let executing = false, cancelled = false, generating = false, retired = false;
+        const models = createModels();
+        const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+        models.setProvider(faux.provider);
+        faux.setResponses([
+            fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
+            async () => { generating = true; await gate; return fauxAssistantMessage("Finished"); },
+        ]);
+        const scheduler = await startWakeScheduler({ databaseUrl, secret, pollMs: 40, kafkaTopic: topic });
+        const errors: unknown[] = [];
+        const worker = startSessionWorker({
+            pool, kafka, models, agent, secret, maxSessions: 3, leaseMs: 600, cleanupTimeoutMs: 160,
+            retireDrainMs: scenario === "times out" ? 400 : 2_000,
+            schedulerUrl: "ws://127.0.0.1:" + scheduler.port + "/worker", onError: (error) => errors.push(error),
+            extensions: [defineExtension({ name: "test", tools: [defineTool({
+                name: "hold", description: "Hold cleanup", parameters: Type.Object({}), replay: "unsafe",
+                async execute(_args, _api, context) {
+                    executing = true;
+                    context.abortSignal?.addEventListener("abort", () => {
+                        cancelled = true;
+                        if (scenario === "closes") releaseTool();
+                    });
+                    await tool;
+                    return { content: [{ type: "text", text: "closed" }] };
+                },
+            })] })],
+        });
+        void worker.retired.then(() => { retired = true; });
+        const state = async (sessionId: string) => (await pool.query(
+            "SELECT state,lease_id,lease_until FROM pma_platform.turns WHERE session_id=$1", [sessionId],
+        )).rows[0];
+        try {
+            await admit(stuck);
+            await expect.poll(() => executing).toBe(true);
+            await admit(healthy);
+            await expect.poll(() => generating).toBe(true);
+            await delay(230);
+            expect(worker.retiring).toBe(false);
+            await pool.query("UPDATE pma_platform.turns SET lease_until=clock_timestamp() WHERE session_id=$1", [stuck.sessionId]);
+            await pool.query("SELECT pma_platform.expire_turn_leases(128)");
+            await kafka.publish({ kind: "fence", sessionId: stuck.sessionId, epoch: "2" });
+            await expect.poll(() => cancelled).toBe(true);
+            if (scenario === "closes") {
+                await delay(240);
+                expect(worker.retiring).toBe(false);
+                expect(retired).toBe(false);
+                return;
+            }
+            await expect.poll(() => worker.retiring).toBe(true);
+            await expect.poll(() => scheduler.waitingWorkers).toBe(0);
+            expect(worker.activeSessions).toBe(2);
+            expect(await state(stuck.sessionId)).toMatchObject({ state: "queued", lease_id: null });
+            expect(errors.map(String)).toContain("Error: Session cleanup exceeded its deadline: " + stuck.sessionId);
+            const lease = await state(healthy.sessionId);
+            await admit(later);
+            if (scenario === "drains") {
+                await expect.poll(async () => (await state(healthy.sessionId)).lease_until.getTime())
+                    .toBeGreaterThan(lease.lease_until.getTime());
+                expect(retired).toBe(false);
+                answer();
+                await expect.poll(() => retired, { timeout: 1_000 }).toBe(true);
+                expect(await state(healthy.sessionId)).toMatchObject({ state: "completed", lease_id: null });
+            } else {
+                await expect.poll(() => retired, { timeout: 1_000 }).toBe(true);
+                expect((await state(healthy.sessionId)).state).toBe("running");
+            }
+            expect((await state(later.sessionId)).state).toBe("queued");
+        } finally {
+            releaseTool();
+            answer();
+            await worker.stop(500);
+            await scheduler.close();
+        }
+    }, 8_000);
+});

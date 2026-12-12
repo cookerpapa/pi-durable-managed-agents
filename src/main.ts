@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { Pool } from "pg";
@@ -36,8 +37,17 @@ function onShutdown(stop: () => Promise<void>): void {
 const mode = process.argv[2] ?? "worker";
 const databaseUrl = required("PMA_DATABASE_URL");
 const workerSecret = async () => (await readFile(required("PMA_WORKER_SECRET_FILE"), "utf8")).trim();
-const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 3000, idleTimeoutMillis: mode === "projector" ? 0 : 10_000 });
+const pool = new Pool({
+    connectionString: databaseUrl, connectionTimeoutMillis: 3000,
+    idleTimeoutMillis: mode === "projector" ? 0 : 10_000,
+    ...(mode === "fences" ? { statement_timeout: 10_000, query_timeout: 12_000 } : {}),
+});
 pool.on("error", (error) => console.error(error.message));
+
+if (process.env.PMA_LIVENESS_PORT) {
+    createServer((_request, response) => response.writeHead(204).end())
+        .listen(positiveInteger("PMA_LIVENESS_PORT", 8319), "127.0.0.1").unref();
+}
 
 if (mode === "projector") {
     await migratePostgres(pool);
@@ -78,11 +88,16 @@ if (mode === "projector") {
         process.exitCode = 1;
         process.kill(process.pid, "SIGTERM");
     });
-    const publisher = startFencePublisher({ pool, kafka, onError: (error) => console.error(error) });
+    const publisher = startFencePublisher({
+        pool, kafka, onError: (error) => console.error(error),
+        onTimeout: () => process.exit(1),
+    });
     onShutdown(async () => {
+        const deadline = setTimeout(() => process.exit(1), 32_000);
         await publisher.close();
         await kafka.disconnect();
         await pool.end();
+        clearTimeout(deadline);
     });
 } else if (mode === "worker") {
     const baseUrl = required("PMA_PROXY_BASE_URL");
@@ -122,13 +137,19 @@ if (mode === "projector") {
         maxSessions: positiveInteger("PMA_WORKER_HARNESSES", 4),
         claimBatchSize: positiveInteger("PMA_WORKER_CLAIM_BATCH", 8),
         leaseMs: positiveInteger("PMA_LEASE_SECONDS", 30) * 1_000,
+        cleanupTimeoutMs: positiveInteger("PMA_CLEANUP_SECONDS", 30) * 1_000,
+        retireDrainMs: positiveInteger("PMA_RETIRE_DRAIN_SECONDS", 60) * 1_000,
         onError: (error) => console.error(error),
     });
+    void worker.retired.then(() => process.exit(1));
     onShutdown(async () => {
-        const stopped = await worker.stop(positiveInteger("PMA_DRAIN_SECONDS", 30) * 1_000);
+        const graceMs = positiveInteger("PMA_DRAIN_SECONDS", 30) * 1_000;
+        const deadline = setTimeout(() => process.exit(1), graceMs + 5_000);
+        const stopped = await worker.stop(graceMs);
         if (!stopped) process.exit(1);
         await kafka?.disconnect();
         await pool.end();
+        clearTimeout(deadline);
     });
 } else {
     throw new Error("Expected worker, scheduler, fences, or projector");

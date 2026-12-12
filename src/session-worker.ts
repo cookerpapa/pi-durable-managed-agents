@@ -26,6 +26,8 @@ type WorkerOptions = {
     maxSessions: number;
     claimBatchSize?: number;
     leaseMs: number;
+    cleanupTimeoutMs?: number;
+    retireDrainMs?: number;
     historyCacheBytes?: number;
     kafka?: KafkaWriter;
     models: Models;
@@ -95,9 +97,32 @@ export function startSessionWorker(options: WorkerOptions) {
     let repairing: Promise<void> | undefined;
     let stopped = false;
     let offered = false;
+    let retiring = false;
+    let drainDeadline: NodeJS.Timeout | undefined;
+    let finishRetirement!: () => void;
+    const retired = new Promise<void>((resolve) => { finishRetirement = resolve; });
+
+    function checkDrain(): void {
+        if (!retiring) return;
+        for (const session of sessions.values()) if (!session.abort.signal.aborted) return;
+        clearTimeout(drainDeadline);
+        finishRetirement();
+    }
+
+    function retire(): void {
+        if (stopped || retiring) return;
+        retiring = true;
+        offered = false;
+        if (socket?.readyState === WebSocket.OPEN) socket.send("draining");
+        drainDeadline = setTimeout(() => {
+            for (const session of sessions.values()) session.abort.abort(new Error("Worker retirement deadline reached"));
+            finishRetirement();
+        }, options.retireDrainMs ?? 60_000);
+        checkDrain();
+    }
 
     function offer(): void {
-        if (stopped || offered || claiming || sessions.size >= options.maxSessions || socket?.readyState !== WebSocket.OPEN) return;
+        if (stopped || retiring || offered || claiming || sessions.size >= options.maxSessions || socket?.readyState !== WebSocket.OPEN) return;
         offered = true;
         const connection = socket;
         const capacity = Math.min(batchSize, options.maxSessions - sessions.size);
@@ -131,11 +156,22 @@ export function startSessionWorker(options: WorkerOptions) {
         let settled = false;
         let closingLease = false;
         let renewal: Promise<void> | undefined;
+        let cleanupDeadline: NodeJS.Timeout | undefined;
+        function watchCleanup() {
+            if (retiring) checkDrain();
+            if (stopped || cleanupDeadline) return;
+            cleanupDeadline = setTimeout(() => {
+                abort.abort();
+                retire();
+                options.onError?.(new Error("Session cleanup exceeded its deadline: " + lease.sessionId));
+            }, options.cleanupTimeoutMs ?? 30_000);
+        }
+        abort.signal.addEventListener("abort", watchCleanup, { once: true });
         const loseLease = () => abort.abort(new SessionLeaseLost(lease.sessionId));
         const deadline = setTimeout(loseLease, Math.max(0, claimedAt + options.leaseMs - performance.now()));
         let deadlineTimer = deadline;
         const heartbeat = setInterval(() => {
-            if (abort.signal.aborted || renewal) return;
+            if (closingLease || abort.signal.aborted || renewal) return;
             const began = performance.now();
             renewal = leases.renew(lease).then((renewed) => {
                 if (closingLease || abort.signal.aborted) return;
@@ -234,15 +270,19 @@ export function startSessionWorker(options: WorkerOptions) {
             if (!abort.signal.aborted && !(error instanceof SessionLeaseLost)) options.onError?.(error);
         } finally {
             const completed = settled && !abort.signal.aborted;
-            if (completed) closingLease = true;
+            closingLease = true;
+            clearInterval(heartbeat);
+            clearTimeout(deadlineTimer);
+            watchCleanup();
+            if (!completed) abort.abort();
             unsubscribeCommit?.();
             let released = false;
             try {
                 let cached = false;
                 try {
-                    if (completed && !stopped && harness && registry && kafkaStorage) {
+                    if (completed && !stopped && !retiring && harness && registry && kafkaStorage) {
                         const idle = await harness.inspect(context);
-                        if (!idle.tasks.length && !idle.submissions.length && await kafkaStorage.park(lease) && !stopped) {
+                        if (!idle.tasks.length && !idle.submissions.length && await kafkaStorage.park(lease) && !stopped && !retiring) {
                             cached = idleHarnesses.put(lease.sessionId, { harness, registry, storage: kafkaStorage });
                         }
                     }
@@ -252,15 +292,17 @@ export function startSessionWorker(options: WorkerOptions) {
                     released = true;
                 }
             } finally {
-                closingLease = true;
-                clearInterval(heartbeat);
-                clearTimeout(deadlineTimer);
-                await renewal;
-                if (completed && released) {
-                    if (!kafkaStorage) history.keep(lease.sessionId);
-                } else {
-                    history.discard(lease.sessionId);
-                    await leases.expire(lease);
+                try {
+                    await renewal;
+                    if (completed && released) {
+                        if (!kafkaStorage) history.keep(lease.sessionId);
+                    } else {
+                        history.discard(lease.sessionId);
+                        await leases.expire(lease);
+                    }
+                } finally {
+                    clearTimeout(cleanupDeadline);
+                    abort.signal.removeEventListener("abort", watchCleanup);
                 }
             }
         }
@@ -272,7 +314,7 @@ export function startSessionWorker(options: WorkerOptions) {
         // The single in-flight claim owns these locally free slots until it returns.
         const limit = Math.min(batchSize, options.maxSessions - sessions.size);
         const claimed = await leases.claimBatch(limit, [...sessions.keys()], preferredSession);
-        if (stopped) {
+        if (stopped || retiring) {
             await Promise.all(claimed.map((lease) => leases.expire(lease)));
             return [];
         }
@@ -285,6 +327,7 @@ export function startSessionWorker(options: WorkerOptions) {
             const steerHints = hints.get(lease.sessionId)!;
             const finished = drive(lease, abort, began, events, steerHints, bootstrap).catch((error) => options.onError?.(error)).finally(() => {
                 sessions.delete(lease.sessionId);
+                checkDrain();
                 if (socket?.readyState === WebSocket.OPEN) socket.send("released:" + lease.sessionId);
                 offer();
             });
@@ -325,7 +368,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 }
                 return;
             }
-            if (!offered || claiming || sessions.size >= options.maxSessions || (kind !== "wake" && !kind.startsWith("wake:"))) return;
+            if (retiring || !offered || claiming || sessions.size >= options.maxSessions || (kind !== "wake" && !kind.startsWith("wake:"))) return;
             offered = false;
             const preferred = kind.startsWith("wake:") ? kind.slice("wake:".length) : undefined;
             claiming = claim(preferred).catch((error) => {
@@ -350,6 +393,8 @@ export function startSessionWorker(options: WorkerOptions) {
     connect();
     return {
         stats,
+        retired,
+        get retiring() { return retiring; },
         get activeSessions() { return sessions.size; },
         async stop(graceMs = 30_000): Promise<boolean> {
             stopped = true;

@@ -5,5 +5,7 @@ RUN npm ci --omit=dev --no-audit --no-fund
 COPY src ./src
 COPY LICENSE-PI-DURABLE ./
 USER node
+ENV PMA_LIVENESS_PORT=8319
+HEALTHCHECK --interval=15s --timeout=3s --retries=3 --start-period=30s CMD ["node", "-e", "fetch('http://127.0.0.1:'+process.env.PMA_LIVENESS_PORT).then(r=>process.exit(r.status===204?0:1))"]
 ENTRYPOINT ["node", "src/main.ts"]
 CMD ["worker"]

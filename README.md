@@ -90,9 +90,15 @@ The scheduler listens at `PMA_SCHEDULER_HOST` and `PMA_SCHEDULER_PORT`, defaulti
 
 Each wake can claim up to `PMA_WORKER_CLAIM_BATCH` Sessions, eight by default, bounded by the Worker's free Harness slots. A physical Session can hold one Turn lease. The Session's Kafka writer epoch lives in `pma_platform.session_fencing`. The Worker reports the claimed Sessions and its new available capacity after each claim.
 
+The scheduler discounts a wake's advertised capacity for one second. If the reply is late it checks PG again and can wake another Worker. Each claim transaction has a ten-second statement timeout and a ten-second idle timeout so a paused claimant cannot keep a Session locked indefinitely. The scheduler pings management sockets every 15 seconds and drops connections still missing a pong at the next check. During same-epoch reconnects, hints can briefly reach both sockets reporting a Session. PG still validates the lease on reservation.
+
 In direct PostgreSQL mode, Workers retain recently read and committed Entry bodies in a 64 MiB memory cache. PostgreSQL still selects the visible Entry IDs and their commit sequence, including Fork cutoffs and compaction boundaries. A Worker that releases a settled Session can advertise its cached history for five minutes. The scheduler prefers that Worker when it has a free slot, and its claim tries the named Session before filling the rest of the batch.
 
 On shutdown the Worker stops offering new slots and continues renewing leases during drain. If the drain deadline arrives, it stops the local Harness and makes the unfinished Session eligible for recovery. Workers automatically reconnect to a restarted wake scheduler; active leases continue while the management connection is down.
+
+When a Session loses its lease, the Worker interrupts that Harness and keeps its slot occupied during cleanup. If cleanup stalls for `PMA_CLEANUP_SECONDS` (default 30), the Worker stops taking new claims. Healthy Sessions continue renewing and receiving hints for up to `PMA_RETIRE_DRAIN_SECONDS` (default 60). As soon as they finish, or the drain deadline arrives, the Worker entrypoint exits with code 1. Hosts embedding `startSessionWorker` must replace the process when its `retired` promise resolves. Active work has no runtime limit from these timers.
+
+Configure a supervisor to replace failed processes and restart containers on failed liveness checks. The image probes the local event loop on `127.0.0.1:8319` (`PMA_LIVENESS_PORT`). The probe runs every 15 seconds with a three-second timeout and three retries. The Docker health status alone does not restart a hung container.
 
 ## Kafka-backed Worker and Projector
 
@@ -105,7 +111,7 @@ node src/main.ts fences
 
 A managed Session starts at epoch 1. Its first Turn is claimable as soon as it is queued. The first lease transaction initializes the native storage row, and the first projected Kafka record establishes the Session's partition.
 
-The fence publisher calls `pma_platform.expire_turn_leases(integer)` once a second. The function uses an index to find up to 128 expired Turn leases, locks each Session, rechecks its deadline, and durably records that its next epoch is pending. The effective epoch stays unchanged. The same publisher sends pending recovery fences for the effective epoch plus one to each Session's Kafka partition and retries pending reservations on its periodic check.
+The fence publisher checks for expired leases in batches of 128. The PG function `pma_platform.expire_turn_leases(integer)` locks each Session, rechecks its deadline, and durably reserves a new epoch. The effective epoch stays unchanged. The publisher scans reservations by ascending Session ID across pages, sends the effective epoch plus one to each Session's Kafka partition, and waits one second between scans. Up to 128 deliveries may await acknowledgement at once. A slow acknowledgement holds one slot. At 30 seconds without an acknowledgement the publisher exits for replacement. The next process scans from the beginning and retries the same pending epochs.
 
 When the fence is projected, the Projector advances the effective epoch and clears its reservation. A deferred PostgreSQL trigger in the same transaction clears the previous lease, requeues the original Turn if it is still running, and wakes the scheduler. A completed Turn remains completed. The scheduler wakes Workers for claimable Turns. After a recovery fence becomes visible, a Worker can claim the requeued Turn and open its Harness.
 
