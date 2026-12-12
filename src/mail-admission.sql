@@ -11,7 +11,7 @@ DECLARE
 BEGIN
     PERFORM set_config('synchronous_commit', 'on', true);
     IF owner_lease IS NULL THEN
-        INSERT INTO pma_platform.session_fencing (session_id) VALUES (target_session)
+        INSERT INTO pma_platform.session_fencing (session_id,epoch) VALUES (target_session,0)
         ON CONFLICT (session_id) DO NOTHING;
     END IF;
     SELECT epoch_reserved INTO reserved FROM pma_platform.session_fencing

@@ -72,7 +72,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; projection: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            base: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             turn_task_settlement: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
@@ -87,6 +87,9 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 EXISTS(SELECT 1 FROM pg_attribute
                     WHERE attrelid=to_regclass('pi_durable.documents') AND attname='kafka_draft_start'
                       AND NOT attisdropped) AS kafka_drafts,
+                EXISTS(SELECT 1 FROM information_schema.columns
+                    WHERE table_schema='pma_platform' AND table_name='session_fencing'
+                      AND column_name='epoch' AND column_default='1') AS initial_epoch,
                 EXISTS(SELECT 1 FROM pg_attribute
                     WHERE attrelid=to_regclass('pi_durable.sessions') AND attname='fence_offset'
                       AND NOT attisdropped) AS legacy_fence_position,
@@ -142,8 +145,16 @@ export async function migratePostgres(pool: Pool): Promise<void> {
               ), false);
             ALTER TABLE pma_platform.session_fencing DROP COLUMN kafka_offset;
         `);
+        if (schema.base && !schema.initial_epoch) await client.query(`
+            ALTER TABLE pma_platform.session_fencing ALTER COLUMN epoch SET DEFAULT 1;
+            UPDATE pma_platform.session_fencing f SET epoch=1
+            WHERE f.epoch=0 AND EXISTS (
+                SELECT 1 FROM pma_platform.conversation_settings c WHERE c.session_id=f.session_id
+            );
+            UPDATE pma_platform.session_fencing SET epoch_reserved=false WHERE epoch=1 AND epoch_reserved;
+        `);
         await client.query(await readFile(new URL("./turn-lease-expiry.sql", import.meta.url), "utf8"));
-        if (!schema.session_turns || !schema.turn_leases) {
+        if (!schema.session_turns || !schema.turn_leases || !schema.initial_epoch) {
             await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
         }
         if (!schema.turn_task_settlement || schema.legacy_handoff_offset) {

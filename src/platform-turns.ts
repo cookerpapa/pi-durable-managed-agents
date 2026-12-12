@@ -19,7 +19,7 @@ export class PlatformTurns {
         if (target.conversationId !== ROOT_CONVERSATION_ID) throw new Error("Platform configuration belongs to the root Pi Session");
         if (!desired.model.provider?.trim() || !desired.model.modelId?.trim()) throw new Error("A model choice is required");
         const opened = await inTransaction(this.pool, "write", async (client) => {
-            await lockSessionFencing(client, target.sessionId);
+            await lockSessionFencing(client, target.sessionId, 1);
             await client.query(`
                 INSERT INTO pma_platform.conversation_settings (session_id,conversation_id,desired_model,desired_workspace)
                 VALUES ($1,$2,$3::jsonb,$4::jsonb)

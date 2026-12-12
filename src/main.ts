@@ -78,7 +78,7 @@ if (mode === "projector") {
         process.exitCode = 1;
         process.kill(process.pid, "SIGTERM");
     });
-    const publisher = startFencePublisher({ pool, databaseUrl, kafka, onError: (error) => console.error(error) });
+    const publisher = startFencePublisher({ pool, kafka, onError: (error) => console.error(error) });
     onShutdown(async () => {
         await publisher.close();
         await kafka.disconnect();

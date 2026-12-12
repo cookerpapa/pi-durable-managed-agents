@@ -18,14 +18,18 @@ export const MAX_SESSION_CLAIM_BATCH = 128;
 
 export async function ensureSessionFencing(client: PoolClient, sessionId: string): Promise<void> {
     await client.query(`
-        INSERT INTO pma_platform.session_fencing (session_id) VALUES ($1)
+        INSERT INTO pma_platform.session_fencing (session_id,epoch) VALUES ($1,0)
         ON CONFLICT (session_id) DO NOTHING
     `, [sessionId]);
 }
 
-export async function lockSessionFencing(client: PoolClient, sessionId: string): Promise<void> {
-    await ensureSessionFencing(client, sessionId);
-    await client.query("SELECT session_id FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE", [sessionId]);
+export async function lockSessionFencing(client: PoolClient, sessionId: string, initialEpoch: 0 | 1 = 0): Promise<void> {
+    // ON CONFLICT holds the Session lock even when the epoch is already initialized.
+    await client.query(`
+        INSERT INTO pma_platform.session_fencing (session_id,epoch) VALUES ($1,$2)
+        ON CONFLICT (session_id) DO UPDATE SET epoch=excluded.epoch
+        WHERE session_fencing.epoch < excluded.epoch
+    `, [sessionId, initialEpoch]);
 }
 
 export async function assertSessionWrite(client: PoolClient, sessionId: string, lease?: SessionLease): Promise<void> {
@@ -37,7 +41,8 @@ export async function assertSessionWrite(client: PoolClient, sessionId: string, 
 }
 
 export const claimableKafkaLease = `
-    NOT l.epoch_reserved AND s.projected_open AND s.projected_epoch = l.epoch AND l.kafka_partition IS NOT NULL
+    NOT l.epoch_reserved AND ((s.projected_open AND s.projected_epoch=l.epoch)
+        OR (s.projected_epoch IS NULL AND l.epoch=1))
     AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL)
 `;
 export const claimableDirectLease = `
@@ -46,37 +51,12 @@ export const claimableDirectLease = `
 `;
 export const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
 
-// Reserve the initial fence here and load any durable pending fences.
-export async function prepareKafkaFences(pool: Pool, limit: number, retryPending = true): Promise<SessionRecord[]> {
-    return inTransaction(pool, "write", async (client) => {
-        const reserved = await client.query<{ session_id: string; epoch: string }>(`
-            WITH candidates AS MATERIALIZED (
-                SELECT l.session_id FROM pma_platform.turns t
-                JOIN pma_platform.session_fencing l USING (session_id)
-                LEFT JOIN pi_durable.sessions s USING (session_id)
-                WHERE t.state='queued' AND NOT l.epoch_reserved
-                  AND (s.projected_open IS DISTINCT FROM true OR s.projected_epoch IS DISTINCT FROM l.epoch
-                       OR l.kafka_partition IS NULL)
-                  AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL)
-                ORDER BY l.session_id FOR UPDATE OF l SKIP LOCKED LIMIT $1
-            )
-            UPDATE pma_platform.session_fencing l
-            SET epoch=l.epoch+1, epoch_reserved=true
-            FROM candidates c WHERE l.session_id=c.session_id
-            RETURNING l.session_id,l.epoch
-        `, [limit]);
-        if (!retryPending || reserved.rows.length >= limit) return reserved.rows.map(asFence);
-        const pending = await client.query<{ session_id: string; epoch: string }>(`
-            SELECT session_id,epoch FROM pma_platform.session_fencing
-            WHERE epoch_reserved AND NOT (session_id=ANY($1::uuid[]))
-            ORDER BY session_id LIMIT $2
-        `, [reserved.rows.map((row) => row.session_id), limit - reserved.rows.length]);
-        return [...reserved.rows, ...pending.rows].map(asFence);
-    });
-}
-
-function asFence(row: { session_id: string; epoch: string }): SessionRecord {
-    return { kind: "fence", sessionId: row.session_id, epoch: row.epoch };
+export async function pendingKafkaFences(pool: Pool, limit: number): Promise<SessionRecord[]> {
+    const { rows } = await pool.query<{ session_id: string; epoch: string }>(`
+        SELECT session_id,epoch FROM pma_platform.session_fencing
+        WHERE epoch_reserved ORDER BY session_id LIMIT $1
+    `, [limit]);
+    return rows.map(({ session_id, epoch }) => ({ kind: "fence", sessionId: session_id, epoch }));
 }
 
 export class SessionLeases {
@@ -103,8 +83,8 @@ export class SessionLeases {
         }
         const kafka = this.kafkaTopic !== undefined;
         return inTransaction(this.pool, "write", async (client) => {
-            const locked = await client.query<{ session_id: string }>(`
-                SELECT l.session_id FROM pma_platform.session_fencing l
+            const locked = await client.query<{ session_id: string; uninitialized: boolean }>(`
+                SELECT l.session_id,s.projected_epoch IS NULL AS uninitialized FROM pma_platform.session_fencing l
                 ${kafkaLeaseProjection}
                 JOIN LATERAL (
                     SELECT created_at FROM pma_platform.turns
@@ -119,7 +99,15 @@ export class SessionLeases {
             if (locked.rows.length === 0) return [];
             let sessions = locked.rows.map((row) => row.session_id);
 
-            if (!kafka) {
+            if (kafka) {
+                const initial = locked.rows.filter((row) => row.uninitialized).map((row) => row.session_id);
+                if (initial.length) await client.query(`
+                    INSERT INTO pi_durable.sessions (session_id,projected_epoch,projected_open)
+                    SELECT session_id,1,true FROM unnest($1::uuid[]) AS initial(session_id)
+                    ON CONFLICT (session_id) DO UPDATE SET projected_epoch=1,projected_open=true
+                    WHERE sessions.projected_epoch IS NULL
+                `, [initial]);
+            } else {
                 const eligible = await client.query<{ session_id: string }>(`
                     SELECT l.session_id FROM pma_platform.session_fencing l
                     WHERE l.session_id=ANY($1::uuid[]) AND (${claimableDirectLease})
@@ -128,12 +116,19 @@ export class SessionLeases {
                 sessions = sessions.filter((id) => eligibleIds.has(id));
                 if (sessions.length === 0) return [];
                 await client.query(`
+                    UPDATE pma_platform.session_fencing f SET epoch=CASE
+                        WHEN f.epoch=0 THEN 1
+                        WHEN EXISTS (SELECT 1 FROM pma_platform.turns t
+                                     WHERE t.session_id=f.session_id AND t.state IN ('running','completed')) THEN f.epoch+1
+                        ELSE f.epoch END
+                    WHERE f.session_id=ANY($1::uuid[])
+                `, [sessions]);
+                await client.query(`
                     UPDATE pma_platform.turns SET lease_id=NULL,lease_until=NULL,
                         state=CASE WHEN state='running' THEN 'queued' ELSE state END
                     WHERE session_id=ANY($1::uuid[])
                       AND (lease_until<=clock_timestamp() OR (lease_id IS NULL AND state='running'))
                 `, [sessions]);
-                await client.query("UPDATE pma_platform.session_fencing SET epoch=epoch+1 WHERE session_id=ANY($1::uuid[])", [sessions]);
             }
             await client.query("SELECT set_config('pma.lease_ms',$1,true)", [String(this.durationMs)]);
             const { rows } = await client.query<TurnRow & {

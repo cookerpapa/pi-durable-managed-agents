@@ -42,11 +42,11 @@ export class KafkaSessionStorage extends MemoryStorage {
                 "SELECT next_id,next_seq,projected_epoch,projected_open FROM pi_durable.sessions WHERE session_id=$1",
             );
             const grant = await db.get<{
-                epoch: string; lease_id: string; kafka_partition: number; next_offset: string;
+                epoch: string; lease_id: string; kafka_partition: number | null; next_offset: string | null;
             }>(
                 `SELECT f.epoch,t.lease_id,f.kafka_partition,p.next_offset
                  FROM pma_platform.session_fencing f JOIN pma_platform.turns t USING (session_id)
-                 JOIN pi_durable.projection_offsets p ON p.topic=$2 AND p.partition=f.kafka_partition
+                 LEFT JOIN pi_durable.projection_offsets p ON p.topic=$2 AND p.partition=f.kafka_partition
                  WHERE f.session_id=$1 AND NOT f.epoch_reserved AND t.lease_until>clock_timestamp() AND t.lease_id IS NOT NULL`,
                 writer.topic,
             );
@@ -58,11 +58,15 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (!Number.isSafeInteger(nextId) || nextId < 2 || !Number.isSafeInteger(nextSeq) || nextSeq < 1) {
                 throw new Error("Invalid projected Session metadata");
             }
-            const before = { partition: grant.kafka_partition, offset: BigInt(grant.next_offset) };
+            const before = grant.kafka_partition === null || grant.next_offset === null
+                ? undefined : { partition: grant.kafka_partition, offset: BigInt(grant.next_offset) };
             return { nextId, nextSeq, snapshot: await KafkaSessionStorage.readSnapshot(db, nextSeq - 1), before };
         });
-        await restoreDrafts(snapshot.drafts, nextSeq,
-            (first) => writer.readSession(lease.sessionId, first, before, signal), snapshot.add);
+        if (snapshot.drafts.size) {
+            if (!before) throw new Error("Projected Session drafts have no Kafka replay position");
+            await restoreDrafts(snapshot.drafts, nextSeq,
+                (first) => writer.readSession(lease.sessionId, first, before, signal), snapshot.add);
+        }
         signal.throwIfAborted();
         const storage = new KafkaSessionStorage(pool, writer, lease, nextId);
         for (const [seq, writes] of [...snapshot.batches].sort(([a], [b]) => a - b)) {

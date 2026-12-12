@@ -9,6 +9,7 @@ type ProjectionSession = {
     projected_epoch: string | null;
     projected_open: boolean;
     next_seq: string;
+    kafka_partition: number | null;
     live_documents: LiveDocuments;
 };
 export type ProjectionRecord = Readonly<{ offset: bigint; record: SessionRecord }>;
@@ -19,6 +20,16 @@ export async function projectionOffset(pool: Pool, topic: string, partition: num
         [topic, partition],
     );
     return BigInt(rows[0]?.next_offset ?? "0");
+}
+
+async function bindPartition(db: SessionQueries, state: ProjectionSession, partition: number, epoch: string) {
+    const grant = await db.get<{ kafka_partition: number }>(
+        `UPDATE pma_platform.session_fencing SET kafka_partition=$3
+         WHERE session_id=$1 AND epoch >= $2 AND (kafka_partition IS NULL OR kafka_partition=$3)
+         RETURNING kafka_partition`, epoch, partition,
+    );
+    if (!grant) throw new Error("Kafka record does not match its Session grant");
+    state.kafka_partition = grant.kafka_partition;
 }
 
 export class PartitionProjection {
@@ -67,7 +78,7 @@ export class PartitionProjection {
                 let state = changed.get(record.sessionId);
                 if (!state) {
                     const current = this.sessions.get(record.sessionId) ?? await db.get<ProjectionSession>(
-                        `SELECT projected_epoch, projected_open, next_seq, COALESCE((
+                        `SELECT projected_epoch, projected_open, next_seq, kafka_partition, COALESCE((
                             SELECT jsonb_object_agg(d.id, jsonb_build_object('version', latest.version, 'draft', d.kafka_draft_start))
                             FROM pi_durable.documents d
                             LEFT JOIN LATERAL (
@@ -76,10 +87,10 @@ export class PartitionProjection {
                             ) latest ON true
                             WHERE d.session_id=$1 AND d.kind='"pi.live"' AND d.scope_kind='conversation' AND d.retired_at IS NULL
                         ), '{}'::jsonb) AS live_documents
-                        FROM pi_durable.sessions WHERE session_id=$1`,
+                        FROM pi_durable.sessions LEFT JOIN pma_platform.session_fencing USING (session_id) WHERE session_id=$1`,
                     );
                     state = current ? { ...current, live_documents: { ...current.live_documents } }
-                        : { projected_epoch: null, projected_open: false, next_seq: "1", live_documents: {} };
+                        : { projected_epoch: null, projected_open: false, next_seq: "1", kafka_partition: null, live_documents: {} };
                     changed.set(record.sessionId, state);
                 }
                 const incoming = BigInt(record.epoch);
@@ -88,12 +99,7 @@ export class PartitionProjection {
                 if (record.kind === "fence") {
                     if (incoming === applied) continue;
                     await flush();
-                    const grant = await db.get<{ epoch: string }>(
-                        `UPDATE pma_platform.session_fencing SET kafka_partition=$3
-                         WHERE session_id=$1 AND epoch >= $2 AND (kafka_partition IS NULL OR kafka_partition=$3)
-                         RETURNING epoch`, record.epoch, this.partition,
-                    );
-                    if (!grant) throw new Error("Kafka fence does not match its Session grant");
+                    await bindPartition(db, state, this.partition, record.epoch);
                     await db.run(
                         `INSERT INTO pi_durable.sessions (session_id,projected_epoch,projected_open) VALUES ($1,$2,true)
                          ON CONFLICT (session_id) DO UPDATE SET projected_epoch=$2,projected_open=true`, record.epoch,
@@ -112,6 +118,8 @@ export class PartitionProjection {
                 }
                 if (record.kind !== "commit") throw new Error("Invalid Kafka record kind");
                 if (String(record.seq) !== state.next_seq) throw new Error("Kafka native commit sequence is out of order");
+                if (state.kafka_partition === null) await bindPartition(db, state, this.partition, record.epoch);
+                else if (state.kafka_partition !== this.partition) throw new Error("Kafka Session partition changed");
                 const projected = projectDraft(record, offset, state.live_documents, (id, draft) => {
                     draftStarts.set(record.sessionId + "/" + id, { session_id: record.sessionId, id, draft });
                 });

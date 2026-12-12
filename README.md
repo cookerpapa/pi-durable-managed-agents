@@ -98,9 +98,11 @@ node src/main.ts projector
 node src/main.ts fences
 ```
 
-The fence publisher calls `pma_platform.expire_turn_leases(integer)` once a second. The function uses an index to find up to 128 expired Turn leases, locks each Session, rechecks its deadline, and durably reserves its next epoch. The same publisher sends pending fences to each Session's Kafka partition and bootstraps the first fence for new Sessions. It listens for work notifications and retries pending reservations on its periodic check.
+A managed Session starts at epoch 1. Its first Turn is claimable as soon as it is queued. The first lease transaction initializes the native projection, and the first projected Kafka record establishes the Session's partition.
 
-When the fence is projected, a deferred PostgreSQL trigger clears the previous lease, requeues the original Turn if it is still running, and wakes the scheduler. A completed Turn remains completed. The scheduler wakes Workers for claimable Turns. A Worker opens the Harness after it claims a Turn whose fence is already visible.
+The fence publisher calls `pma_platform.expire_turn_leases(integer)` once a second. The function uses an index to find up to 128 expired Turn leases, locks each Session, rechecks its deadline, and durably reserves its next epoch. The same publisher sends pending recovery fences to each Session's Kafka partition and retries pending reservations on its periodic check.
+
+When the fence is projected, a deferred PostgreSQL trigger clears the previous lease, requeues the original Turn if it is still running, and wakes the scheduler. A completed Turn remains completed. The scheduler wakes Workers for claimable Turns. After a recovery fence becomes visible, a Worker can claim the requeued Turn and open its Harness.
 
 On normal completion, the transaction projecting the final native batch settles the Turn, clears its lease, and admits any successor. The next Worker reuses the Kafka epoch with a fresh PG lease ID. Closing the old local Harness is a separate Worker cleanup step. For a Turn with no remaining work at startup, the Worker waits for any startup writes to be projected before asking PostgreSQL to settle it.
 

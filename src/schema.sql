@@ -134,7 +134,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS platform_messages_one_sending
 
 CREATE TABLE IF NOT EXISTS pma_platform.session_leases (
     session_id uuid PRIMARY KEY,
-    epoch bigint NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+    epoch bigint NOT NULL DEFAULT 1 CHECK (epoch >= 0),
     lease_until timestamptz
 );
 CREATE INDEX IF NOT EXISTS session_leases_expiry

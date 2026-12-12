@@ -17,7 +17,7 @@ import { PlatformMailbox } from "../src/platform-mailbox.ts";
 import { PlatformTurns } from "../src/platform-turns.ts";
 import { startSessionWorker } from "../src/session-worker.ts";
 import { startFencePublisher } from "../src/fence-publisher.ts";
-import { prepareKafkaFences, SessionLeases, type SessionLease } from "../src/session-leases.ts";
+import { pendingKafkaFences, SessionLeases, type SessionLease } from "../src/session-leases.ts";
 import { startWakeScheduler } from "../src/wake-scheduler.ts";
 import { Type } from "typebox";
 import { context, openHarness } from "./fixtures/harness.ts";
@@ -274,12 +274,22 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
     stopProjection: () => Promise<void>, resumeProjection: () => void) {
     const sessionId = randomUUID();
     let finalAcknowledged = false;
+    let firstCommit: { epoch: string; seq: number; partition: number; partitionBeforeProjection: number | null } | undefined;
     const workerWriter: typeof writer = {
         ...writer,
         async publish(record) {
             const final = !finalAcknowledged && record.sessionId === sessionId && record.kind === "commit"
                 && record.writes.some((write) => write.type === "task" && write.value.kind === "pi.generation"
                     && write.value.state.status === "terminal");
+            if (!firstCommit && record.sessionId === sessionId && record.kind === "commit") {
+                const { rows: [state] } = await pool.query<{ kafka_partition: number | null }>(
+                    "SELECT kafka_partition FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId],
+                );
+                const position = await writer.publish(record);
+                firstCommit = { epoch: record.epoch, seq: record.seq, partition: position.partition,
+                    partitionBeforeProjection: state.kafka_partition };
+                return position;
+            }
             if (final) await stopProjection();
             const position = await writer.publish(record);
             if (final) finalAcknowledged = true;
@@ -290,7 +300,6 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
     const scheduler = await startWakeScheduler({
         databaseUrl: databaseUrl!, secret, host: "127.0.0.1", port: 0, pollMs: 50, kafkaTopic: writer.topic,
     });
-    const publisher = startFencePublisher({ pool, databaseUrl: databaseUrl!, kafka: writer });
     const faux = fauxProvider({ api: "pma-control-test", provider: "pma-test", tokensPerSecond: 100_000 });
     const models = createModels();
     models.setProvider(faux.provider);
@@ -324,6 +333,8 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
             source: "user", senderId: "test", requestKey: "managed", mode: "followUp", content: "test managed turn",
         });
         await expect.poll(() => finalAcknowledged, { timeout: 10_000 }).toBe(true);
+        expect(firstCommit).toMatchObject({ epoch: "1", seq: 1, partitionBeforeProjection: null });
+        const projectedPartition = () => pool.query("SELECT kafka_partition FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]);
         const turns = async () => (await pool.query<{ state: string; lease_id: string | null }>(
             "SELECT state,lease_id FROM pma_platform.turns WHERE session_id=$1 ORDER BY created_at", [sessionId],
         )).rows;
@@ -359,12 +370,12 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
             { state: "completed", lease_id: null }, { state: "completed", lease_id: null },
         ]);
         expect(await mailbox.status(input, next.id)).toMatchObject({ submissionStatus: "done" });
+        expect(await projectedPartition()).toMatchObject({ rows: [{ kafka_partition: firstCommit!.partition }] });
         expect((await lease()).epoch).toBe("1");
 
     } finally {
         await worker.stop(3_000);
         await scheduler.close();
-        await publisher.close();
     }
 }
 
@@ -491,16 +502,17 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         const turnId = (await pool.query<{ id: string }>("SELECT id FROM pma_platform.turns WHERE session_id=$1", [sessionId])).rows[0].id;
         const turnState = async () => (await pool.query("SELECT state FROM pma_platform.turns WHERE id=$1", [turnId])).rows[0].state;
         const reserve = async (epoch: string) => {
-            const fences = await prepareKafkaFences(pool, 128);
+            const fences = await pendingKafkaFences(pool, 128);
             expect(fences).toContainEqual({ kind: "fence", sessionId, epoch });
             return { kind: "fence", sessionId, epoch } as const;
         };
         const projector = new PartitionProjection(pool, topic, 0, 0n);
-        const firstFence = await reserve("1");
-        expect(await leases.claimNext()).toBeUndefined();
-        await projector.apply([{ offset: 0n, record: firstFence }]);
+        expect(await pendingKafkaFences(pool, 128)).not.toContainEqual({ kind: "fence", sessionId, epoch: "1" });
+        expect(await pool.query("SELECT epoch,kafka_partition FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]))
+            .toMatchObject({ rows: [{ epoch: "1", kafka_partition: null }] });
+        expect(await new PlatformTurns(pool).pollSessions(128, true, topic)).toMatchObject({ claimable: expect.arrayContaining([sessionId]) });
         const first = (await leases.claimNext())!;
-        expect(first.turn.id).toBe(turnId);
+        expect(first).toMatchObject({ epoch: "1", turn: { id: turnId } });
         expect(await turnState()).toBe("running");
 
         const expired = () => pool.query(
@@ -539,7 +551,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         const failedPublish = vi.fn(async () => { throw unavailable; });
         const onError = vi.fn();
         const firstPublisher = startFencePublisher({
-            pool, databaseUrl: databaseUrl!, kafka: { publish: failedPublish }, onError,
+            pool, kafka: { publish: failedPublish }, onError,
         });
         try {
             await expect.poll(() => onError.mock.calls).toContainEqual([unavailable]);
@@ -551,15 +563,18 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
             await firstPublisher.close();
         }
 
-        const publish = vi.fn(async () => ({ partition: 0, offset: 1n }));
-        const replacementPublisher = startFencePublisher({ pool, databaseUrl: databaseUrl!, kafka: { publish } });
+        const publish = vi.fn(async () => ({ partition: 0, offset: 0n }));
+        const replacementPublisher = startFencePublisher({ pool, kafka: { publish } });
         try {
             await expect.poll(() => publish.mock.calls).toContainEqual([recovery]);
         } finally {
             await replacementPublisher.close();
         }
-        await projector.apply([{ offset: 1n, record: recovery }]);
+        // The recovery fence is the first Kafka record when the first Worker never wrote.
+        await projector.apply([{ offset: 0n, record: recovery }]);
         expect(await turnState()).toBe("queued");
+        expect(await pool.query("SELECT kafka_partition FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]))
+            .toMatchObject({ rows: [{ kafka_partition: 0 }] });
         const recovered = (await leases.claimNext())!;
         expect(recovered).toMatchObject({ epoch: "2", turn: { id: turnId } });
         expect(await turnState()).toBe("running");
