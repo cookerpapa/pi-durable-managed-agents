@@ -82,10 +82,12 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            base: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
-            SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
+            SELECT to_regclass('pma_platform.turns') IS NOT NULL AS base,
+                to_regclass('pma_platform.platform_turns_queued') IS NOT NULL
+                    AND to_regclass('pma_platform.platform_turns_claimable') IS NULL AS queue_index,
                 to_regclass('pma_platform.platform_messages_one_sending') IS NOT NULL AS single_reservation,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
                 to_regprocedure('pma_platform.settle_session_turn(uuid,boolean)') IS NOT NULL AS session_turns,
@@ -132,6 +134,11 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             }
         }
         if (!schema.turn_leases) await client.query(await readFile(new URL("./turn-leases.sql", import.meta.url), "utf8"));
+        if (!schema.queue_index) await client.query(`
+            CREATE INDEX IF NOT EXISTS platform_turns_queued
+                ON pma_platform.turns (created_at, session_id) WHERE state='queued';
+            DROP INDEX IF EXISTS pma_platform.platform_turns_claimable;
+        `);
         if (schema.legacy_fence_position) await client.query(`
             UPDATE pma_platform.session_fencing f SET kafka_partition=s.fence_partition
             FROM pi_durable.sessions s

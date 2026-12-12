@@ -40,15 +40,35 @@ export async function assertSessionWrite(client: PoolClient, sessionId: string, 
     if (!valid.rows[0]?.valid) throw new SessionLeaseLost(sessionId);
 }
 
-export const claimableKafkaLease = `
+const claimableKafkaLease = `
     l.epoch>0 AND NOT l.epoch_reserved
     AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL)
 `;
-export const claimableDirectLease = `
+const claimableDirectLease = `
     l.kafka_partition IS NULL AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held
         WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL AND held.lease_until>clock_timestamp())
 `;
-export const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
+const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
+const queuedTurns = "SELECT session_id,created_at FROM pma_platform.turns WHERE state='queued'";
+// Direct PG recovery also claims abandoned runs. Merge two ordered streams before applying the batch limit.
+const directTurns = `
+    (${queuedTurns} ORDER BY created_at,session_id)
+    UNION ALL
+    (SELECT session_id,created_at FROM pma_platform.turns
+     WHERE state='running' AND (lease_id IS NULL OR lease_until<=statement_timestamp())
+     ORDER BY created_at,session_id)
+`;
+
+export function claimableTurns(kafka: boolean, purpose: "poll" | "claim"): string {
+    const checkStorage = kafka && purpose === "claim";
+    return `
+        SELECT t.session_id${checkStorage ? ",s.session_id IS NULL AS uninitialized" : ""}
+        FROM (${kafka ? queuedTurns : directTurns}) t
+        JOIN pma_platform.session_fencing l USING (session_id)
+        ${checkStorage ? kafkaLeaseProjection : ""}
+        WHERE ${kafka ? claimableKafkaLease : claimableDirectLease}
+    `;
+}
 
 export async function pendingKafkaFences(pool: Pool, limit: number, after?: string): Promise<SessionRecord[]> {
     const { rows } = await pool.query<{ session_id: string; epoch: string }>(`
@@ -83,24 +103,31 @@ export class SessionLeases {
         }
         const kafka = this.kafkaTopic !== undefined;
         return inTransaction(this.pool, "claim", async (client) => {
-            const locked = await client.query<{ session_id: string; uninitialized: boolean }>(`
-                SELECT l.session_id,s.session_id IS NULL AS uninitialized FROM pma_platform.session_fencing l
-                ${kafkaLeaseProjection}
-                JOIN LATERAL (
-                    SELECT created_at FROM pma_platform.turns
-                    WHERE session_id=l.session_id AND ${kafka ? "state='queued'" : "state IN ('queued','running')"}
-                    ORDER BY created_at,id LIMIT 1
-                ) t ON true
-                WHERE (${kafka ? claimableKafkaLease : claimableDirectLease})
-                  AND NOT (l.session_id=ANY($1::uuid[]))
-                ORDER BY (l.session_id=$2::uuid) DESC NULLS LAST,t.created_at,l.session_id
-                FOR UPDATE OF l SKIP LOCKED LIMIT $3
-            `, [excludedSessions, preferredSession ?? null, limit]);
-            if (locked.rows.length === 0) return [];
-            let sessions = locked.rows.map((row) => row.session_id);
+            type Candidate = { session_id: string; uninitialized?: boolean };
+            const select = claimableTurns(kafka, "claim");
+            const locked: Candidate[] = [];
+            if (preferredSession) {
+                const preferred = await client.query<Candidate>(`
+                    ${select} AND t.session_id=$1 AND NOT (t.session_id=ANY($2::uuid[]))
+                    FOR UPDATE OF l SKIP LOCKED LIMIT 1
+                `, [preferredSession, excludedSessions]);
+                locked.push(...preferred.rows);
+            }
+            if (locked.length < limit) {
+                // SKIP LOCKED does not skip a Session already locked by this transaction.
+                const skip = locked.length ? [...excludedSessions, locked[0].session_id] : excludedSessions;
+                const rest = await client.query<Candidate>(`
+                    ${select} AND NOT (t.session_id=ANY($1::uuid[]))
+                    ORDER BY t.created_at,t.session_id
+                    FOR UPDATE OF l SKIP LOCKED LIMIT $2
+                `, [skip, limit - locked.length]);
+                locked.push(...rest.rows);
+            }
+            if (!locked.length) return [];
+            let sessions = locked.map((row) => row.session_id);
 
             if (kafka) {
-                const initial = locked.rows.filter((row) => row.uninitialized).map((row) => row.session_id);
+                const initial = locked.filter((row) => row.uninitialized).map((row) => row.session_id);
                 if (initial.length) await client.query(`
                     INSERT INTO pi_durable.sessions (session_id)
                     SELECT unnest($1::uuid[])
@@ -117,8 +144,8 @@ export class SessionLeases {
                 await client.query(`
                     UPDATE pma_platform.session_fencing f SET epoch=CASE
                         WHEN f.epoch=0 THEN 1
-                        WHEN EXISTS (SELECT 1 FROM pma_platform.turns t
-                                     WHERE t.session_id=f.session_id AND t.state IN ('running','completed')) THEN f.epoch+1
+                        WHEN f.session_id IN (SELECT session_id FROM pma_platform.turns
+                            WHERE session_id=ANY($1::uuid[]) AND state IN ('running','completed')) THEN f.epoch+1
                         ELSE f.epoch END
                     WHERE f.session_id=ANY($1::uuid[])
                 `, [sessions]);
@@ -126,7 +153,8 @@ export class SessionLeases {
                     UPDATE pma_platform.turns SET lease_id=NULL,lease_until=NULL,
                         state=CASE WHEN state='running' THEN 'queued' ELSE state END
                     WHERE session_id=ANY($1::uuid[])
-                      AND (lease_until<=clock_timestamp() OR (lease_id IS NULL AND state='running'))
+                      AND ((lease_id IS NOT NULL AND lease_until<=clock_timestamp())
+                           OR (lease_id IS NULL AND state='running'))
                 `, [sessions]);
             }
             await client.query("SELECT set_config('pma.lease_ms',$1,true)", [String(this.durationMs)]);

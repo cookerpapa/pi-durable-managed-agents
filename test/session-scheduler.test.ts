@@ -376,6 +376,94 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
+    it("replaces the previous claim index on upgrade without changing active Turns", async () => {
+        await admit(target());
+        await admit(target());
+        const leases = new SessionLeases(pool, 30_000, undefined, "topic");
+        const held = (await leases.claimNext())!;
+        const before = (await pool.query("SELECT * FROM pma_platform.turns ORDER BY id")).rows;
+        await pool.query(`
+            DROP INDEX pma_platform.platform_turns_queued;
+            CREATE INDEX platform_turns_claimable ON pma_platform.turns (session_id,created_at,id)
+                WHERE state IN ('queued','running')
+        `);
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        const { rows } = await pool.query(`
+            SELECT to_regclass('pma_platform.platform_turns_claimable') AS old_index,
+                to_regclass('pma_platform.session_leases') AS old_table,
+                pg_get_indexdef('pma_platform.platform_turns_queued'::regclass) AS queue_index
+        `);
+        expect(rows[0]).toMatchObject({ old_index: null, old_table: null });
+        expect(rows[0].queue_index).toContain("(created_at, session_id) WHERE (state = 'queued'");
+        expect((await pool.query("SELECT * FROM pma_platform.turns ORDER BY id")).rows).toEqual(before);
+        expect(await leases.renew(held)).toBe(true);
+        expect((await leases.claimBatch(8)).map((row) => row.turn.id))
+            .toEqual(before.filter((row) => row.state === "queued").map((row) => row.id));
+    });
+
+    it.each(["kafka", "direct"])("fills a %s batch in queue order around a warm preference", async (mode) => {
+        const topic = mode === "kafka" ? "topic" : undefined;
+        const leases = new SessionLeases(pool, 30_000, undefined, topic);
+        const ids = Array.from({ length: 8 }, () => randomUUID()).sort();
+        for (const sessionId of ids) await admit({ sessionId, conversationId: ROOT_CONVERSATION_ID });
+        const [warm, blocked, excluded, first, second, third, fourth, fifth] = ids;
+        const order = [blocked, excluded, first, second, third, fourth, fifth, warm];
+        await pool.query(`
+            UPDATE pma_platform.turns SET created_at=now() + array_position($1::uuid[],session_id) * interval '1 second'
+        `, [order]);
+        await pool.query("UPDATE pma_platform.turns SET created_at=(SELECT created_at FROM pma_platform.turns WHERE session_id=$1) WHERE session_id=$2",
+            [first, second]);
+        expect((await turns.pollSessions(4, true, topic)).claimable).toEqual(order.slice(0, 4));
+        const lock = await pool.connect();
+        try {
+            await lock.query("BEGIN");
+            await lock.query("SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE", [blocked]);
+            const take = async (limit: number, preferred: string) =>
+                (await leases.claimBatch(limit, [excluded], preferred)).map((row) => row.sessionId);
+            expect(await take(3, warm)).toEqual([warm, first, second]);
+            expect(await take(1, warm)).toEqual([third]);
+            expect(await take(1, blocked)).toEqual([fourth]);
+            expect(await take(1, excluded)).toEqual([fifth]);
+            expect(await take(2, blocked)).toEqual([]);
+        } finally {
+            await lock.query("ROLLBACK");
+            lock.release();
+        }
+        expect((await leases.claimBatch(2, [], blocked)).map((row) => row.sessionId)).toEqual([blocked, excluded]);
+    });
+
+    it("shares a contended warm queue between Workers and skips reserved Kafka epochs", async () => {
+        const ids = Array.from({ length: 9 }, () => randomUUID());
+        for (const sessionId of ids) await admit({ sessionId, conversationId: ROOT_CONVERSATION_ID });
+        const [pending, warm] = ids;
+        await pool.query("UPDATE pma_platform.session_fencing SET epoch_reserved=true WHERE session_id=$1", [pending]);
+        await pool.query("INSERT INTO pi_durable.sessions(session_id,next_seq) VALUES ($1,17)", [warm]);
+        const leases = new SessionLeases(pool, 30_000, undefined, "topic");
+        expect((await turns.pollSessions(128, true, "topic")).claimable).not.toContain(pending);
+        const batches = await Promise.all([leases.claimBatch(4, [], warm), leases.claimBatch(4, [], warm)]);
+        expect(batches.map((b) => b.length)).toEqual([4, 4]);
+        expect(new Set(batches.flat().map((row) => row.sessionId))).toEqual(new Set(ids.slice(1)));
+        expect(batches.flat().find((row) => row.sessionId === warm)?.projectedNextSeq).toBe("17");
+        expect(await leases.claimBatch(1, [], pending)).toEqual([]);
+        expect((await pool.query("SELECT session_id FROM pi_durable.sessions WHERE session_id=$1", [pending])).rows).toEqual([]);
+    });
+
+    it("merges expired direct leases with queued work and keeps Kafka recovery behind its fence", async () => {
+        for (let i = 0; i < 3; i++) await admit(target());
+        const direct = new SessionLeases(pool, 30_000);
+        const [expired, healthy] = await direct.claimBatch(2);
+        await direct.expire(expired);
+        const [queued] = (await turns.pollSessions(3, true, "topic")).claimable;
+        expect((await turns.pollSessions(3, true)).claimable).toEqual([expired.sessionId, queued]);
+        const recovered = await direct.claimBatch(2, [], healthy.sessionId);
+        expect(recovered.map(({ sessionId }) => sessionId)).toEqual([expired.sessionId, queued]);
+        expect(recovered[0]).toMatchObject({ turn: { id: expired.turn.id }, epoch: "2" });
+        expect(recovered[0].leaseId).not.toBe(expired.leaseId);
+        expect(await direct.renew(healthy)).toBe(true);
+        expect(await direct.renew(expired)).toBe(false);
+    });
+
     it("grants disjoint batches and leaves work available after a smaller claim", async () => {
         for (let i = 0; i < 7; i++) await admit(target());
         const leases = new SessionLeases(pool, 30_000);

@@ -161,5 +161,3 @@ CREATE TABLE IF NOT EXISTS pma_platform.turns (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS platform_turns_one_active
     ON pma_platform.turns (session_id) WHERE state IN ('queued', 'running');
-CREATE INDEX IF NOT EXISTS platform_turns_claimable
-    ON pma_platform.turns (session_id, created_at, id) WHERE state IN ('queued', 'running');
