@@ -10,6 +10,7 @@ import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId,
 import { Pool } from "pg";
 import { expect, it, vi } from "vitest";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
+import { IdleHarnessCache, type IdleHarness } from "../src/idle-harness-cache.ts";
 import { connectKafkaWriter, waitForProjection } from "../src/kafka-writer.ts";
 import { PartitionProjection, projectionOffset } from "../src/postgres-projector.ts";
 import { migratePostgres } from "../src/postgres.ts";
@@ -25,6 +26,25 @@ import { context, openHarness } from "./fixtures/harness.ts";
 const databaseUrl = process.env.PMA_TEST_DATABASE_URL;
 const brokers = process.env.PMA_TEST_KAFKA_BROKERS;
 const crashPostgres = process.env.PMA_TEST_RESTART_POSTGRES;
+
+it("closes a cached Harness after five idle minutes", async () => {
+    vi.useFakeTimers();
+    const close = vi.fn(async () => {});
+    const hint = vi.fn();
+    const cache = new IdleHarnessCache(hint);
+    try {
+        expect(cache.put("s", { harness: { close }, storage: { estimatedBytes: 1024 } } as unknown as IdleHarness)).toBe(true);
+        expect(hint).toHaveBeenLastCalledWith("s", 300_000);
+        await vi.advanceTimersByTimeAsync(299_999);
+        expect(close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(close).toHaveBeenCalledOnce();
+        expect(hint).toHaveBeenLastCalledWith("s", 0);
+    } finally {
+        await cache.close();
+        vi.useRealTimers();
+    }
+});
 
 it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Projector and PostgreSQL, preserving its writer boundary", async () => {
     const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 1500 });
@@ -233,6 +253,8 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
         expect(await readPostmaster()).toBe(started);
         expect(await readDraft()).toEqual(anchor);
 
+        expect(await first.park(firstLease)).toBe(true);
+        await expect(first.commit([], context)).rejects.toThrow("no active Turn lease");
         await first.close(context);
         const reopened = await KafkaSessionStorage.open(pool, writer, firstLease, signal);
         try {
@@ -279,8 +301,8 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         ...writer,
         async publish(record) {
             const final = !finalAcknowledged && record.sessionId === sessionId && record.kind === "commit"
-                && record.writes.some((write) => write.type === "task" && write.value.kind === "pi.generation"
-                    && write.value.state.status === "terminal");
+                && record.writes.some((write) => write.type === "submission" && write.value.type === "input"
+                    && write.value.status === "done");
             if (!firstCommit && record.sessionId === sessionId && record.kind === "commit") {
                 const { rows: [state] } = await pool.query<{ kafka_partition: number | null }>(
                     "SELECT kafka_partition FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId],
@@ -372,6 +394,62 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         expect(await mailbox.status(input, next.id)).toMatchObject({ submissionStatus: "done" });
         expect(await projectedPartition()).toMatchObject({ rows: [{ kafka_partition: firstCommit!.partition }] });
         expect((await lease()).epoch).toBe("1");
+        expect(worker.stats).toMatchObject({ harnessOpens: 1, warmHarnessHits: 1 });
+        await expect.poll(() => worker.activeSessions).toBe(0);
+
+        const blocker = { sessionId: randomUUID(), conversationId: ROOT_CONVERSATION_ID };
+        let unblock!: () => void;
+        const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+        const entered = vi.fn();
+        faux.setResponses([async () => {
+            entered();
+            await blocked;
+            return fauxAssistantMessage("BLOCKER_FINISHED");
+        }]);
+        const send = (target: typeof input, key: string) => mailbox.accept(target, {
+            source: "user", senderId: "test", requestKey: key, mode: "followUp", content: key,
+        });
+        await new PlatformTurns(pool).configure(blocker, { model: { provider: model.provider, modelId: model.id } });
+        const blockerMail = await send(blocker, "block worker A");
+        let replacement: ReturnType<typeof startSessionWorker> | undefined;
+        let replacementWriter: Awaited<ReturnType<typeof connectKafkaWriter>> | undefined;
+        try {
+            await expect.poll(() => entered.mock.calls.length, { timeout: 10_000 }).toBe(1);
+            expect(worker.activeSessions).toBe(1);
+            const replacementFaux = fauxProvider({ api: "pma-control-test", provider: "pma-test", tokensPerSecond: 100_000 });
+            const replacementModels = createModels();
+            replacementModels.setProvider(replacementFaux.provider);
+            replacementFaux.setResponses([fauxAssistantMessage("ANSWER_FROM_B")]);
+            replacementWriter = await connectKafkaWriter(brokers!, writer.topic);
+            replacement = startSessionWorker({
+                pool, kafka: replacementWriter, models: replacementModels, agent: { model: { provider: model.provider, modelId: model.id } },
+                schedulerUrl: "ws://127.0.0.1:" + scheduler.port + "/worker",
+                secret, maxSessions: 1, leaseMs: 10_000,
+            });
+            const third = await send(input, "worker B turn");
+            await expect.poll(() => mailbox.status(input, third.id), { timeout: 10_000 }).toMatchObject({ submissionStatus: "done" });
+            expect(replacement.stats).toMatchObject({ harnessOpens: 1, warmHarnessHits: 0 });
+            await replacement.stop(3_000);
+            replacement = undefined;
+
+            const followsB = vi.fn((request: unknown) => {
+                expect(JSON.stringify(request)).toContain("ANSWER_FROM_B");
+                return fauxAssistantMessage("A_RELOADED");
+            });
+            faux.setResponses([followsB]);
+            unblock();
+            await expect.poll(() => mailbox.status(blocker, blockerMail.id), { timeout: 10_000 }).toMatchObject({ submissionStatus: "done" });
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            const fourth = await send(input, "worker A returns");
+            await expect.poll(() => mailbox.status(input, fourth.id), { timeout: 10_000 }).toMatchObject({ submissionStatus: "done" });
+            expect(followsB).toHaveBeenCalledOnce();
+            expect(worker.stats).toMatchObject({ harnessOpens: 3, warmHarnessHits: 1 });
+            expect((await lease()).epoch).toBe("1");
+        } finally {
+            unblock();
+            await replacement?.stop(3_000);
+            await replacementWriter?.disconnect();
+        }
 
     } finally {
         await worker.stop(3_000);

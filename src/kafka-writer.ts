@@ -16,11 +16,10 @@ export async function connectKafkaWriter(brokers: string, topic: string, onFailu
     const publish: PublishSessionRecord = async (record) => {
         if (failed) throw failed;
         try {
-            const [delivery] = await producer.send({
-                topic, messages: [{ key: record.sessionId, value: encodeSessionRecord(record) }],
-            });
+            const value = encodeSessionRecord(record);
+            const [delivery] = await producer.send({ topic, messages: [{ key: record.sessionId, value }] });
             if (delivery?.baseOffset == null || BigInt(delivery.baseOffset) < 0n) throw new Error("Kafka did not confirm a Session offset");
-            return { partition: delivery.partition, offset: BigInt(delivery.baseOffset) };
+            return { partition: delivery.partition, offset: BigInt(delivery.baseOffset), bytes: value.byteLength };
         } catch (cause) {
             if (!failed) {
                 failed = new Error("Worker Kafka publication outcome is uncertain", { cause });

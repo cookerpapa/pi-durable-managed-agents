@@ -20,9 +20,11 @@ export function createPlatformMailDelivery(
     getHarness: () => Harness,
     lease?: SessionLease,
     steerHints?: SteerHints,
+    signal?: AbortSignal,
 ) {
     async function deliver(conversationId: ConversationId, context: Context, boundary?: UserMailMode,
         reservedOnly = false, turnId?: string, prepare?: () => Promise<void>) {
+        signal?.throwIfAborted();
         const hints = boundary === "steer" ? steerHints : undefined;
         const observed = hints?.get(conversationId);
         if (hints && !observed) return;
@@ -42,6 +44,7 @@ export function createPlatformMailDelivery(
         conversation ??= await harness.conversation(conversationId, context);
         if (!conversation) throw new Error("The target Pi Conversation is not open");
         try {
+            signal?.throwIfAborted();
             const submission = await conversation.submit({
                 type: "input",
                 content: mail.content,

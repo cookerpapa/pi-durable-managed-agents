@@ -9,6 +9,7 @@ import type { KafkaWriter } from "./kafka-writer.ts";
 import type { KafkaSessionStorage } from "./kafka-storage.ts";
 import { withCompleteToolCalls } from "./complete-tool-calls.ts";
 import { EntryHistoryCache } from "./entry-history-cache.ts";
+import { IdleHarnessCache } from "./idle-harness-cache.ts";
 import { PlatformMailbox } from "./platform-mailbox.ts";
 import { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
 import { PlatformTurns } from "./platform-turns.ts";
@@ -81,12 +82,14 @@ export function startSessionWorker(options: WorkerOptions) {
     const turns = new PlatformTurns(options.pool);
     const leases = new SessionLeases(options.pool, options.leaseMs, wake, options.kafka?.topic);
     const sessions = new Map<string, OwnedSession>();
-    const stats = { claims: 0 };
+    const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
     let socket: WebSocket | undefined;
-    const history = new EntryHistoryCache(options.historyCacheBytes, (id, ttl) => {
+    function notifyWarm(id: string, ttl: number) {
         if (socket?.readyState === WebSocket.OPEN) socket.send(ttl ? "warm:" + id + ":" + ttl : "cold:" + id);
-    });
+    }
+    const history = new EntryHistoryCache(options.historyCacheBytes, notifyWarm);
+    const idleHarnesses = new IdleHarnessCache(notifyWarm, options.onError);
     let reconnect: ReturnType<typeof setTimeout> | undefined;
     let claiming: Promise<void> | undefined;
     let repairing: Promise<void> | undefined;
@@ -123,6 +126,8 @@ export function startSessionWorker(options: WorkerOptions) {
     ): Promise<void> {
         const context = withAbortSignal(abort.signal, BACKGROUND_CONTEXT);
         let harness: Harness | undefined;
+        let registry: ReturnType<typeof createRegistry> | undefined;
+        let unsubscribeCommit: (() => void) | undefined;
         let settled = false;
         let closingLease = false;
         let renewal: Promise<void> | undefined;
@@ -147,14 +152,23 @@ export function startSessionWorker(options: WorkerOptions) {
         try {
             await bootstrap;
             if (options.kafka) {
-                const { KafkaSessionStorage } = await import("./kafka-storage.ts");
-                kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, abort.signal);
+                const cached = idleHarnesses.take(lease.sessionId);
+                if (cached?.storage.rebind(lease, abort.signal)) {
+                    ({ harness, registry, storage: kafkaStorage } = cached);
+                    stats.warmHarnessHits++;
+                } else {
+                    if (cached) idleHarnesses.dispose(cached);
+                    const { KafkaSessionStorage } = await import("./kafka-storage.ts");
+                    kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, abort.signal);
+                }
             }
             const storage = kafkaStorage ?? await PostgresStorage.open(options.pool, lease.sessionId, lease, history);
-            const registry = createRegistry();
+            registry ??= createRegistry();
             registry.install(createSubagentExtension(storage, async (draft) => {
+                abort.signal.throwIfAborted();
                 const target = { sessionId: lease.sessionId, conversationId: draft.target };
                 if (!await turns.manages(target)) return;
+                abort.signal.throwIfAborted();
                 const message = await mailbox.accept(target, {
                     source: "agent", senderId: String(draft.sender), requestKey: draft.requestKey,
                     mode: draft.mode, content: draft.content,
@@ -162,13 +176,16 @@ export function startSessionWorker(options: WorkerOptions) {
                 return message.id;
             }));
             for (const extension of options.extensions ?? []) registry.install(extension);
-            const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, steerHints);
+            const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, steerHints, abort.signal);
             registry.install(delivery.extension);
-            harness = await Harness.open(storage, { models, registry }, context);
+            if (!harness) {
+                harness = await Harness.open(storage, { models, registry }, context);
+                stats.harnessOpens++;
+            }
             const current = harness;
             let progress = 0;
             events.on("progress", () => { progress++; });
-            current.subscribeCommits(({ changes }) => {
+            unsubscribeCommit = current.subscribeCommits(({ changes }) => {
                 if (changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
                     events.emit("progress");
                 }
@@ -210,17 +227,31 @@ export function startSessionWorker(options: WorkerOptions) {
         } catch (error) {
             if (!abort.signal.aborted && !(error instanceof SessionLeaseLost)) options.onError?.(error);
         } finally {
-            let closed = false;
+            const completed = settled && !abort.signal.aborted;
+            if (completed) closingLease = true;
+            unsubscribeCommit?.();
+            let released = false;
             try {
-                await harness?.close(BACKGROUND_CONTEXT);
-                closed = true;
+                let cached = false;
+                try {
+                    if (completed && !stopped && harness && registry && kafkaStorage) {
+                        const idle = await harness.inspect(context);
+                        if (!idle.tasks.length && !idle.submissions.length && await kafkaStorage.park(lease) && !stopped) {
+                            cached = idleHarnesses.put(lease.sessionId, { harness, registry, storage: kafkaStorage });
+                        }
+                    }
+                } finally {
+                    if (completed && kafkaStorage) abort.abort();
+                    if (!cached) await harness?.close(BACKGROUND_CONTEXT);
+                    released = true;
+                }
             } finally {
                 closingLease = true;
                 clearInterval(heartbeat);
                 clearTimeout(deadlineTimer);
                 await renewal;
-                if (closed && settled && !abort.signal.aborted) {
-                    history.keep(lease.sessionId);
+                if (completed && released) {
+                    if (!kafkaStorage) history.keep(lease.sessionId);
                 } else {
                     history.discard(lease.sessionId);
                     await leases.expire(lease);
@@ -263,6 +294,7 @@ export function startSessionWorker(options: WorkerOptions) {
         connection.on("open", () => {
             for (const [id, owner] of sessions) connection.send("owned:" + id + "@" + owner.epoch);
             history.advertise();
+            idleHarnesses.advertise();
             repairSteers();
             offer();
         });
@@ -318,7 +350,8 @@ export function startSessionWorker(options: WorkerOptions) {
             clearTimeout(reconnect);
             clearInterval(repairTimer);
             socket?.terminate();
-            const drained = Promise.all([claiming, repairing, ...[...sessions.values()].map((session) => session.finished)]);
+            const drained = Promise.all([idleHarnesses.close(), claiming, repairing,
+                ...[...sessions.values()].map((session) => session.finished)]);
             try {
                 if (await within(drained, graceMs)) return true;
                 for (const session of sessions.values()) session.abort.abort(new Error("Worker drain deadline reached"));

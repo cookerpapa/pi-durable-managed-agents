@@ -1,12 +1,14 @@
 import type { Context } from "@earendil-works/chord";
-import { MemoryStorage, type DocumentContent, type DocumentRecord, type Id, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
+import { MemoryStorage, StorageRejected, type DocumentContent, type DocumentRecord, type Id, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { restoreDrafts, type DraftStart } from "./kafka-drafts.ts";
 import { inTransaction, SessionQueries } from "./postgres.ts";
 import { waitForProjection, type KafkaWriter } from "./kafka-writer.ts";
-import type { SessionLease } from "./session-leases.ts";
+import type { SessionLease, TurnClaim } from "./session-leases.ts";
 import { nativeNextId } from "./storage.ts";
 import type { LogPosition } from "./session-log.ts";
+
+type Owner = { lease: SessionLease; signal: AbortSignal };
 
 type Revision = { id: string; seq: string; kind: DocumentContent["kind"]; version: number; content: string };
 
@@ -19,19 +21,26 @@ function contentOf(revision: Revision): DocumentContent {
 export class KafkaSessionStorage extends MemoryStorage {
     private readonly pool: Pool;
     private readonly writer: KafkaWriter;
-    private readonly lease: SessionLease;
+    private readonly sessionId: string;
+    private readonly epoch: string;
+    private owner?: Owner;
+    private nextSequence: number;
+    private storedBytes = 0;
     private nextObjectId: number;
     private lastPosition?: LogPosition;
     private pending: Promise<unknown> = Promise.resolve();
     private failed: unknown;
     private closing: Promise<void> | undefined;
 
-    private constructor(pool: Pool, writer: KafkaWriter, lease: SessionLease, nextId: number) {
+    private constructor(pool: Pool, writer: KafkaWriter, owner: Owner, nextId: number, nextSeq: number) {
         super();
         this.pool = pool;
         this.writer = writer;
-        this.lease = lease;
+        this.sessionId = owner.lease.sessionId;
+        this.epoch = owner.lease.epoch;
+        this.owner = owner;
         this.nextObjectId = nextId;
+        this.nextSequence = nextSeq;
     }
 
     static async open(pool: Pool, writer: KafkaWriter, lease: SessionLease, signal: AbortSignal): Promise<KafkaSessionStorage> {
@@ -62,13 +71,18 @@ export class KafkaSessionStorage extends MemoryStorage {
                 ? undefined : { partition: grant.kafka_partition, offset: BigInt(grant.next_offset) };
             return { nextId, nextSeq, snapshot: await KafkaSessionStorage.readSnapshot(db, nextSeq - 1), before };
         });
+        let recoveredBytes = 0;
         if (snapshot.drafts.size) {
             if (!before) throw new Error("Projected Session drafts have no Kafka replay position");
             await restoreDrafts(snapshot.drafts, nextSeq,
-                (first) => writer.readSession(lease.sessionId, first, before, signal), snapshot.add);
+                (first) => writer.readSession(lease.sessionId, first, before, signal), (seq, write) => {
+                    recoveredBytes += Buffer.byteLength(JSON.stringify(write));
+                    snapshot.add(seq, write);
+                });
         }
         signal.throwIfAborted();
-        const storage = new KafkaSessionStorage(pool, writer, lease, nextId);
+        const storage = new KafkaSessionStorage(pool, writer, { lease, signal }, nextId, nextSeq);
+        storage.storedBytes = snapshot.bytes + recoveredBytes;
         for (const [seq, writes] of [...snapshot.batches].sort(([a], [b]) => a - b)) {
             storage.prepareCommit(writes, seq as Seq).apply();
         }
@@ -78,26 +92,31 @@ export class KafkaSessionStorage extends MemoryStorage {
     private static async readSnapshot(db: SessionQueries, last: number) {
         const batches = new Map<number, StorageWrite[]>();
         const drafts = new Map<string, DraftStart>();
+        let bytes = 0;
+        const count = (encoded: string) => { bytes += Buffer.byteLength(encoded); };
         const add = (seq: number, write: StorageWrite) => {
             let batch = batches.get(seq);
             if (!batch) batches.set(seq, batch = []);
             batch.push(write);
         };
-        if (!last) return { batches, drafts, add };
+        if (!last) return { batches, drafts, add, bytes };
         for (const [table, type] of [["conversations","conversation"],["tasks","task"],["submissions","submission"]] as const) {
             for (const row of await db.all<{ record: string }>(`SELECT record FROM pi_durable.${table} WHERE session_id=$1`)) {
+                count(row.record);
                 add(last, { type, value: JSON.parse(row.record) });
             }
         }
         for (const row of await db.all<{ record: string; commit_seq: string }>(
             "SELECT record,commit_seq FROM pi_durable.entries WHERE session_id=$1",
         )) {
+            count(row.record);
             add(Number(row.commit_seq), { type: "entry", value: JSON.parse(row.record) });
         }
         const revisions = new Map<string, Revision[]>();
         for (const row of await db.all<Revision>(
             "SELECT document_id AS id,seq,kind,version,content FROM pi_durable.document_revisions WHERE session_id=$1 ORDER BY document_id,seq",
         )) {
+            count(row.content);
             let history = revisions.get(row.id);
             if (!history) revisions.set(row.id, history = []);
             history.push(row);
@@ -105,6 +124,7 @@ export class KafkaSessionStorage extends MemoryStorage {
         for (const row of await db.all<{ record: string; kafka_draft_start: DraftStart | null }>(
             "SELECT record,kafka_draft_start FROM pi_durable.documents WHERE session_id=$1",
         )) {
+            count(row.record);
             const { createdAt, retiredAt, ...record } = JSON.parse(row.record) as DocumentRecord;
             if (row.kafka_draft_start) drafts.set(String(record.id), row.kafka_draft_start);
             const [base, ...tail] = revisions.get(String(record.id)) ?? [];
@@ -117,28 +137,54 @@ export class KafkaSessionStorage extends MemoryStorage {
             if (retiredAt !== undefined) add(retiredAt, { type: "document.retire", id: record.id });
         }
         if (!batches.has(last)) batches.set(last, []);
-        return { batches, drafts, add };
+        return { batches, drafts, add, bytes };
     }
 
-    override mintId<I extends Id<string>>(): Promise<I> {
-        if (this.closing || this.failed) return Promise.reject(new Error("Session Kafka writer is closed"));
-        if (!Number.isSafeInteger(this.nextObjectId)) return Promise.reject(new Error("ID space is exhausted"));
-        return Promise.resolve(this.nextObjectId++ as I);
+    get estimatedBytes(): number {
+        return 64 * 1024 + this.storedBytes * 3;
     }
 
-    override commit(writes: readonly StorageWrite[], _context: Context): Promise<Seq> {
-        if (this.closing) return Promise.reject(new Error("Session Kafka writer is closed"));
+    async park(lease: SessionLease): Promise<boolean> {
+        if (this.owner?.lease !== lease) return false;
+        const seq = this.nextSequence;
+        this.owner = undefined;
+        await this.pending;
+        return !this.failed && !this.closing && seq === this.nextSequence;
+    }
+
+    rebind(lease: TurnClaim, signal: AbortSignal): boolean {
+        if (this.owner || this.failed || this.closing || signal.aborted
+            || lease.sessionId !== this.sessionId || lease.epoch !== this.epoch
+            || lease.projectedNextSeq !== String(this.nextSequence)) return false;
+        this.owner = { lease, signal };
+        return true;
+    }
+
+    override async mintId<I extends Id<string>>(): Promise<I> {
+        this.assertOwner(this.owner);
+        if (!Number.isSafeInteger(this.nextObjectId)) throw new Error("ID space is exhausted");
+        return this.nextObjectId++ as I;
+    }
+
+    override async commit(writes: readonly StorageWrite[], _context: Context): Promise<Seq> {
+        const owner = this.owner;
+        this.assertOwner(owner);
         const detached = structuredClone(writes);
         const write = this.pending.then(async () => {
-            if (this.failed) throw this.failed;
+            this.assertOwner(owner);
             const prepared = this.prepareCommit(detached);
             try {
                 this.nextObjectId = nativeNextId(prepared.writes, this.nextObjectId);
-                this.lastPosition = await this.writer.publish({
-                    kind: "commit", sessionId: this.lease.sessionId, epoch: this.lease.epoch,
+                const record = {
+                    kind: "commit", sessionId: this.sessionId, epoch: this.epoch,
                     seq: prepared.seq, writes: prepared.writes, nextId: this.nextObjectId,
-                });
-                return prepared.apply();
+                } as const;
+                const position = await this.writer.publish(record);
+                this.lastPosition = position;
+                const seq = prepared.apply();
+                this.nextSequence = seq + 1;
+                this.storedBytes += position.bytes ?? Buffer.byteLength(JSON.stringify(record));
+                return seq;
             } catch (error) {
                 this.failed = error;
                 throw error;
@@ -146,6 +192,13 @@ export class KafkaSessionStorage extends MemoryStorage {
         });
         this.pending = write.catch(() => {});
         return write;
+    }
+
+    private assertOwner(owner?: Owner): void {
+        if (this.failed) throw this.failed;
+        if (!owner || owner !== this.owner || owner.signal.aborted || this.closing) {
+            throw new StorageRejected("Session Kafka writer has no active Turn lease");
+        }
     }
 
     async waitUntilProjected(signal: AbortSignal): Promise<void> {

@@ -7,7 +7,7 @@ export type SessionRecord = Writer & (
 );
 
 export type LogPosition = Readonly<{ partition: number; offset: bigint }>;
-export type PublishSessionRecord = (record: SessionRecord) => Promise<LogPosition>;
+export type PublishSessionRecord = (record: SessionRecord) => Promise<LogPosition & { readonly bytes?: number }>;
 
 const sessionIdFormat = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/;
 const writeKinds = new Set(["conversation", "entry", "task", "submission",
