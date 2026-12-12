@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Pool } from "pg";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import { migratePostgres } from "../src/index.ts";
+import { listAgents, migratePostgres } from "../src/index.ts";
 import { context, openHarness, openTarget, type Target } from "./fixtures/harness.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
@@ -201,14 +201,17 @@ for (const kind of ["sqlite", "postgres"] as const) {
                 ]);
                 const input = await root.submit({ type: "input", content: "PARENT_HISTORY_MARKER" }, context);
                 expect((await input.wait(context)).status).toBe("done");
+                await harness.waitForIdle(context);
                 expect(childContext).toContain("Inspect the example");
                 expect(childContext).toContain("Your assignment is in your latest user message");
                 expect(childContext).not.toContain("LATE_PARENT_MARKER");
                 expect(childContext.includes("PARENT_HISTORY_MARKER")).toBe(mode === "branch");
-                expect(parentResult).toContain("CHILD_FINAL_ANSWER");
-                const children = await storage.scanConversations({ ownerConversationId: root.id }, 2, undefined, context);
-                expect(children.items).toHaveLength(1);
-                expect(children.items[0]?.parent?.conversationId).toBe(mode === "branch" ? root.id : undefined);
+                expect(parentResult).toContain("Assignment delivered");
+                expect(parentResult).not.toContain("CHILD_FINAL_ANSWER");
+                const agents = await listAgents(storage, context);
+                expect(agents).toEqual([expect.objectContaining({ parentConversationId: root.id })]);
+                const child = await storage.conversation(agents[0].conversationId, context);
+                expect(child?.parent?.conversationId).toBe(mode === "branch" ? root.id : undefined);
             } finally {
                 await harness.close(context);
             }
@@ -222,21 +225,20 @@ for (const kind of ["sqlite", "postgres"] as const) {
             const storage = await openTarget(destination, pool);
             const { harness, root, faux } = await openHarness(storage, { subagents: true });
             try {
-                faux.setResponses([
-                    fauxAssistantMessage("ORIGINAL_CHILD_FINISHED"),
-                    fauxAssistantMessage("PARENT_RESUMED"),
-                ]);
+                const respond: FauxResponseFactory = ({ messages }) => fauxAssistantMessage(
+                    messages.some(m => m.role === "toolResult") ? "PARENT_RESUMED" : "ORIGINAL_CHILD_FINISHED");
+                faux.setResponses([respond, respond]);
                 harness.resume();
-                await root.waitForIdle(context);
-                const children = await storage.scanConversations({ ownerConversationId: root.id }, 10, undefined, context);
-                expect(children.items.map((child) => child.id)).toEqual([progress.childId]);
+                await harness.waitForIdle(context);
+                const children = await listAgents(storage, context);
+                expect(children.map(child => child.conversationId)).toEqual([progress.childId]);
                 const inputs = await storage.scanSubmissions({
                     conversationId: progress.childId as ConversationId,
                 }, 10, undefined, context);
                 expect(inputs.items.map((input) => [input.id, input.status])).toEqual([[progress.submissionId, "done"]]);
                 const entries = (await root.entries({}, 100, undefined, context)).items;
-                expect(JSON.stringify(entries.filter((entry) => entry.kind === "pi.tool-result"))).toContain("ORIGINAL_CHILD_FINISHED");
-                expect(JSON.stringify(entries)).toContain("PARENT_RESUMED");
+                expect(JSON.stringify(entries)).not.toContain("ORIGINAL_CHILD_FINISHED");
+                expect(JSON.stringify(entries)).toContain("Assignment delivered");
             } finally {
                 await harness.close(context);
             }
@@ -248,80 +250,56 @@ for (const kind of ["sqlite", "postgres"] as const) {
             const subagentCall = (task: string, mode: string) =>
                 fauxAssistantMessage(fauxToolCall("subagent", { task, context: mode }), { stopReason: "toolUse" });
             try {
-                faux.setResponses([
-                    subagentCall("Parent's assignment", "branch"),
-                    subagentCall("Child's assignment", "fresh"),
-                    fauxAssistantMessage("GRANDCHILD_FINISHED"),
-                    fauxAssistantMessage("CHILD_FINISHED"),
-                    fauxAssistantMessage("ROOT_FINISHED"),
-                ]);
+                const respond: FauxResponseFactory = ({ messages }) => {
+                    if (messages.some(m => m.role === "toolResult")) return fauxAssistantMessage("Assigned");
+                    return JSON.stringify(messages).includes("Parent's assignment")
+                        ? subagentCall("Child's assignment", "fresh") : fauxAssistantMessage("GRANDCHILD_FINISHED");
+                };
+                faux.setResponses([subagentCall("Parent's assignment", "branch"), respond, respond, respond, respond]);
                 const input = await root.submit({ type: "input", content: "Delegate twice" }, context);
                 expect((await input.wait(context)).status).toBe("done");
-                const children = await storage.scanConversations({ ownerConversationId: root.id }, 2, undefined, context);
-                expect(children.items).toHaveLength(1);
-                const child = children.items[0];
-                const grandchildren = await storage.scanConversations({ ownerConversationId: child.id }, 2, undefined, context);
-                expect(grandchildren.items).toHaveLength(1);
-                const grandchild = grandchildren.items[0];
-                expect(grandchild.parent).toBeUndefined();
-                const childHistory = await storage.scanEntries({ conversationId: child.id }, 50, undefined, context);
-                expect(JSON.stringify(childHistory.items.filter((entry) => entry.kind === "pi.tool-result")))
-                    .toContain("GRANDCHILD_FINISHED");
+                await harness.waitForIdle(context);
+                const all = await listAgents(storage, context);
+                expect(all).toHaveLength(2);
+                const child = all.find(agent => agent.parentConversationId === root.id)!;
+                const nested = all.find(agent => agent.parentConversationId === child.conversationId)!;
+                expect((await storage.conversation(nested.conversationId, context))?.parent).toBeUndefined();
+                const childHistory = await storage.scanEntries({ conversationId: child.conversationId }, 50, undefined, context);
+                expect(JSON.stringify(childHistory.items)).not.toContain("GRANDCHILD_FINISHED");
+                const grandchildHistory = await storage.scanEntries({ conversationId: nested.conversationId }, 50, undefined, context);
+                expect(JSON.stringify(grandchildHistory.items)).toContain("GRANDCHILD_FINISHED");
             } finally {
                 await harness.close(context);
             }
         }, 12_000);
 
         it.each(["steer", "followUp"] as const)(
-            "admits a child's %s while its parent is waiting for the child",
+            "sends an explicit %s from a fresh child to its parent",
             async (mode) => {
                 const storage = await openTarget(target(), pool);
                 const { harness, root, faux } = await openHarness(storage, { subagents: true });
-                let parentSawUpdate = false;
-                let followUpSawUpdate = false;
-                let queuedWhileChildWasWorking = false;
                 try {
+                    const respond: FauxResponseFactory = ({ messages }) => {
+                        if (JSON.stringify(messages).includes("Coordinate with a child")) return fauxAssistantMessage("PARENT_ANSWER");
+                        if (messages.some(m => m.role === "toolResult")) return fauxAssistantMessage("CHILD_FINISHED");
+                        return fauxAssistantMessage(fauxToolCall("send_message", {
+                            target: "parent", mode, message: "CHILD_UPDATE",
+                        }), { stopReason: "toolUse" });
+                    };
                     faux.setResponses([
                         fauxAssistantMessage(fauxToolCall("subagent", {
-                            task: "Send an update and finish",
-                            context: "fresh",
-                        }), { stopReason: "toolUse" }),
-                        fauxAssistantMessage(fauxToolCall("send_message", {
-                            target: "parent",
-                            mode,
-                            message: "CHILD_UPDATE",
-                        }), { stopReason: "toolUse" }),
-                        async (request) => {
-                            expect(JSON.stringify(request.messages)).toContain("Message accepted by conversation");
-                            const queued = await storage.scanSubmissions({
-                                conversationId: root.id,
-                                status: "queued",
-                            }, 5, undefined, context);
-                            queuedWhileChildWasWorking = queued.items.some((item) => item.requestId?.startsWith("send_message:"));
-                            return fauxAssistantMessage("CHILD_FINISHED_SENDING");
-                        },
-                        (request) => {
-                            parentSawUpdate = JSON.stringify(request.messages).includes("CHILD_UPDATE");
-                            return fauxAssistantMessage("PARENT_FIRST_ANSWER");
-                        },
-                        (request) => {
-                            followUpSawUpdate = JSON.stringify(request.messages).includes("CHILD_UPDATE");
-                            return fauxAssistantMessage("PARENT_FOLLOW_UP_ANSWER");
-                        },
+                            task: "Send an update and finish", context: "fresh",
+                        }), { stopReason: "toolUse" }), respond, respond, respond, respond,
                     ]);
                     const started = await root.submit({ type: "input", content: "Coordinate with a child" }, context);
                     expect((await started.wait(context)).status).toBe("done");
-                    await root.waitForIdle(context);
-                    expect(queuedWhileChildWasWorking).toBe(true);
-                    expect(parentSawUpdate).toBe(mode === "steer");
-                    expect(followUpSawUpdate).toBe(mode === "followUp");
+                    await harness.waitForIdle(context);
                     const history = (await root.entries({}, 50, undefined, context)).items;
                     const messages = history.filter((entry) => entry.kind === "pi.user"
                         && JSON.stringify(entry.model).includes("CHILD_UPDATE"));
                     expect(messages).toHaveLength(1);
                     expect(JSON.stringify(messages[0])).toContain("Message from agent conversation");
-                    expect(history.some((entry) => entry.kind === "pi.tool-result"
-                        && JSON.stringify(entry.model).includes("Answer from subagent conversation"))).toBe(true);
+                    expect(JSON.stringify(history)).not.toContain("CHILD_FINISHED");
                 } finally {
                     await harness.close(context);
                 }
@@ -370,12 +348,11 @@ for (const kind of ["sqlite", "postgres"] as const) {
             const storage = await openTarget(destination, pool);
             const { harness, root, faux } = await openHarness(storage, { subagents: true });
             try {
-                faux.setResponses([
-                    fauxAssistantMessage("RECOVERED_CHILD_FINISHED"),
-                    fauxAssistantMessage("RECOVERED_PARENT_RECEIVED"),
-                ]);
+                const reply: FauxResponseFactory = ({ messages }) => fauxAssistantMessage(
+                    JSON.stringify(messages).includes("Begin the crash test") ? "RECOVERED_PARENT_RECEIVED" : "RECOVERED_CHILD_FINISHED");
+                faux.setResponses([reply, reply, reply]);
                 harness.resume();
-                await root.waitForIdle(context);
+                await harness.waitForIdle(context);
                 const submissions = await storage.scanSubmissions({ conversationId: root.id }, 10, undefined, context);
                 const deliveries = submissions.items.filter((item) => item.requestId?.startsWith("send_message:"));
                 expect(deliveries.map(({ id, status }) => [id, status])).toEqual([[progress.submissionId, "done"]]);

@@ -14,7 +14,7 @@ import {
     type UserMailMode,
 } from "../src/index.ts";
 import { context, openHarness } from "./fixtures/harness.ts";
-import { SteerHints } from "../src/steer-hints.ts";
+import { MailHints } from "../src/mail-hints.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
 
@@ -37,7 +37,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
     });
     afterAll(() => pool?.end());
 
-    async function openWorker(address: MailTarget, hints?: SteerHints) {
+    async function openWorker(address: MailTarget, hints?: MailHints) {
         const storage = await PostgresStorage.open(pool, address.sessionId);
         let harness: Harness;
         const delivery = createPlatformMailDelivery(mailbox, address.sessionId, () => harness, undefined, hints);
@@ -122,21 +122,59 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
         }
     });
 
+    it("rechecks a late follow-up when its recipient finishes and a sibling stays busy", async () => {
+        const address = target();
+        const hints = new MailHints();
+        const { root, harness, faux, delivery } = await openWorker(address, hints);
+        const model = faux.getModel();
+        const sibling = await harness.createConversation({
+            ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id } },
+        }, context);
+        let release!: (message: AssistantMessage) => void;
+        const held = new Promise<AssistantMessage>(resolve => { release = resolve; });
+        const started = vi.fn(() => held);
+        faux.setResponses([started, fauxAssistantMessage("First answer"), fauxAssistantMessage("Second answer")]);
+        const original = mailbox.reserveBatch.bind(mailbox);
+        let late: string | undefined;
+        const reserve = vi.spyOn(mailbox, "reserveBatch").mockImplementation(async (...args) => {
+            const batch = await original(...args);
+            if (args[0].conversationId === root.id && args[1] === "yield" && !late) {
+                late = (await mailbox.accept(address, user("late", "arrived after yield"))).id;
+                hints.mark(root.id);
+                await delivery.deliverNotified(context);
+            }
+            return batch;
+        });
+        try {
+            await sibling.submit({ type: "input", content: "Long sibling run" }, context);
+            await expect.poll(() => started.mock.calls.length).toBe(1);
+            await root.submit({ type: "input", content: "First" }, context);
+            await root.waitForIdle(context);
+            expect(await mailbox.status(address, late!)).toMatchObject({ state: "pending" });
+            await delivery.deliverNotified(context);
+            await root.waitForIdle(context);
+            expect(await mailbox.status(address, late!)).toMatchObject({ submissionStatus: "done" });
+            expect((await harness.inspect(context)).tasks).toHaveLength(1);
+        } finally {
+            reserve.mockRestore();
+            release(fauxAssistantMessage("Released"));
+            await harness.close(context);
+        }
+    });
+
     it("skips 100 empty tool boundaries and preserves a steer arriving during selection", async () => {
         const address = target();
-        const hints = new SteerHints();
+        const hints = new MailHints();
         const { root, harness, faux } = await openWorker(address, hints);
-        const original = mailbox.reserve.bind(mailbox);
+        const original = mailbox.reserveBatch.bind(mailbox);
         let first: string | undefined;
         let second: string | undefined;
         let third: string | undefined;
         let emptyQueries: number | undefined;
-        const reserve = vi.spyOn(mailbox, "reserve").mockImplementation(async (...args) => {
+        const reserve = vi.spyOn(mailbox, "reserveBatch").mockImplementation(async (...args) => {
             const selected = await original(...args);
-            if (selected && selected.id === first) expect(selected.hasMore).toBe(true);
-            if (selected && selected.id === second && !third) {
-                // The second query saw the selected steer as the only remaining candidate.
-                expect(selected.hasMore).toBe(false);
+            if (selected[0]?.id === first && !third) {
+                expect(selected.map(item => item.id)).toEqual([first, second]);
                 third = (await mailbox.accept(address, user("third", "third steer", "steer"))).id;
                 hints.mark(address.conversationId);
             }
@@ -162,7 +200,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
             await root.submit({ type: "input", content: "Run the tool rounds" }, context);
             await root.waitForIdle(context);
             expect(emptyQueries).toBe(0);
-            expect(steerQueries()).toBe(3);
+            expect(steerQueries()).toBe(2);
             expect(await mailbox.status(address, first!)).toMatchObject({ submissionStatus: "done" });
             expect(await mailbox.status(address, second!)).toMatchObject({ submissionStatus: "done" });
             expect(await mailbox.status(address, third!)).toMatchObject({ submissionStatus: "done" });
@@ -178,7 +216,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
         const firstWorker = await openHarness(await PostgresStorage.open(pool, address.sessionId));
         let originalId: number;
         try {
-            expect((await mailbox.reserve(address))?.id).toBe(accepted.id);
+            expect((await mailbox.reserveBatch(address, "idle"))[0]?.id).toBe(accepted.id);
             expect(await mailbox.status(address, accepted.id)).toMatchObject({ state: "sending", submissionId: undefined });
             expect(await mailbox.withdrawUser(address, "alice", accepted.id)).toEqual({ status: "not_pending" });
             firstWorker.faux.setResponses([fauxAssistantMessage("Read the message")]);

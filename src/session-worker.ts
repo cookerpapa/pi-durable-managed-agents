@@ -14,8 +14,8 @@ import { PlatformMailbox } from "./platform-mailbox.ts";
 import { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH, SessionLeaseLost, SessionLeases, type TurnClaim } from "./session-leases.ts";
-import { SessionWakeNotifier, STEER_REFRESH_FRAME } from "./session-wake-notifier.ts";
-import { SteerHints } from "./steer-hints.ts";
+import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
+import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
 import { createSubagentExtension } from "./subagent.ts";
 
@@ -38,7 +38,7 @@ type WorkerOptions = {
 
 type OwnedSession = {
     epoch: string;
-    steerHints: SteerHints;
+    mailHints: MailHints;
     abort: AbortController;
     finished: Promise<void>;
     events: EventEmitter;
@@ -129,25 +129,28 @@ export function startSessionWorker(options: WorkerOptions) {
         connection.send("ready:" + capacity, (error) => { if (error) connection.terminate(); });
     }
 
-    async function loadSteers(destinations: ReadonlyMap<string, SteerHints>): Promise<void> {
+    async function loadMailHints(destinations: ReadonlyMap<string, MailHints>): Promise<void> {
         if (destinations.size === 0) return;
-        for (const target of await mailbox.pendingSteerTargets([...destinations.keys()])) {
-            destinations.get(target.sessionId)?.mark(target.conversationId);
+        for (const target of await mailbox.pendingMailTargets([...destinations.keys()])) {
+            const hints = destinations.get(target.sessionId);
+            hints?.mark(target.conversationId);
+            const current = sessions.get(target.sessionId);
+            if (current && current.mailHints === hints) current.events.emit("progress");
         }
     }
 
-    function repairSteers(): void {
+    function repairMailHints(): void {
         if (stopped || repairing || sessions.size === 0) return;
         // The snapshot holds the hint objects from these exact lease instances.
-        const held = new Map([...sessions].map(([id, owner]) => [id, owner.steerHints]));
-        repairing = loadSteers(held).catch((error) => options.onError?.(error)).finally(() => {
+        const held = new Map([...sessions].map(([id, owner]) => [id, owner.mailHints]));
+        repairing = loadMailHints(held).catch((error) => options.onError?.(error)).finally(() => {
             repairing = undefined;
         });
     }
 
     async function drive(
         lease: TurnClaim, abort: AbortController, claimedAt: number, events: EventEmitter,
-        steerHints: SteerHints, bootstrap: Promise<void>,
+        mailHints: MailHints, bootstrap: Promise<void>,
     ): Promise<void> {
         const context = withAbortSignal(abort.signal, BACKGROUND_CONTEXT);
         let harness: Harness | undefined;
@@ -207,27 +210,34 @@ export function startSessionWorker(options: WorkerOptions) {
             }
             const storage = kafkaStorage ?? await PostgresStorage.open(options.pool, lease.sessionId, lease, history);
             registry ??= createRegistry();
+            const deliveryFailed = (error: unknown) => {
+                if (abort.signal.aborted) return;
+                abort.abort(error);
+                if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
+            };
             registry.install(createSubagentExtension(storage, async (draft) => {
                 abort.signal.throwIfAborted();
                 const target = { sessionId: lease.sessionId, conversationId: draft.target };
-                if (!await turns.manages(target)) return;
-                abort.signal.throwIfAborted();
                 const message = await mailbox.accept(target, {
                     source: "agent", senderId: String(draft.sender), requestKey: draft.requestKey,
                     mode: draft.mode, content: draft.content,
-                }, lease);
+                }, lease).catch(error => {
+                    deliveryFailed(error);
+                    throw error;
+                });
+                mailHints.mark(target.conversationId);
+                events.emit("progress");
                 return message.id;
             }));
             for (const extension of options.extensions ?? []) registry.install(extension);
-            const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, steerHints,
-                abort.signal, (error) => {
-                    if (abort.signal.aborted) return;
-                    abort.abort(error);
-                    if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
-                }, kafkaStorage?.beginReservedDelivery.bind(kafkaStorage));
+            const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, mailHints,
+                abort.signal, deliveryFailed, kafkaStorage?.beginReservedDelivery.bind(kafkaStorage), async conversationId => ({
+                    ...await turns.settings({ sessionId: lease.sessionId, conversationId }),
+                    cwd: lease.turn.workspace?.cwd ?? null,
+                }));
             registry.install(delivery.extension);
             if (!harness) {
-                harness = await Harness.open(storage, { models, registry, settings: { progress: { persistWithinMs: 0 } } }, context);
+                harness = await Harness.open(storage, { models, registry, settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
                 stats.harnessOpens++;
             }
             const current = harness;
@@ -249,9 +259,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 },
             });
             const prepare = async () => {
-                const turn = lease.turn;
-                const root = await current.root(context, { agent: { ...options.agent, model: turn.model } });
-                await root.configure({ model: turn.model, cwd: turn.workspace?.cwd ?? null }, context);
+                await current.root(context, { agent: options.agent });
             };
 
             if ((await current.inspect(context)).tasks.length > 0) {
@@ -273,6 +281,7 @@ export function startSessionWorker(options: WorkerOptions) {
             while (!settled && !abort.signal.aborted) {
                 const observed = progress;
                 await delivery.deliverReserved(context);
+                await delivery.deliverNotified(context);
                 if (!harness.wake().active && (await harness.inspect(context)).tasks.length === 0) {
                     const state = await turns.leaseState(lease, lease.turn.id);
                     if (state !== "running") {
@@ -334,20 +343,20 @@ export function startSessionWorker(options: WorkerOptions) {
             await Promise.all(claimed.map((lease) => leases.expire(lease)));
             return [];
         }
-        const hints = new Map(claimed.map((lease) => [lease.sessionId, new SteerHints()]));
-        const bootstrap = loadSteers(hints);
+        const hints = new Map(claimed.map((lease) => [lease.sessionId, new MailHints()]));
+        const bootstrap = loadMailHints(hints);
         for (const lease of claimed) {
             history.begin(lease.sessionId);
             const abort = new AbortController();
             const events = new EventEmitter();
-            const steerHints = hints.get(lease.sessionId)!;
-            const finished = drive(lease, abort, began, events, steerHints, bootstrap).catch((error) => options.onError?.(error)).finally(() => {
+            const mailHints = hints.get(lease.sessionId)!;
+            const finished = drive(lease, abort, began, events, mailHints, bootstrap).catch((error) => options.onError?.(error)).finally(() => {
                 sessions.delete(lease.sessionId);
                 checkDrain();
                 if (socket?.readyState === WebSocket.OPEN) socket.send("released:" + lease.sessionId);
                 offer();
             });
-            sessions.set(lease.sessionId, { epoch: lease.epoch, steerHints, abort, finished, events });
+            sessions.set(lease.sessionId, { epoch: lease.epoch, mailHints, abort, finished, events });
         }
         return claimed.map((lease) => lease.sessionId + "@" + lease.epoch);
     }
@@ -360,7 +369,7 @@ export function startSessionWorker(options: WorkerOptions) {
             for (const [id, owner] of sessions) connection.send("owned:" + id + "@" + owner.epoch);
             history.advertise();
             idleHarnesses.advertise();
-            repairSteers();
+            repairMailHints();
             offer();
         });
         connection.on("error", (error) => { if (!stopped) options.onError?.(error); });
@@ -371,16 +380,17 @@ export function startSessionWorker(options: WorkerOptions) {
                 sessions.get(kind.slice("session:".length))?.events.emit("progress");
                 return;
             }
-            if (kind === STEER_REFRESH_FRAME) {
-                repairSteers();
+            if (kind === MAIL_REFRESH_FRAME) {
+                repairMailHints();
                 return;
             }
-            if (kind.startsWith("steer:")) {
-                const [sessionId, epoch, rawConversation] = kind.slice("steer:".length).split(":");
+            if (kind.startsWith("mail:")) {
+                const [sessionId, epoch, rawConversation] = kind.slice("mail:".length).split(":");
                 const conversation = Number(rawConversation);
                 const owner = sessions.get(sessionId);
                 if (owner && owner.epoch === epoch && Number.isSafeInteger(conversation) && conversation > 0) {
-                    owner.steerHints.mark(conversation as ConversationId);
+                    owner.mailHints.mark(conversation as ConversationId);
+                    owner.events.emit("progress");
                 }
                 return;
             }
@@ -405,7 +415,7 @@ export function startSessionWorker(options: WorkerOptions) {
         });
     }
 
-    const repairTimer = setInterval(repairSteers, cadenceMs);
+    const repairTimer = setInterval(repairMailHints, cadenceMs);
     connect();
     return {
         stats,

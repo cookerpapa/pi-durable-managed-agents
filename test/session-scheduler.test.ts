@@ -31,7 +31,7 @@ import { KafkaStorageView } from "../src/kafka-storage-view.ts";
 import { PartitionProjection } from "../src/postgres-projector.ts";
 import { readConversationDocument } from "../src/storage.ts";
 import { SESSION_WAKE_CHANNEL } from "../src/session-wake-notifier.ts";
-import { SteerHints } from "../src/steer-hints.ts";
+import { MailHints } from "../src/mail-hints.ts";
 import { openHarness } from "./fixtures/harness.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
@@ -102,7 +102,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect(b).toMatchObject({ sessionId: address.sessionId, epoch: "2", turn: { id: a.turn.id } });
         await expect(commitWrites(old, rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.reserveSession(address.sessionId, a, false)).rejects.toBeInstanceOf(SessionLeaseLost);
-        await expect(mailbox.reserve(address, undefined, a)).rejects.toBeInstanceOf(SessionLeaseLost);
+        await expect(mailbox.reserveBatch(address, "idle", a)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.accept(address, { ...input, requestKey: "stale-owner" }, a)).rejects.toBeInstanceOf(SessionLeaseLost);
         expect(await leases.expire(a)).toBe(false);
         const fresh = await PostgresStorage.open(pool, address.sessionId, b);
@@ -354,7 +354,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect((await pool.query("SELECT id FROM pma_platform.user_or_agent_messages")).rowCount).toBe(2);
         await turns.configure(address, { model: { provider: "faux", modelId: "later-choice" } });
         expect((await new SessionLeases(pool, 30_000).claimNext())?.turn).toMatchObject({
-            id: saved.rows[0].id, model: defaultConfiguration.model,
+            id: saved.rows[0].id,
         });
     });
 
@@ -653,7 +653,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             () => { generating = true; return pendingModel; },
             fauxAssistantMessage("Done"),
         ]);
-        const marks = vi.spyOn(SteerHints.prototype, "mark");
+        const marks = vi.spyOn(MailHints.prototype, "mark");
         const errors: unknown[] = [];
         const worker = startSessionWorker({
             pool, models, agent: defaultConfiguration, secret: "test", maxSessions: 1,
@@ -693,7 +693,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
-    it("freezes settings while queued mail remains editable until reserved", async () => {
+    it("freezes the workspace while queued mail remains editable until reserved", async () => {
         const address = target();
         const first = await mailbox.accept(address, input);
         const second = await mailbox.accept(address, { ...input, requestKey: "second" });
@@ -710,8 +710,9 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect((await pool.query("SELECT 1 FROM pi_durable.sessions")).rowCount).toBe(0);
         expect((await pool.query("SELECT 1 FROM pma_platform.turns")).rowCount).toBe(1);
         const lease = (await leases.claimNext())!;
-        expect(lease.turn).toMatchObject({ ...defaultConfiguration, workspace, state: "running" });
-        expect(await mailbox.reserve(address, undefined, lease)).toMatchObject({ id: second.id, mode: "followUp" });
+        expect(lease.turn).toMatchObject({ workspace, state: "running" });
+        expect(await turns.settings(address)).toEqual({ model: { provider: "faux", modelId: "next" } });
+        expect((await mailbox.reserveBatch(address, "idle", lease))[0]).toMatchObject({ id: second.id, mode: "followUp" });
         expect(await mailbox.withdrawUser(address, input.senderId, second.id)).toEqual({ status: "not_pending" });
     });
 
@@ -724,10 +725,10 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect(await turns.finishEmpty(lease, lease.turn.id)).toBe(true);
         const next = await mailbox.accept(address, { ...input, requestKey: "next" });
         expect(await activeTurnId(address.sessionId)).not.toBe(lease.turn.id);
-        await expect(mailbox.reserve(address, undefined, lease)).rejects.toBeInstanceOf(SessionLeaseLost);
+        await expect(mailbox.reserveBatch(address, "idle", lease)).rejects.toBeInstanceOf(SessionLeaseLost);
         const leases = new SessionLeases(pool, 30_000);
         const successor = (await leases.claimNext())!;
-        expect(await mailbox.reserve(address, undefined, successor)).toMatchObject({ id: next.id });
+        expect((await mailbox.reserveBatch(address, "idle", successor))[0]).toMatchObject({ id: next.id });
     });
 
     it("resumes a reserved child message under the same Session Turn before taking root mail", async () => {
@@ -744,7 +745,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const first = await mailbox.accept(childAddress, { ...input, content: "CHILD_MAIL" });
         const leases = new SessionLeases(pool, 30_000);
         const previous = (await leases.claimNext())!;
-        expect(await mailbox.reserve(childAddress, undefined, previous)).toMatchObject({ id: first.id, state: "sending" });
+        expect((await mailbox.reserveBatch(childAddress, "idle", previous))[0]).toMatchObject({ id: first.id, state: "sending" });
         const next = await mailbox.accept(address, { ...input, content: "ROOT_MAIL" });
         expect((await pool.query("SELECT id FROM pma_platform.turns WHERE state IN ('queued','running')")).rows)
             .toEqual([{ id: previous.turn.id }]);
@@ -767,7 +768,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
                 { conversation_id: String(address.conversationId), request_id: JSON.stringify(platformMailRequestId(next.id)) },
             ]);
             const { rows } = await pool.query("SELECT id,state FROM pma_platform.turns ORDER BY created_at");
-            expect(rows).toEqual([{ id: previous.turn.id, state: "completed" }, { id: expect.any(String), state: "completed" }]);
+            expect(rows).toEqual([{ id: previous.turn.id, state: "completed" }]);
         } finally {
             await worker.stop(1_000);
             await scheduler.close();
@@ -788,8 +789,8 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const second = await mailbox.accept(childAddress, { ...input, content: "CHILD" });
         const leases = new SessionLeases(pool, 30_000);
         const a = (await leases.claimNext())!;
-        await mailbox.reserve(address, undefined, a);
-        await mailbox.reserve(childAddress, undefined, a);
+        await mailbox.reserveBatch(address, "idle", a);
+        await mailbox.reserveBatch(childAddress, "idle", a);
         await leases.expire(a);
 
         const scheduler = await startWakeScheduler({ databaseUrl, secret: "test" });
@@ -824,7 +825,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const model = seed.faux.getModel();
         const agent = { model: { provider: model.provider, modelId: model.id } };
         const mail = await mailbox.accept(address, { ...input, content: "QUEUED" });
-        await mailbox.reserve(address);
+        await mailbox.reserveBatch(address, "idle");
         let release!: (answer: AssistantMessage) => void;
         const delayed = new Promise<AssistantMessage>((resolve) => { release = resolve; });
         seed.faux.setResponses([() => delayed]);
@@ -939,11 +940,11 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         models.setProvider(faux.provider);
         faux.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("Answer")));
         const lost = new Error("Lost reservation confirmation");
-        const original = PlatformMailbox.prototype.reserve;
-        const reserve = vi.spyOn(PlatformMailbox.prototype, "reserve").mockImplementationOnce(
+        const original = PlatformMailbox.prototype.reserveBatch;
+        const reserve = vi.spyOn(PlatformMailbox.prototype, "reserveBatch").mockImplementationOnce(
             async function (this: PlatformMailbox, ...args) {
                 const held = await original.apply(this, args);
-                if (held?.id === later.id) throw lost;
+                if (held[0]?.id === later.id) throw lost;
                 return held;
             },
         );
@@ -986,10 +987,10 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             () => { requests++; return lastAnswer; },
         ]);
         let late: Awaited<ReturnType<PlatformMailbox["accept"]>> | undefined;
-        const original = mailbox.reserve.bind(mailbox);
-        const reserve = vi.spyOn(mailbox, "reserve").mockImplementation(async (...args) => {
+        const original = mailbox.reserveBatch.bind(mailbox);
+        const reserve = vi.spyOn(mailbox, "reserveBatch").mockImplementation(async (...args) => {
             const selected = await original(...args);
-            if (args[1] === "yield" && requests === 2 && selected === undefined && !late) {
+            if (args[1] === "yield" && requests === 2 && !selected.length && !late) {
                 late = await mailbox.accept(address, { ...input, requestKey: "late", mode: "followUp" });
             }
             return selected;
@@ -1054,7 +1055,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const first = await mailbox.accept(address, { ...input, mode: "followUp" });
         const leases = new SessionLeases(pool, 30_000);
         const lease = (await leases.claimNext())!;
-        expect(await mailbox.reserve(address, undefined, lease)).toMatchObject({ id: first.id });
+        expect((await mailbox.reserveBatch(address, "idle", lease))[0]).toMatchObject({ id: first.id });
         const harness = await Harness.open(await PostgresStorage.open(pool, address.sessionId, lease), {
             models, registry, settings: { compaction: { reserveTokens: 64, keepRecentTokens: 4, backgroundTokens: 440 } },
         }, context);
@@ -1093,7 +1094,176 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
-    it("keeps follow-up and a steer without tools in the same Turn and applies new settings only to the next Turn", async () => {
+    it("recovers a lost assignment receipt under the original model without creating a second child", async () => {
+        const address = target();
+        const model = (modelId: string) => ({ provider: "faux", modelId });
+        const faux = fauxProvider({ models: [{ id: "one" }, { id: "two" }], tokensPerSecond: 1_000_000 });
+        const models = createModels();
+        models.setProvider(faux.provider);
+        await turns.configure(address, { model: model("one") });
+        const first = await mailbox.accept(address, input);
+        const lost = new Error("Lost agent mail acknowledgement");
+        const original = PlatformMailbox.prototype.accept;
+        const attempts: string[] = [];
+        const accept = vi.spyOn(PlatformMailbox.prototype, "accept").mockImplementation(
+            async function (this: PlatformMailbox, ...args) {
+                const result = await original.apply(this, args);
+                if (args[1].source === "agent") {
+                    attempts.push(result.id);
+                    if (attempts.length === 1) {
+                        await turns.configure(address, { model: model("two") });
+                        throw lost;
+                    }
+                }
+                return result;
+            },
+        );
+        const after: string[] = [];
+        const respond: FauxResponseFactory = ({ messages }, _options, _state, selected) => {
+            after.push(selected.id);
+            return fauxAssistantMessage(messages.some(m => m.role === "toolResult") ? "parent" : "child");
+        };
+        faux.setResponses([
+            fauxAssistantMessage(fauxToolCall("subagent", { context: "fresh", task: "work" }), { stopReason: "toolUse" }),
+            respond, respond, respond,
+        ]);
+        const errors: unknown[] = [];
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", pollMs: 50 });
+        const worker = startSessionWorker({
+            pool, models, agent: { model: model("one") }, secret: "test", maxSessions: 1, leaseMs: 2_000,
+            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: error => errors.push(error),
+        });
+        try {
+            await expect.poll(() => mailbox.status(address, first.id), { timeout: 5_000 }).toMatchObject({ submissionStatus: "done" });
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            expect(errors).toContain(lost);
+            expect(attempts).toEqual([expect.any(String), attempts[0]]);
+            expect(after).toEqual(["one", "one"]);
+            expect((await pool.query("SELECT id FROM pi_durable.conversations")).rowCount).toBe(2);
+            expect((await pool.query("SELECT state FROM pma_platform.user_or_agent_messages WHERE source='agent'")).rows)
+                .toEqual([{ state: "handed_off" }]);
+            expect((await pool.query("SELECT state FROM pma_platform.turns")).rows).toEqual([{ state: "completed" }]);
+        } finally {
+            accept.mockRestore();
+            await worker.stop(1_000);
+            await scheduler.close();
+        }
+    }, 10_000);
+
+    it("migrates desired models and keeps an already queued Turn's workspace", async () => {
+        const address = target();
+        const workspace = { workspaceId: "w", cwd: "/workspace/src", sandboxType: "cube" };
+        await turns.configure(address, { ...defaultConfiguration, workspace });
+        await mailbox.accept(address, input);
+        const id = await activeTurnId(address.sessionId);
+        await pool.query(`
+            ALTER TABLE pma_platform.conversation_settings RENAME COLUMN desired_agent TO desired_model;
+            UPDATE pma_platform.conversation_settings SET desired_model=desired_model->'model';
+            ALTER TABLE pma_platform.turns ADD COLUMN model_snapshot jsonb;
+            UPDATE pma_platform.turns SET model_snapshot='{"provider":"old","modelId":"previous"}';
+        `);
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        expect(await turns.settings(address)).toEqual(defaultConfiguration);
+        expect((await new SessionLeases(pool, 30_000).claimNext())?.turn).toEqual({
+            sessionId: address.sessionId, id, state: "running", workspace,
+        });
+    });
+
+    it.each(["branch", "fresh"])("wakes an idle parent and later reuses its independent %s child", async mode => {
+        const address = target();
+        const workspace = { workspaceId: "w", cwd: "/workspace/w", sandboxType: "cube" };
+        const model = (modelId: string) => ({ provider: "faux", modelId });
+        const faux = fauxProvider({ models: ["one", "two", "three"].map(id => ({ id })), tokensPerSecond: 1_000_000 });
+        const models = createModels();
+        models.setProvider(faux.provider);
+        const gate = () => {
+            let release!: (value: AssistantMessage) => void;
+            return { promise: new Promise<AssistantMessage>(resolve => { release = resolve; }), release };
+        };
+        const child = gate(), finish = gate();
+        const rootRequests: string[] = [];
+        const childRequests: string[] = [];
+        const respond: FauxResponseFactory = ({ messages }, _options, _state, selected) => {
+            const inputs = JSON.stringify(messages.filter(m => m.role === "user"));
+            if (inputs.includes("CHILD_TASK")) {
+                childRequests.push(selected.id);
+                if (inputs.includes("AGAIN")) return fauxAssistantMessage("SECOND_CHILD_FINAL");
+                return childRequests.length === 1 ? child.promise : finish.promise;
+            }
+            rootRequests.push(selected.id);
+            return fauxAssistantMessage(inputs.includes("EXPLICIT") ? "got it" : "assigned");
+        };
+        faux.setResponses([
+            fauxAssistantMessage(fauxToolCall("subagent", {
+                context: mode, name: "helper", task: "CHILD_TASK",
+            }), { stopReason: "toolUse" }), ...Array<FauxResponseFactory>(8).fill(respond),
+        ]);
+        const topic = randomUUID();
+        let offset = 0n;
+        const projection = new PartitionProjection(pool, topic, 0, 0n);
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", kafkaTopic: topic });
+        const errors: unknown[] = [];
+        const worker = startSessionWorker({
+            pool, models, agent: { model: model("one") }, secret: "test", maxSessions: 1, leaseMs: 5_000,
+            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: e => errors.push(e),
+            kafka: {
+                topic, async disconnect() {}, async *readSession() { throw new Error("Unexpected draft"); },
+                async publish(record) {
+                    const current = offset++;
+                    await projection.apply([{ offset: current, record }]);
+                    return { partition: 0, offset: current };
+                },
+            },
+        });
+        try {
+            await turns.configure(address, { model: model("one"), workspace });
+            const root = await mailbox.accept(address, input);
+            await expect.poll(() => childRequests).toEqual(["one"]);
+            await expect.poll(() => mailbox.status(address, root.id)).toMatchObject({ submissionStatus: "done" });
+            const getTurn = async () => (await pool.query("SELECT id,state,lease_id FROM pma_platform.turns")).rows;
+            const running = await getTurn();
+            expect(running).toEqual([{ id: expect.any(String), state: "running", lease_id: expect.any(String) }]);
+            const agents = await pool.query("SELECT conversation_id FROM pma_platform.user_or_agent_messages WHERE source='agent'");
+            const recipient = { ...address, conversationId: Number(agents.rows[0].conversation_id) as typeof ROOT_CONVERSATION_ID };
+            expect(recipient.conversationId).toBeGreaterThan(1);
+            await expect(turns.configure(recipient, { model: model("three"), workspace })).rejects.toThrow("physical Session");
+            await turns.configure(recipient, { model: model("three"), instructions: "Run as helper" });
+            await turns.configure(address, { model: model("two"), thinkingLevel: "low" });
+            child.release(fauxAssistantMessage(fauxToolCall("send_message", {
+                target: "parent", mode: "followUp", message: "EXPLICIT",
+            }), { stopReason: "toolUse" }));
+            await expect.poll(() => rootRequests).toEqual(["one", "two"]);
+            await expect.poll(() => childRequests).toEqual(["one", "one"]);
+            expect(await getTurn()).toEqual(running);
+            expect(worker.stats.claims).toBe(1);
+            finish.release(fauxAssistantMessage("PRIVATE_FINAL"));
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            const again = await mailbox.accept(recipient, { ...input, mode: "followUp", requestKey: "again", content: "AGAIN" });
+            await expect.poll(() => mailbox.status(recipient, again.id)).toMatchObject({ submissionStatus: "done" });
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            expect(worker.stats.warmHarnessHits).toBe(1);
+            expect(rootRequests).toEqual(["one", "two"]);
+            expect(childRequests).toEqual(["one", "one", "three"]);
+            const q = new SessionQueries(pool, address.sessionId);
+            expect((await readConversationDocument(q, recipient.conversationId, "pi.agent"))?.value)
+                .toMatchObject({ model: model("three"), cwd: workspace.cwd, instructions: "Run as helper" });
+            expect((await readConversationDocument(q, recipient.conversationId, "pma.agent"))?.value)
+                .toMatchObject({ name: "helper", parentConversationId: ROOT_CONVERSATION_ID });
+            expect((await readConversationDocument(q, address.conversationId, "pi.agent"))?.value)
+                .toMatchObject({ model: model("two"), thinkingLevel: "low" });
+            expect((await pool.query("SELECT source,state FROM pma_platform.user_or_agent_messages ORDER BY position")).rows)
+                .toEqual(["user","agent","agent","user"].map(source => ({ source, state: "handed_off" })));
+            expect(errors).toEqual([]);
+        } finally {
+            child.release(fauxAssistantMessage("released"));
+            finish.release(fauxAssistantMessage("released"));
+            await worker.stop(1_000);
+            await scheduler.close();
+        }
+    }, 10_000);
+
+    it("applies the model per run and keeps the workspace until the next Turn", async () => {
         const address = target();
         const workspaceA = { workspaceId: "workspace-a", cwd: "/workspace/a", sandboxType: "cube" };
         const workspaceB = { workspaceId: "workspace-b", cwd: "/workspace/b", sandboxType: "boxlite" };
@@ -1132,7 +1302,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             await turns.configure(address, { model: modelB, workspace: workspaceB });
             const followUp = await mailbox.accept(address, { ...input, requestKey: "follow", mode: "followUp" });
             firstAnswer(fauxAssistantMessage("First native run"));
-            await expect.poll(() => seenModels).toEqual([modelA.modelId, modelA.modelId]);
+            await expect.poll(() => seenModels).toEqual([modelA.modelId, modelB.modelId]);
             expect(await cwd()).toBe(workspaceA.cwd);
             const next = await mailbox.accept(address, { ...input, requestKey: "next", mode: "steer" });
             expect(await mailbox.status(address, opening.id)).toMatchObject({ submissionStatus: "done" });
@@ -1140,10 +1310,10 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             expect(await savedTurns()).toEqual([original]);
             followUpAnswer(fauxAssistantMessage("Follow-up done"));
             await expect.poll(() => worker.activeSessions).toBe(0);
-            expect(seenModels).toEqual([modelA.modelId, modelA.modelId, modelA.modelId]);
+            expect(seenModels).toEqual([modelA.modelId, modelB.modelId, modelB.modelId]);
             expect(await savedTurns()).toEqual([{ ...original, state: "completed" }]);
             await mailbox.accept(address, { ...input, requestKey: "later" });
-            await expect.poll(() => seenModels).toEqual([modelA.modelId, modelA.modelId, modelA.modelId, modelB.modelId]);
+            await expect.poll(() => seenModels).toEqual([modelA.modelId, modelB.modelId, modelB.modelId, modelB.modelId]);
             expect(await cwd()).toBe(workspaceB.cwd);
             await expect.poll(async () => (await savedTurns()).map(({ state, workspace_snapshot }) =>
                 [state, workspace_snapshot])).toEqual([

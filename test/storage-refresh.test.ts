@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { LiveDoc, type EntryId, type StorageWrite } from "@earendil-works/pi-durable";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { migratePostgres, SessionLeases } from "../src/index.ts";
+import { listAgents, migratePostgres, SessionLeases } from "../src/index.ts";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
 import { KafkaStorageView } from "../src/kafka-storage-view.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
@@ -44,7 +44,7 @@ describe.skipIf(!connectionString)("Kafka storage refresh", () => {
         const projection = new PartitionProjection(pool, topic, 0, 0n);
         let at = 0;
         await pool.query("INSERT INTO pma_platform.session_fencing (session_id) VALUES ($1)", [sessionId]);
-        await pool.query("INSERT INTO pma_platform.turns (id,session_id,model_snapshot) VALUES (gen_random_uuid(),$1,'{}')", [sessionId]);
+        await pool.query("INSERT INTO pma_platform.turns (id,session_id) VALUES (gen_random_uuid(),$1)", [sessionId]);
         const [lease] = await leases.claimBatch(1, [], sessionId);
         const store = await KafkaSessionStorage.open(pool, writer, lease, controller.signal);
         const opened = await openHarness(store, { subagents: true });
@@ -113,29 +113,28 @@ describe.skipIf(!connectionString)("Kafka storage refresh", () => {
         }
     });
 
-    it("preserves two running child Conversations and the parent's pending wait", async () => {
+    it("preserves two running children after their parent has finished", async () => {
         const { harness, root, faux, store, confirm, flush, close, records } = await setup();
         const release = gate<void>();
         const children = vi.fn(async () => {
             await release.promise;
             return fauxAssistantMessage("child finished");
         });
+        const respond: FauxResponseFactory = ({ messages }) =>
+            messages.some(m => m.role === "toolResult") ? fauxAssistantMessage("both assigned") : children();
         faux.setResponses([
             fauxAssistantMessage(["branch", "fresh"].map(mode =>
                 fauxToolCall("subagent", { task: "report", context: mode })), { stopReason: "toolUse" }),
-            children, children,
-            ({ messages }) => {
-                expect(messages.filter(m => m.role === "toolResult")).toHaveLength(2);
-                return fauxAssistantMessage("both finished");
-            },
+            respond, respond, respond,
         ]);
         try {
             const input = await root.submit({ type: "input", content: "delegate", requestId: "parent" }, context);
             await expect.poll(() => children.mock.calls.length).toBe(2);
+            expect((await input.wait(context)).status).toBe("done");
             const proof = await confirm();
             const at = records.length;
             const before = await harness.inspect(context);
-            expect(before.tasks.length).toBeGreaterThan(2);
+            expect(before.tasks).toHaveLength(2);
             expect(await store.refresh(proof)).toBe(true);
             expect(records).toHaveLength(at);
             expect((await harness.inspect(context)).tasks).toEqual(before.tasks);
@@ -144,7 +143,7 @@ describe.skipIf(!connectionString)("Kafka storage refresh", () => {
             await harness.waitForIdle(context);
             await flush();
             expect(children).toHaveBeenCalledTimes(2);
-            expect((await store.scanConversations({ ownerConversationId: root.id }, 10, undefined, context)).items).toHaveLength(2);
+            expect(await listAgents(store, context)).toHaveLength(2);
             expect((await store.scanSubmissions({ status: "done" }, 10, undefined, context)).items).toHaveLength(3);
             expect((await harness.inspect(context)).tasks).toHaveLength(0);
         } finally {

@@ -4,7 +4,7 @@ import { ROOT_CONVERSATION_ID, type Harness } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-    createPlatformMailDelivery, migratePostgres, PlatformMailbox, PlatformTurns,
+    createPlatformMailDelivery, listAgents, migratePostgres, PlatformMailbox, PlatformTurns,
     SessionLeases, type TurnClaim,
 } from "../src/index.ts";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
@@ -61,7 +61,11 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease,
                 undefined, undefined, undefined, storage.beginReservedDelivery.bind(storage));
             const opened = await openHarness(storage, {
-                subagents, extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
+                subagents, post: async draft => (await mailbox.accept({ sessionId, conversationId: draft.target }, {
+                    source: "agent", senderId: String(draft.sender), requestKey: draft.requestKey,
+                    mode: draft.mode, content: draft.content,
+                }, lease)).id,
+                extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
             });
             harness = opened.harness;
             harness.observeCommits({ advance: delivery.observe, end() {} });
@@ -157,16 +161,21 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         }
     });
 
-    it.each(["branch", "fresh"])("reuses a %s child's settled receipt on parent recovery", async (mode) => {
-        const { initial, start, records, takeover, flush, first, status } = await scenario(true);
+    it.each(["branch", "fresh"])("reuses a %s child and its mail after losing the assignment acknowledgement", async (mode) => {
+        const { sessionId, initial, start, records, takeover, flush, first, status } = await scenario(true);
         initial.faux.setResponses([
             fauxAssistantMessage(fauxToolCall("subagent", { task: "check", context: mode }), { stopReason: "toolUse" }),
-            fauxAssistantMessage("child answer"), fauxAssistantMessage("parent answer"),
+            fauxAssistantMessage("parent answer"),
         ]);
         await start(initial);
         const cut = records.findIndex(({ record }) => record.kind === "commit" && record.writes.some(w =>
-            w.type === "submission" && w.value.conversationId !== ROOT_CONVERSATION_ID && w.value.status === "done"));
+            w.type === "conversation" && w.value.id !== ROOT_CONVERSATION_ID));
         expect(cut).toBeGreaterThan(0);
+        const assignments = async () => (await pool.query(
+            "SELECT id,conversation_id,state FROM pma_platform.user_or_agent_messages WHERE session_id=$1 AND source='agent'", [sessionId],
+        )).rows;
+        const posted = await assignments();
+        expect(posted).toEqual([{ id: expect.any(String), conversation_id: expect.any(String), state: "pending" }]);
         const next = await takeover(cut + 1);
         try {
             const requests: string[] = [];
@@ -175,12 +184,16 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
                 return fauxAssistantMessage("continued");
             }]);
             await start(next);
-            expect(requests).toEqual([expect.stringContaining("child answer")]);
-            const children = await next.storage.scanConversations({ ownerConversationId: ROOT_CONVERSATION_ID }, 2, undefined, context);
-            expect(children.items).toHaveLength(1);
-            const inputs = await next.storage.scanSubmissions({ conversationId: children.items[0].id }, 2, undefined, context);
-            expect(inputs.items).toHaveLength(1);
+            expect(requests).toEqual([expect.stringContaining("Assignment delivered")]);
+            const children = await listAgents(next.storage, context);
+            expect(children).toHaveLength(1);
+            expect(String(children[0].conversationId)).toBe(posted[0].conversation_id);
+            expect(await assignments()).toEqual(posted);
+            next.faux.setResponses([fauxAssistantMessage("child finished")]);
+            await next.delivery.deliverIdle(children[0].conversationId, context);
+            await next.harness.waitForIdle(context);
             await flush();
+            expect(await assignments()).toEqual([{ ...posted[0], state: "handed_off" }]);
             expect((await status(first))?.submissionStatus).toBe("done");
         } finally {
             await next.harness.close(context);
@@ -221,7 +234,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         }
     }, 12_000);
 
-    it("adopts one steer after tools and the oldest remaining mail at yield while PG is behind", async () => {
+    it("adopts all steers after tools and one follow-up at yield while PG is behind", async () => {
         const { initial, start, first, send, status, claims, turn, flush } = await scenario();
         const { harness, faux, delivery } = initial;
         const follow = await send("M2");
@@ -229,23 +242,57 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         const last = await send("M4", "steer");
         const requests: string[][] = [];
         try {
-            faux.setResponses([tool(), ...["two","three","four"].map((answer) => fauxAssistantMessage(answer))]
+            faux.setResponses([tool(), ...["two","three"].map((answer) => fauxAssistantMessage(answer))]
                 .map((value) => ({ messages }) => {
                     requests.push(messages.flatMap((m) => m.role === "user" && typeof m.content === "string" ? [m.content] : []));
                     return value;
                 }));
             await start(initial);
-            for (let i = 0; i < 2; i++) {
-                await delivery.deliverReserved(context);
-                await harness.waitForIdle(context);
-            }
-            expect(requests).toEqual([["M1"], ["M1","M3"], ["M1","M3","M2"], ["M1","M3","M2","M4"]]);
+            await delivery.deliverReserved(context);
+            await harness.waitForIdle(context);
+            expect(requests).toEqual([["M1"], ["M1","M3","M4"], ["M1","M3","M4","M2"]]);
             for (const mail of [first, follow, steer, last]) expect(await status(mail)).toMatchObject({ state: "sending" });
             await flush();
             for (const mail of [first, follow, steer, last]) expect(await status(mail)).toMatchObject({ submissionStatus: "done" });
             expect(await claims()).toEqual([{ id: turn, state: "completed" }]);
         } finally {
             await harness.close(context);
+        }
+    });
+
+    it.each(["before", "after"])("keeps one ordered yield batch across a crash %s its placement", async cut => {
+        const { initial, start, send, status, records, takeover, flush, claims, turn } = await scenario();
+        const batch = [await send("S1", "steer"), await send("F1"), await send("S2", "steer"), await send("S3", "steer")];
+        const remaining = await send("F2");
+        initial.faux.setResponses([fauxAssistantMessage("A0"), fauxAssistantMessage("A1")]);
+        await start(initial);
+        const at = records.length;
+        for (const mail of batch) expect(await status(mail)).toMatchObject({ state: "sending" });
+        expect(await status(remaining)).toMatchObject({ state: "pending" });
+        if (cut === "after") {
+            await initial.delivery.deliverReserved(context);
+            await initial.harness.waitForIdle(context);
+            const placement = records[at].record;
+            expect(placement.kind === "commit" && placement.writes.filter(w => w.type === "submission")).toHaveLength(4);
+        }
+        const next = await takeover(at + Number(cut === "after"));
+        const requests: string[][] = [];
+        try {
+            next.faux.setResponses(["A1", "A2"].map(text => ({ messages }) => {
+                requests.push(messages.flatMap(m => m.role === "user" && typeof m.content === "string" ? [m.content] : []));
+                return fauxAssistantMessage(text);
+            }));
+            await start(next);
+            await next.delivery.deliverReserved(context);
+            await next.harness.waitForIdle(context);
+            expect(requests).toEqual([["M1","S1","F1","S2","S3"], ["M1","S1","F1","S2","S3","F2"]]);
+            await flush();
+            const receipts = await Promise.all([...batch, remaining].map(status));
+            expect(receipts.every(r => r?.submissionStatus === "done")).toBe(true);
+            expect(new Set(receipts.map(r => r?.entryId)).size).toBe(5);
+            expect(await claims()).toEqual([{ id: turn, state: "completed" }]);
+        } finally {
+            await next.harness.close(context);
         }
     });
 
@@ -278,9 +325,10 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         }
     });
 
-    it.each(["reserved", "queued", "placed"])("takes over a %s steer without repeating the tool or input", async (cut) => {
+    it.each(["reserved", "queued", "placed"])("takes over a %s steer batch without repeating the tool or inputs", async (cut) => {
         const { initial, start, send, status, claims, records, turn, takeover, flush, executions } = await scenario();
         const second = await send("M2", "steer");
+        const paired = await send("M2b", "steer");
         initial.faux.setResponses([tool(), fauxAssistantMessage("Done")]);
         await start(initial);
         const queued = records.findIndex(({ record }) => record.kind === "commit" && record.writes.some(
@@ -302,8 +350,9 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             await replacement.delivery.deliverReserved(context);
             await replacement.harness.waitForIdle(context);
             await flush();
-            expect(requests).toEqual([["M1","M2"], ["M1","M2","M3"]]);
+            expect(requests).toEqual([["M1","M2","M2b"], ["M1","M2","M2b","M3"]]);
             expect(executions()).toBe(1);
+            expect((await status(paired))?.submissionStatus).toBe("done");
             expect((await status(second))?.submissionStatus).toBe("done");
             if (receipt?.submissionId) expect((await status(second))?.submissionId).toBe(receipt.submissionId);
             expect((await status(third))?.submissionStatus).toBe("done");

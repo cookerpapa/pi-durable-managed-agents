@@ -29,20 +29,20 @@ The Worker streams text and thinking to Pi and forwards tool calls with the succ
 
 ## Subagents
 
-Install `createSubagentExtension(storage)` on the Harness registry before opening it. The tool takes a task and a context mode.
+The Worker installs `createSubagentExtension(storage, post)` with a lease-bound platform mailbox sender. The tool takes a task, an optional Session-wide name and a context mode.
 
 - `branch` forks the parent Conversation at the cutoff of the model request that produced the call. The tool saves that cutoff in the generation Task's native memo before the tool round starts.
 - `fresh` creates a child with its own empty transcript and the parent's agent configuration.
 
-The child belongs to the invoking Pi tool Task. Its instructions identify the latest user message as its own assignment and the inherited transcript as background. The tool waits for the child's answer and returns its text. Pi can recover the same child and its original submission by the owner Task and request ID. Children that inherit the extension can delegate again.
+Each child is an independent ownerless Pi Conversation in the same Harness. The native `pma.agent` document stores its management parent, name and creating Task ID. Branch ancestry controls visible history independently of that relationship. The tool returns the child ID, name and assignment message ID after mailbox acceptance. The parent can finish immediately. Each agent keeps its own final answers and can delegate again.
 
-The same extension registers `send_message`. It accepts a target Conversation ID in the same Pi Session or `"parent"` for a task-owned child, a message, and either `"steer"` or `"followUp"`. The subagent result includes the child's Conversation ID.
+`send_message` accepts a Conversation ID, an agent name, `"main"` or `"parent"`, plus a message and either `"steer"` or `"followUp"`. An unnamed child gets `agent-<conversation ID>`. Use `listAgents(storage, context)` to list the child identities.
 
 ```json
 {"target":"parent","mode":"steer","message":"The tests passed."}
 ```
 
-`send_message` uses native Pi submission for a task-owned recipient. An idle child can start working, and a busy child can adopt a steer at a tool boundary or a follow-up after the current answer. A Worker routes a message to a platform-managed Conversation through the platform mailbox and returns its message ID. Both paths derive the request ID from the sending Tool Task so retries reuse the original delivery.
+Assignments and replies use the same platform mailbox. The sending Tool Task supplies the stable request key. Replaying a creation or delivery after a lost acknowledgment resolves the same child and mail. Local delivery wakes the owning Worker after the mailbox commit. A previously idle recipient can start while another agent runs in the same Turn.
 
 ## Platform mailbox
 
@@ -67,20 +67,22 @@ const accepted = await mail.accept(target, {
 
 User, Agent, and schedule mail choose `steer` or `followUp`. The choice is stored when the mail arrives.
 
-Admission uses one PostgreSQL function call with synchronous commit. A Session with pending mail can have one queued or running Turn, with its model and Workspace frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for all Conversations. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending mail remains editable until reserved.
+Admission uses one PostgreSQL function call with synchronous commit. A Session with pending mail can have one queued or running Turn, with its shared Workspace, sandbox type and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for all Conversations. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending mail remains editable until reserved.
 
 Each Conversation takes at most one platform message per boundary.
 
-- After a tool batch, `afterTools` uses a local hint to check for a steer. A reserved steer goes through Pi's native Inbox. On recovery a steer already queued there gets its original boundary.
-- Before committing an answer, `onYield` reserves the oldest pending steer or follow-up in mailbox order. Once the answer or failure commits locally and that Conversation's run clears, the Worker submits just that reservation under the same Turn. A late arrival remains pending for a later boundary or the next Turn.
+- At `afterTools`, a local hint lets the Worker skip empty checks. One reservation takes all pending steers. Pi adopts them together from its native Inbox.
+- At `onYield`, one reservation takes all pending steers and the earliest follow-up in mailbox order. Once Pi commits the answer and clears the run, the Worker starts the next run with this batch. Later mail waits for its next boundary or Turn.
 
-The Worker tracks reservations through `harness.observeCommits`. Hooks select pending mail even when PostgreSQL still shows earlier inputs as `sending`. On takeover, the projected prefix and stable request IDs identify which mail still needs delivery. If a failed run left an input queued in an idle Conversation, a Pi transaction places the original submission and starts its generation. Changes to desired Session settings apply to the root at the next Turn admission. A child Conversation uses its own native settings. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
+Each input keeps a separate request ID, Submission and Entry. The Worker tracks reservations through `harness.observeCommits`. A replacement reuses the projected receipts and outstanding reservations. If a failed run left inputs queued, one Pi transaction places those inputs and starts their generation.
+
+Use `PlatformTurns.configure` with the recipient's Conversation ID to set the desired model, thinking level and instructions. Only the root can set the shared Workspace. Each new run applies its Conversation's settings to `pi.agent` in the input commit. A steer during a run and a resumed generation retain the settings already in use. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
 
 Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.
 
 ## Scheduler and Worker
 
-Run one wake scheduler and any number of Worker replicas. A shared notifier merges wake requests for 25 ms per sender process and publishes them on a separate PostgreSQL connection. Close it with `await wake.close()` on API shutdown. A committed queued Turn can wake an available Worker. Steer hints go to the current owner. The scheduler also checks PostgreSQL once a second for reconciliation. The selected Worker changes a Turn from `queued` to `running`. A PostgreSQL trigger creates a fresh lease ID and sets its deadline on that Turn in the same transaction.
+Run one wake scheduler and any number of Worker replicas. A shared notifier merges wake requests for 25 ms per sender process and publishes them on a separate PostgreSQL connection. Close it with `await wake.close()` on API shutdown. A committed queued Turn can wake an available Worker. Hints for both mail modes go to the current owner. The scheduler also checks PostgreSQL once a second for reconciliation. The selected Worker changes a Turn from `queued` to `running`. A PostgreSQL trigger creates a fresh lease ID and sets its deadline on that Turn in the same transaction.
 
 A deferred PostgreSQL trigger keeps the reservation in `sending` while a native input is `queued`. Placement or terminal disposition moves it to `handed_off` in the projection transaction. Only a receipt with an Entry counts as read. Terminal receipts also trigger a Turn settlement check. The deferred triggers settle the Session Turn after all native tasks, including background compaction, and outstanding mail reservations have finished. Ordinary tool completions skip the Turn settlement check. A final assistant Entry is available as soon as it is committed. The same transaction can open a successor for waiting mail. The Turn states are `queued`, `running`, and `completed`. Pi's submission retains its native outcome. The scheduler reacts to the commit notification and also checks for available work periodically.
 
@@ -135,7 +137,7 @@ The model adapter forwards streaming text and thinking and delivers tool calls w
 
 For each partition, PG commits the native rows, draft references, effective writer epoch, and next Kafka offset together with `synchronous_commit=off`. The Projector applies consecutive accepted commits with bulk SQL. Document creation, copying and retirement follow the native storage path at their original positions in the same transaction. After a disconnect or a partition reassignment, the Projector rereads PG's committed position and resumes there. After a PG process crash, PostgreSQL first recovers its data from WAL, then the Projector reapplies any lost asynchronous tail from Kafka. Retain the Kafka prefix required by both partition positions and active drafts. For recovery experiments, disable time and size expiry on the test topic.
 
-Drain the previous deployment, then upgrade the scheduler, Workers, and Projectors together and start the fence publisher. The queue migration builds `platform_turns_queued` and drops `platform_turns_claimable` in one transaction. Allow time for the index build on large Turn tables. The mailbox migration removes the single-reservation index and restores outstanding queued platform submissions to `sending`. It admits a Turn for any of those Sessions that already settled and can run. The scheduler and Workers must agree on the Kafka topic and lease admission rules. If the previous deployment registered a pg_cron job, remove its `pma-turn-lease-expiry:<application database>` job in the cron metadata database under the role that registered it.
+Drain outstanding delegations and previous writers before upgrading the scheduler, Workers and Projectors together. Start the fence publisher. The migration moves `conversation_settings.desired_model` into `desired_agent.model` and drops `turns.model_snapshot`. Existing queued work takes the desired model at run admission. Existing historical tool-owned Conversations retain their original history. Only children created by the new extension get a `pma.agent` identity. The queue migration builds `platform_turns_queued` and drops `platform_turns_claimable` in one transaction. Allow time for the index build on large Turn tables. The mailbox migration removes the single-reservation index and restores outstanding queued platform submissions to `sending`. It admits a Turn for any of those Sessions that already settled and can run. The scheduler and Workers must agree on the Kafka topic and lease admission rules. If the previous deployment registered a pg_cron job, remove its `pma-turn-lease-expiry:<application database>` job in the cron metadata database under the role that registered it.
 
 The Kafka recovery suite uses a disposable PostgreSQL instance and a three-broker Kafka test cluster. Set `PMA_TEST_DATABASE_URL` and `PMA_TEST_KAFKA_BROKERS` and run `npm test -- test/kafka-recovery.test.ts`. The suite tests lease expiration through the fence publisher. For the PG crash case, set `PMA_TEST_RESTART_POSTGRES` to a test-only executable that stops this isolated database in immediate mode and starts it again. The test instance needs a sufficiently delayed asynchronous WAL flush to exercise loss of the acknowledged tail.
 
@@ -165,7 +167,7 @@ PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db npm test
 
 Use a disposable database for testing. The suite creates the `pi_durable` and `pma_platform` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, frozen configuration across follow-ups, lease races and takeover with separate Worker processes.
 
-The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the child's answer reaches the parent as a tool result. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
+The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the parent sees only the assignment acknowledgment. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
 
 ```sh
 PMA_PROXY_BASE_URL=http://127.0.0.1:8317/v1 \

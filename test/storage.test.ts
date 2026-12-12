@@ -44,8 +44,8 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
         await pool.query(`
             WITH f AS (INSERT INTO pma_platform.session_fencing (session_id) VALUES ($1)),
                  s AS (INSERT INTO pi_durable.sessions (session_id) VALUES ($1))
-            INSERT INTO pma_platform.turns (id,session_id,state,model_snapshot,lease_id,lease_until)
-            VALUES (gen_random_uuid(),$1,'running','{}',$2,clock_timestamp()+interval '5 minutes')
+            INSERT INTO pma_platform.turns (id,session_id,state,lease_id,lease_until)
+            VALUES (gen_random_uuid(),$1,'running',$2,clock_timestamp()+interval '5 minutes')
         `, [sessionId, leaseId]);
         const lease = { sessionId, leaseId, epoch: "1" };
         const writer = { topic: randomUUID(), publish, async disconnect() {}, async *readSession() {} };
@@ -435,8 +435,8 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
             const leaseId = randomUUID();
             await pool.query("UPDATE pma_platform.session_fencing SET epoch=1 WHERE session_id=$1", [sessionId]);
             await pool.query(`
-                INSERT INTO pma_platform.turns (id,session_id,model_snapshot,state,lease_id,lease_until)
-                VALUES (gen_random_uuid(),$1,'{}','running',$2,clock_timestamp()+interval '30 seconds')
+                INSERT INTO pma_platform.turns (id,session_id,state,lease_id,lease_until)
+                VALUES (gen_random_uuid(),$1,'running',$2,clock_timestamp()+interval '30 seconds')
             `, [sessionId, leaseId]);
             await expect(commitWrites(first, [delta], context)).rejects.toBeInstanceOf(SessionLeaseLost);
 

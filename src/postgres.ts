@@ -82,10 +82,12 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            base: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.turns') IS NOT NULL AS base,
+                EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('pma_platform.turns')
+                       AND attname='model_snapshot' AND NOT attisdropped) AS turn_model,
                 to_regclass('pma_platform.platform_turns_queued') IS NOT NULL
                     AND to_regclass('pma_platform.platform_turns_claimable') IS NULL AS queue_index,
                 to_regclass('pma_platform.platform_messages_one_sending') IS NOT NULL AS single_reservation,
@@ -134,10 +136,14 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         else if (!schema.kafka_drafts) await client.query("ALTER TABLE pi_durable.documents ADD COLUMN kafka_draft_start jsonb");
         if (!schema.sleeping || !schema.document_delta || !schema.projection || schema.legacy_projection_state) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
         if (!schema.turn_recovery) await client.query(await readFile(new URL("./turn-recovery.sql", import.meta.url), "utf8"));
-        if (!schema.session_turns) {
-            for (const file of ["session-turns.sql", "turn-admission.sql"]) {
-                await client.query(await readFile(new URL("./" + file, import.meta.url), "utf8"));
-            }
+        if (schema.turn_model) await client.query(`
+            ALTER TABLE pma_platform.conversation_settings RENAME COLUMN desired_model TO desired_agent;
+            UPDATE pma_platform.conversation_settings SET desired_agent=jsonb_build_object('model',desired_agent);
+            ALTER TABLE pma_platform.turns DROP COLUMN model_snapshot;
+        `);
+        if (!schema.session_turns) await client.query(await readFile(new URL("./session-turns.sql", import.meta.url), "utf8"));
+        if (!schema.session_turns || schema.turn_model) {
+            await client.query(await readFile(new URL("./turn-admission.sql", import.meta.url), "utf8"));
         }
         if (!schema.turn_leases) await client.query(await readFile(new URL("./turn-leases.sql", import.meta.url), "utf8"));
         if (!schema.queue_index) await client.query(`

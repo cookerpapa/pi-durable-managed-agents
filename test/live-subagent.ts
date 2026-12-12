@@ -6,7 +6,7 @@ import { createModels, hasApi } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
-import { createSubagentExtension, migratePostgres, PostgresStorage } from "../src/index.ts";
+import { createPlatformMailDelivery, createSubagentExtension, listAgents, migratePostgres, PlatformMailbox, PostgresStorage } from "../src/index.ts";
 
 function required(name: string): string {
     const value = process.env[name];
@@ -46,10 +46,20 @@ try {
     await migratePostgres(pool);
     for (const mode of ["branch", "fresh"] as const) {
         requests = 0;
-        const storage = await PostgresStorage.open(pool, randomUUID());
+        const sessionId = randomUUID();
+        const storage = await PostgresStorage.open(pool, sessionId);
         const registry = createRegistry();
-        registry.install(createSubagentExtension(storage));
-        const harness = await Harness.open(storage, {
+        const mailbox = new PlatformMailbox(pool);
+        let harness: Harness;
+        const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness);
+        registry.install(delivery.extension);
+        registry.install(createSubagentExtension(storage, async draft => (await mailbox.accept({
+            sessionId, conversationId: draft.target,
+        }, {
+            source: "agent", senderId: String(draft.sender), mode: draft.mode,
+            requestKey: draft.requestKey, content: draft.content,
+        })).id));
+        harness = await Harness.open(storage, {
             models,
             registry,
             settings: { compaction: { enabled: false }, retry: { enabled: false } },
@@ -71,10 +81,14 @@ try {
             }, context);
             const settled = await input.wait(context);
             assert.equal(settled.status, "done",
-                "The parent must finish using the delegated result" + (settled.reason ? " (" + settled.reason + ")" : ""));
-            const children = (await storage.scanConversations({ ownerConversationId: root.id }, 3, undefined, context)).items;
+                "The parent must acknowledge delegation" + (settled.reason ? " (" + settled.reason + ")" : ""));
+            const children = await listAgents(storage, context);
             assert.equal(children.length, 1, "Exactly one delegate should be created");
-            const child = children[0];
+            const child = await storage.conversation(children[0].conversationId, context);
+            assert.ok(child);
+            harness.observeCommits({ advance: delivery.observe, end() {} });
+            await delivery.deliverIdle(child.id, context);
+            await harness.waitForIdle(context);
             assert.equal(child.parent?.conversationId, mode === "branch" ? root.id : undefined);
             const submissions = (await storage.scanSubmissions({ conversationId: child.id }, 3, undefined, context)).items;
             const adopted = submissions[0];
@@ -88,8 +102,8 @@ try {
             assert.equal(answer.includes(marker), mode === "branch", "Fresh history exposed the parent's marker");
             const history = await root.entries({}, 50, undefined, context);
             const toolResult = history.items.find((entry) => entry.kind === "pi.tool-result");
-            assert.ok(JSON.stringify(toolResult).includes(mode === "branch" ? marker : "ABSENT"),
-                "The child answer did not reach the parent's tool result");
+            assert.ok(JSON.stringify(toolResult).includes("Assignment delivered"));
+            assert.ok(!JSON.stringify(toolResult).includes(mode === "branch" ? marker : "ABSENT"));
             console.log(mode + " passed through CLIProxyAPI with model " + modelId);
         } finally {
             await harness.close(context);

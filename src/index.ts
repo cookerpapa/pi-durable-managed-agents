@@ -1,3 +1,5 @@
+export { AgentIdentityDoc, listAgents } from "./agent-identity.ts";
+export type { PlatformSend } from "./send-message.ts";
 export { migratePostgres } from "./postgres.ts";
 export { PostgresStorage } from "./storage.ts";
 export { createSubagentExtension } from "./subagent.ts";
@@ -5,7 +7,7 @@ export { createUserMailbox, type UserMailMode } from "./user-mailbox.ts";
 export { PlatformMailbox, platformMailRequestId, type MailTarget, type MailDraft } from "./platform-mailbox.ts";
 export { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
 export { PlatformTurns } from "./platform-turns.ts";
-export type { PlatformTurn, TurnConfiguration, WorkspaceChoice } from "./turn-record.ts";
+export type { PlatformTurn, AgentSettings, TurnConfiguration, WorkspaceChoice } from "./turn-record.ts";
 export { SessionLeases, SessionLeaseLost, type SessionLease, type TurnClaim } from "./session-leases.ts";
 export { SessionWakeNotifier } from "./session-wake-notifier.ts";
 export { startWakeScheduler } from "./wake-scheduler.ts";

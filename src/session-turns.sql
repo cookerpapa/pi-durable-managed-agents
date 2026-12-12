@@ -1,6 +1,6 @@
 -- Existing Sessions configured only through a child keep a platform admission configuration.
-INSERT INTO pma_platform.conversation_settings (session_id, conversation_id, desired_model, desired_workspace)
-SELECT DISTINCT ON (session_id) session_id, 1, desired_model, desired_workspace
+INSERT INTO pma_platform.conversation_settings (session_id, conversation_id, desired_agent, desired_workspace)
+SELECT DISTINCT ON (session_id) session_id, 1, desired_agent, desired_workspace
 FROM pma_platform.conversation_settings ORDER BY session_id, conversation_id
 ON CONFLICT (session_id, conversation_id) DO NOTHING;
 

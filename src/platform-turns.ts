@@ -1,10 +1,10 @@
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
-import { type MailTarget } from "./platform-mailbox.ts";
+import type { MailTarget } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
 import { assertSessionWrite, claimableTurns, lockSessionFencing, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
-import { turnFromRow, type TurnConfiguration, type TurnRow } from "./turn-record.ts";
+import { turnFromRow, type AgentSettings, type TurnConfiguration, type TurnRow } from "./turn-record.ts";
 
 export class PlatformTurns {
     private readonly pool: Pool;
@@ -16,17 +16,23 @@ export class PlatformTurns {
     }
 
     async configure(target: MailTarget, desired: TurnConfiguration): Promise<void> {
-        if (target.conversationId !== ROOT_CONVERSATION_ID) throw new Error("Platform configuration belongs to the root Pi Session");
+        const root = target.conversationId === ROOT_CONVERSATION_ID;
+        if (!root && desired.workspace !== undefined) throw new Error("Workspace settings belong to the physical Session");
         if (!desired.model.provider?.trim() || !desired.model.modelId?.trim()) throw new Error("A model choice is required");
         const opened = await inTransaction(this.pool, "write", async (client) => {
             await lockSessionFencing(client, target.sessionId, 1);
+            if (!root && !(await client.query(
+                "SELECT 1 FROM pi_durable.conversations WHERE session_id=$1 AND id=$2", [target.sessionId, target.conversationId],
+            )).rowCount) throw new Error("Unknown Conversation");
+            const { model, instructions, thinkingLevel, workspace } = desired;
             await client.query(`
-                INSERT INTO pma_platform.conversation_settings (session_id,conversation_id,desired_model,desired_workspace)
+                INSERT INTO pma_platform.conversation_settings AS c (session_id,conversation_id,desired_agent,desired_workspace)
                 VALUES ($1,$2,$3::jsonb,$4::jsonb)
                 ON CONFLICT (session_id,conversation_id) DO UPDATE
-                SET desired_model=excluded.desired_model,desired_workspace=excluded.desired_workspace
-            `, [target.sessionId, target.conversationId, JSON.stringify(desired.model),
-                desired.workspace == null ? null : JSON.stringify(desired.workspace)]);
+                SET desired_agent=c.desired_agent || excluded.desired_agent,
+                    desired_workspace=CASE WHEN $5 THEN excluded.desired_workspace ELSE c.desired_workspace END
+            `, [target.sessionId, target.conversationId, JSON.stringify({ model, instructions, thinkingLevel }),
+                workspace == null ? null : JSON.stringify(workspace), workspace !== undefined]);
             const { rows: [result] } = await client.query<{ id: string | null }>(
                 "SELECT pma_platform.open_next_turn($1) AS id", [target.sessionId],
             );
@@ -35,11 +41,12 @@ export class PlatformTurns {
         if (opened) this.wake?.markDirty();
     }
 
-    async manages(target: MailTarget): Promise<boolean> {
-        const result = await this.pool.query(`
-            SELECT 1 FROM pma_platform.conversation_settings WHERE session_id=$1 AND conversation_id=$2
-        `, [target.sessionId, target.conversationId]);
-        return result.rowCount === 1;
+    async settings(target: MailTarget): Promise<AgentSettings | undefined> {
+        const result = await this.pool.query<{ desired_agent: AgentSettings }>(
+            "SELECT desired_agent FROM pma_platform.conversation_settings WHERE session_id=$1 AND conversation_id=$2",
+            [target.sessionId, target.conversationId],
+        );
+        return result.rows[0]?.desired_agent;
     }
 
     finishEmpty(lease: SessionLease, turnId: string) {

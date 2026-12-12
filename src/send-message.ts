@@ -1,22 +1,21 @@
-import { defineTool, type ConversationId, type Storage, type ToolExecutionResult } from "@earendil-works/pi-durable";
+import { defineTool, ROOT_CONVERSATION_ID, type ConversationId, type Storage, type ToolExecutionResult } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
+import { AgentIdentityDoc, listAgents } from "./agent-identity.ts";
 import type { UserMailMode } from "./user-mailbox.ts";
 
 export type PlatformSend = (draft: {
     target: ConversationId; sender: ConversationId; requestKey: string; mode: UserMailMode; content: string;
-}) => Promise<string | undefined>;
+}) => Promise<string>;
 
-export function createSendMessageTool(storage: Storage, sendPlatform?: PlatformSend) {
+export function createSendMessageTool(storage: Storage, post: PlatformSend) {
     return defineTool({
         name: "send_message",
-        description: "Send a durable message to another agent in this Pi Session. Returns when the target has accepted it.",
+        description: "Send mail to an agent in this Session. Returns on delivery to the mailbox.",
         parameters: Type.Object({
-            target: Type.Union([
-                Type.Literal("parent"),
-                Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
-            ], { description: "Use the target Conversation ID, or parent for your owning agent." }),
+            target: Type.Union([Type.String({ minLength: 1 }), Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })],
+                { description: "Conversation ID, agent name, main or parent." }),
             mode: Type.Union([Type.Literal("steer"), Type.Literal("followUp")], {
-                description: "A busy recipient adopts steer at a tool boundary and followUp after its current answer.",
+                description: "A busy recipient adopts steers at a tool boundary and a follow-up after its answer.",
             }),
             message: Type.String({ minLength: 1 }),
         }),
@@ -24,39 +23,19 @@ export function createSendMessageTool(storage: Storage, sendPlatform?: PlatformS
         async execute(args, api, context): Promise<ToolExecutionResult> {
             const message = args.message.trim();
             if (!message) throw new Error("A message needs text");
-
-            let targetId: ConversationId;
-            if (args.target === "parent") {
-                const sender = await storage.conversation(api.conversationId, context);
-                if (!sender?.owner) throw new Error("This conversation has no owning agent");
-                targetId = sender.owner.conversationId;
-            } else {
-                targetId = args.target as ConversationId;
-            }
-            const target = await api.conversation(targetId, context);
-            if (!target) throw new Error("The target conversation does not exist in this Pi Session");
-
-            const content = "Message from agent conversation " + api.conversationId + "\n\n" + message;
-            const requestKey = "send_message:" + api.taskId;
-            const messageId = await sendPlatform?.({ target: targetId, sender: api.conversationId, mode: args.mode, content, requestKey });
-            if (messageId) return {
-                output: [{ type: "text", text: "Message delivered to conversation " + targetId + "." }],
-                details: { conversationId: targetId, messageId },
-            };
-            // submit() waits for durable admission, including when the receiver is busy.
-            // Waiting for placement here could deadlock a child whose parent awaits its result.
-            const submission = await target.submit({
-                type: "input",
-                content,
-                whenBusy: args.mode,
-                requestId: requestKey,
-            }, context);
+            const target = args.target;
+            const id = typeof target === "number" ? target as ConversationId
+                : target === "main" ? ROOT_CONVERSATION_ID
+                : target === "parent" ? (await api.snapshot(AgentIdentityDoc, api.conversationId, context))?.parentConversationId
+                : (await listAgents(storage, context)).find(agent => agent.name === target)?.conversationId;
+            if (!id || !await api.conversation(id, context)) throw new Error("Unknown agent in this Session");
+            const messageId = await post({
+                target: id, sender: api.conversationId, requestKey: "send_message:" + api.taskId, mode: args.mode,
+                content: "Message from agent conversation " + api.conversationId + "\n\n" + message,
+            });
             return {
-                output: [{
-                    type: "text",
-                    text: "Message accepted by conversation " + targetId + " as submission " + submission.id + ".",
-                }],
-                details: { conversationId: targetId, submissionId: submission.id },
+                output: [{ type: "text", text: "Message delivered to conversation " + id + "." }],
+                details: { conversationId: id, messageId },
             };
         },
     });

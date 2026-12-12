@@ -1,46 +1,65 @@
 import type { Context } from "@earendil-works/chord/context";
 import {
-    ConversationBusy,
-    defineExtension,
-    GenerationTask,
-    hook,
-    InboxDoc,
-    LiveDoc,
-    UserEntry,
-    type CommitPublication,
-    type Conversation,
-    type ConversationId,
-    type Harness,
+    configure, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, UserEntry,
+    type AgentChange, type CommitPublication, type Conversation, type ConversationId, type Harness, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import { platformMailRequestId, type MailDraft, type PlatformMailbox } from "./platform-mailbox.ts";
 import type { SessionLease } from "./session-leases.ts";
-import type { SteerHints } from "./steer-hints.ts";
+import type { MailHints } from "./mail-hints.ts";
 
 type Reservation = { id: string } & Pick<MailDraft, "mode" | "content">;
+type Selected = Reservation & { requestId: string };
 
-// A failed generation can leave a queued input with no run to place it.
-// Re-submitting its request ID would only return the same queued receipt.
-async function resumeQueued(conversation: Conversation, requestId: string, context: Context) {
-    const id = conversation.id;
-    return conversation.commit(async (tx) => {
-        const receipt = await tx.submissionByRequest(id, requestId);
-        if (receipt?.status !== "queued" || receipt.type !== "input") return;
-        const live = await tx.doc(LiveDoc, id);
-        if (live.run) return;
-        const inbox = await tx.doc(InboxDoc, id);
-        const index = inbox.items.findIndex((item) => item.id === receipt.id);
-        const item = inbox.items[index];
-        if (!item || item.mode === "write") throw new Error("Missing queued platform input");
+async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[], steer: boolean, change?: AgentChange) {
+    const id = recipient.id;
+    const live = await tx.doc(LiveDoc, id);
+    if (steer !== (live.run !== undefined)) return;
+    const inbox = await tx.doc(InboxDoc, id);
+    if (change) await configure(tx, id, change);
+    if (selected.length === 1 && !inbox.items.length) {
+        const { content, requestId } = selected[0];
+        return recipient.admit(tx, { type: "input", content, requestId, whenBusy: steer ? "steer" : "reject" });
+    }
+
+    // Pi allows one admit per transaction. Stage the whole selection with its public Tx primitives.
+    const receipts = [];
+    for (const mail of selected) receipts.push(await tx.submissionByRequest(id, mail.requestId));
+    const now = Date.now();
+    const inputs: SubmissionId[] = [];
+    let first;
+    for (const [index, mail] of selected.entries()) {
+        const existing = receipts[index];
+        if (existing && (existing.status !== "queued" || existing.type !== "input")) continue;
+        const { requestId, content } = mail;
+        if (steer) {
+            if (existing) continue;
+            const receipt = await tx.createSubmission({ type: "input", conversationId: id, requestId, status: "queued" });
+            inbox.items.push({ id: receipt.id, mode: "steer", content });
+            continue;
+        }
         const entry = await tx.appendEntry(UserEntry, id, {
-            model: [{ role: "user", content: item.content, timestamp: Date.now() }],
+            model: [{ role: "user", content, timestamp: now }],
         });
-        tx.placeSubmission(receipt.id, entry.id);
-        inbox.items.splice(index, 1);
+        first ??= entry.id;
+        if (existing) {
+            const at = inbox.items.findIndex(item => item.id === existing.id && item.mode !== "write");
+            if (at < 0) throw new Error("Missing queued platform input");
+            inbox.items.splice(at, 1);
+            tx.placeSubmission(existing.id, entry.id);
+            inputs.push(existing.id);
+        } else {
+            const receipt = await tx.createSubmission({
+                type: "input", conversationId: id, requestId, status: "placed", entry: entry.id,
+            });
+            inputs.push(receipt.id);
+        }
+    }
+    if (inputs.length) {
         const taskId = await tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId: id });
-        live.run = { taskId, inputs: [receipt.id], first: entry.id, turns: 0 };
+        live.run = { taskId, inputs, first, turns: 0 };
         delete live.runFailure;
-        return receipt.id;
-    }, context);
+    }
+    return inputs[0];
 }
 
 export function createPlatformMailDelivery(
@@ -48,10 +67,11 @@ export function createPlatformMailDelivery(
     sessionId: string,
     getHarness: () => Harness,
     lease?: SessionLease,
-    steerHints?: SteerHints,
+    hints?: MailHints,
     signal?: AbortSignal,
-    onReservationError?: (error: unknown) => void,
+    onDeliveryError?: (error: unknown) => void,
     beginDelivery?: (lease: SessionLease, id: ConversationId, requestId: string) => () => void,
+    settings?: (id: ConversationId) => Promise<AgentChange>,
 ) {
     const reserved = new Map<ConversationId, Reservation[]>();
 
@@ -63,90 +83,92 @@ export function createPlatformMailDelivery(
 
     function observe({ changes }: CommitPublication) {
         for (const change of changes) {
+            if (change.type === "task" && change.value.kind === "pi.generation" && change.value.state.status === "terminal") {
+                hints?.recheck(change.value.conversationId);
+            }
             if (change.type !== "submission" || change.value.status === "queued") continue;
             const { conversationId, requestId } = change.value;
             const queue = reserved.get(conversationId);
             if (!queue) continue;
-            const index = queue.findIndex((mail) => platformMailRequestId(mail.id) === requestId);
+            const index = queue.findIndex(mail => platformMailRequestId(mail.id) === requestId);
             if (index >= 0) queue.splice(index, 1);
             if (!queue.length) reserved.delete(conversationId);
         }
     }
 
-    async function submit(id: ConversationId, mail: Reservation, context: Context, steer = false) {
+    async function reserve(id: ConversationId, boundary: "steer" | "yield" | "idle") {
+        signal?.throwIfAborted();
+        const batch = await mailbox.reserveBatch({ sessionId, conversationId: id }, boundary, lease).catch(error => {
+            onDeliveryError?.(error);
+            throw error;
+        });
+        for (const mail of batch) remember(id, mail);
+        return batch;
+    }
+
+    async function submit(id: ConversationId, batch: readonly Reservation[], context: Context, steer = false) {
+        if (!batch.length) return;
         signal?.throwIfAborted();
         const harness = getHarness();
-        const conversation = await harness.conversation(id, context);
-        if (!conversation) throw new Error("The target Pi Conversation is not open");
-        const requestId = platformMailRequestId(mail.id);
         if (!steer && (await harness.snapshot(LiveDoc, id, context))?.run) return;
-        // Projection retires a reservation in the same transaction as adoption.
-        const endDelivery = lease && beginDelivery?.(lease, id, requestId);
+        const recipient = await harness.conversation(id, context);
+        if (!recipient) throw new Error("Missing recipient Conversation");
+        const selected = batch.map(mail => ({ ...mail, requestId: platformMailRequestId(mail.id) }));
+        const change = steer ? undefined : await settings?.(id);
+        const end: (() => void)[] = [];
         try {
-            if (!steer && (await harness.snapshot(InboxDoc, id, context))?.items.length) {
-                const resumed = await resumeQueued(conversation, requestId, context);
-                if (resumed !== undefined) return resumed;
-            }
             signal?.throwIfAborted();
-            const submission = await conversation.submit({
-                type: "input", content: mail.content, whenBusy: steer ? "steer" : "reject", requestId,
-            }, context);
-            return submission.id;
-        } catch (error) {
-            if (!steer && error instanceof ConversationBusy) return;
-            throw error;
+            if (lease && beginDelivery) for (const mail of selected) end.push(beginDelivery(lease, id, mail.requestId));
+            return await recipient.commit(tx => admitBatch(tx, recipient, selected, steer, change), context);
         } finally {
-            endDelivery?.();
+            for (const finish of end) finish();
         }
     }
 
-    async function reserve(id: ConversationId, boundary?: "steer" | "yield") {
-        signal?.throwIfAborted();
-        const mail = await mailbox.reserve({ sessionId, conversationId: id }, boundary, lease).catch((error) => {
-            // A lost COMMIT response can leave a reservation only the next owner knows about.
-            onReservationError?.(error);
-            throw error;
-        });
-        if (mail) remember(id, mail);
-        return mail;
+    async function deliverIdle(id: ConversationId, context: Context) {
+        if ((await getHarness().snapshot(LiveDoc, id, context))?.run) return;
+        return submit(id, reserved.get(id) ?? await reserve(id, "idle"), context);
     }
 
     async function deliverReserved(context: Context) {
-        for (const [id, queue] of reserved) await submit(id, queue[0], context);
+        for (const [id, queue] of [...reserved]) await submit(id, queue, context);
     }
 
     return {
-        observe,
-        deliverReserved,
+        observe, deliverIdle, deliverReserved,
+        async deliverNotified(context: Context) {
+            if (!hints) return;
+            for (const id of hints.takeIdleChecks()) {
+                const h = getHarness();
+                if (reserved.has(id) || (await h.snapshot(LiveDoc, id, context))?.run) continue;
+                if (!(await h.inspect(context)).tasks.length) return;
+                await submit(id, await reserve(id, "idle"), context);
+            }
+        },
         extension: defineExtension({
             name: "platform-mail",
             hooks: [hook(GenerationTask, {
                 async afterTools(_assistant, _results, api, context): Promise<undefined> {
                     const id = api.conversationId;
-                    const existing = reserved.get(id)?.[0];
-                    const hint = steerHints?.get(id);
-                    if (existing && existing.mode !== "steer") return;
-                    if (!existing && steerHints && !hint) return;
-                    const inbox = await api.snapshot(InboxDoc, id, context);
-                    if (inbox?.items.some((item) => item.mode === "steer")) return;
-                    if (existing) {
-                        await submit(id, existing, context, true);
-                        return;
-                    }
-                    const mail = await reserve(id, "steer");
-                    if (mail) await submit(id, mail, context, true);
-                    if (hint && !mail?.hasMore) steerHints?.clear(id, hint);
+                    const hint = hints?.get(id);
+                    const held = reserved.get(id);
+                    if (!held && hints && !hint) return;
+                    const batch = held ? held.filter(m => m.mode === "steer") : await reserve(id, "steer");
+                    await submit(id, batch, context, true).catch(error => {
+                        onDeliveryError?.(error);
+                        throw error;
+                    });
+                    if (hint) hints?.clear(id, hint);
                 },
-                async onYield(_answer, api) {
-                    if (!reserved.has(api.conversationId)) await reserve(api.conversationId, "yield");
-                    return undefined;
+                async onYield(_answer, api): Promise<undefined> {
+                    const id = api.conversationId;
+                    if (reserved.has(id)) return;
+                    const hint = hints?.get(id);
+                    await reserve(id, "yield");
+                    if (hint) hints?.clear(id, hint);
                 },
             })],
         }),
-        async deliverIdle(id: ConversationId, context: Context) {
-            const mail = reserved.get(id)?.[0] ?? await reserve(id);
-            if (mail) return submit(id, mail, context);
-        },
         async start(context: Context, busy: boolean, prepare?: () => Promise<void>) {
             signal?.throwIfAborted();
             const initial = await mailbox.reserveSession(sessionId, lease, busy);

@@ -1,5 +1,6 @@
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { hook, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type LiveState } from "@earendil-works/pi-durable";
+import { listAgents } from "../../src/index.ts";
 import { Pool } from "pg";
 import { context, openHarness, openTarget, type Target } from "./harness.ts";
 
@@ -16,7 +17,6 @@ const { harness, root, faux } = await openHarness(store, {
             if (call.name !== "send_message" || result.isError) return;
             const queued = await store.scanSubmissions({
                 conversationId: ROOT_CONVERSATION_ID,
-                status: "queued",
             }, 5, undefined, context);
             const received = queued.items.find((submission) => submission.requestId?.startsWith("send_message:"));
             if (!received) throw new Error("The send receipt must follow durable admission");
@@ -32,33 +32,32 @@ const { harness, root, faux } = await openHarness(store, {
 });
 
 if (mode === "send_message") {
+    const respond: FauxResponseFactory = ({ messages }) => {
+        if (JSON.stringify(messages).includes("Begin the crash test")) return new Promise<never>(() => {});
+        return fauxAssistantMessage(fauxToolCall("send_message", {
+            target: "parent", mode: "steer", message: "MESSAGE_SURVIVES_CRASH",
+        }), { stopReason: "toolUse" });
+    };
     faux.setResponses([
         fauxAssistantMessage(fauxToolCall("subagent", {
-            task: "Send your parent an update",
-            context: "fresh",
-        }), { stopReason: "toolUse" }),
-        fauxAssistantMessage(fauxToolCall("send_message", {
-            target: "parent",
-            mode: "steer",
-            message: "MESSAGE_SURVIVES_CRASH",
-        }), { stopReason: "toolUse" }),
+            task: "Send your parent an update", context: "fresh",
+        }), { stopReason: "toolUse" }), respond, respond,
     ]);
 } else if (mode === "subagent") {
+    const respond: FauxResponseFactory = async ({ messages }) => {
+        if (messages.some(m => m.role === "toolResult")) return fauxAssistantMessage("DELEGATED");
+        const childId = (await listAgents(store, context))[0]?.conversationId;
+        if (childId === undefined) throw new Error("Branch did not create a child");
+        const inputs = await store.scanSubmissions({ conversationId: childId, status: "placed" }, 2, undefined, context);
+        const submissionId = inputs.items[0]?.id;
+        if (submissionId === undefined) throw new Error("Subagent did not adopt the task");
+        process.send?.({ childId, submissionId });
+        return new Promise<never>(() => {});
+    };
     faux.setResponses([
         fauxAssistantMessage(fauxToolCall("subagent", {
-            task: "Resume this child task",
-            context: "branch",
-        }), { stopReason: "toolUse" }),
-        async () => {
-            const children = await store.scanConversations({ ownerConversationId: root.id }, 2, undefined, context);
-            const childId = children.items[0]?.id;
-            if (childId === undefined) throw new Error("Branch did not create a child");
-            const inputs = await store.scanSubmissions({ conversationId: childId, status: "placed" }, 2, undefined, context);
-            const submissionId = inputs.items[0]?.id;
-            if (submissionId === undefined) throw new Error("Subagent did not adopt the task");
-            process.send?.({ childId, submissionId });
-            return new Promise<never>(() => {});
-        },
+            task: "Resume this child task", context: "branch",
+        }), { stopReason: "toolUse" }), respond, respond,
     ]);
 } else {
     faux.setResponses(mode === "partial"

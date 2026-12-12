@@ -107,7 +107,7 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
             }
             const hint = once(current, "message");
             await pool.query("SELECT pg_notify('pma_turn_ready',$1)", [JSON.stringify([[id, 1]])]);
-            expect(String((await hint)[0])).toBe("steer:" + id + ":7:1");
+            expect(String((await hint)[0])).toBe("mail:" + id + ":7:1");
             await closed;
             await expect.poll(() => scheduler.waitingWorkers).toBe(0);
             expect(current.readyState).toBe(WebSocket.OPEN);

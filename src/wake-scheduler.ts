@@ -6,7 +6,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { HISTORY_TTL_MS } from "./entry-history-cache.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH } from "./session-leases.ts";
-import { SESSION_WAKE_CHANNEL, STEER_REFRESH_FRAME } from "./session-wake-notifier.ts";
+import { SESSION_WAKE_CHANNEL, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
 
 const sessionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const pollPageSize = 128;
@@ -98,11 +98,11 @@ export async function startWakeScheduler(options: {
         socket.send(frame, (error) => { if (error) socket.terminate(); });
     }
 
-    function routeSteers(payload?: string): void {
-        if (payload === STEER_REFRESH_FRAME) {
+    function routeMail(payload?: string): void {
+        if (payload === MAIL_REFRESH_FRAME) {
             const sockets = new Set([...owners.values()].flatMap((owner) => [...owner.sockets]));
             for (const socket of sockets) {
-                if (socket.readyState === WebSocket.OPEN) send(socket, STEER_REFRESH_FRAME);
+                if (socket.readyState === WebSocket.OPEN) send(socket, MAIL_REFRESH_FRAME);
             }
             return;
         }
@@ -118,7 +118,7 @@ export async function startWakeScheduler(options: {
             const owner = owners.get(id);
             if (!owner) continue;
             for (const socket of owner.sockets) {
-                if (socket.readyState === WebSocket.OPEN) send(socket, "steer:" + id + ":" + owner.epoch + ":" + conversationId);
+                if (socket.readyState === WebSocket.OPEN) send(socket, "mail:" + id + ":" + owner.epoch + ":" + conversationId);
             }
         }
     }
@@ -246,7 +246,7 @@ export async function startWakeScheduler(options: {
                         if (socket.readyState === WebSocket.OPEN) send(socket, payload);
                     }
                 } else {
-                    routeSteers(payload);
+                    routeMail(payload);
                 }
                 requestCheck();
             });

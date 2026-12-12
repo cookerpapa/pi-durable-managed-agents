@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId, type DocumentId, type EntryId, type Seq, type TaskId, type StorageWrite, type SubmissionId } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { expect, it, vi } from "vitest";
@@ -230,8 +230,8 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
 async function grantTestLease(pool: Pool, sessionId: string, topic: string): Promise<TurnClaim> {
     await pool.query("INSERT INTO pma_platform.session_fencing (session_id) VALUES ($1) ON CONFLICT DO NOTHING", [sessionId]);
     await pool.query(`
-        INSERT INTO pma_platform.turns (id,session_id,model_snapshot)
-        VALUES (gen_random_uuid(),$1,'{}')
+        INSERT INTO pma_platform.turns (id,session_id)
+        VALUES (gen_random_uuid(),$1)
         ON CONFLICT (session_id) WHERE state IN ('queued','running') DO NOTHING
     `, [sessionId]);
     const [lease] = await new SessionLeases(pool, 3_600_000, undefined, topic).claimBatch(1, [], sessionId);
@@ -513,6 +513,53 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
             await replacement?.stop(3_000);
             await replacementWriter?.disconnect();
         }
+        await expect.poll(() => worker.activeSessions).toBe(0);
+        const agentMail = async () => (await pool.query(
+            "SELECT conversation_id,state FROM pma_platform.user_or_agent_messages WHERE session_id=$1 AND source='agent' ORDER BY position",
+            [sessionId],
+        )).rows;
+        const parentInputs: string[] = [];
+        const childInputs: string[] = [];
+        const respond: FauxResponseFactory = ({ messages }) => {
+            const inputs = JSON.stringify(messages.filter(m => m.role === "user"));
+            if (inputs.includes("AGENT_ASSIGNMENT")) {
+                childInputs.push(inputs);
+                return fauxAssistantMessage("PRIVATE_ANSWER");
+            }
+            parentInputs.push(JSON.stringify(messages));
+            return fauxAssistantMessage("DELEGATED");
+        };
+        faux.setResponses([
+            fauxAssistantMessage(fauxToolCall("subagent", {
+                context: "branch", name: "helper", task: "AGENT_ASSIGNMENT",
+            }), { stopReason: "toolUse" }), respond, respond,
+        ]);
+        await stopProjection();
+        try {
+            await send(input, "delegate with projection paused");
+            await expect.poll(() => childInputs.length, { timeout: 5_000 }).toBe(1);
+            await expect.poll(() => parentInputs.length).toBe(1);
+            expect((await agentMail()).map(m => m.state)).toEqual(["sending"]);
+            expect(parentInputs[0]).not.toContain("PRIVATE_ANSWER");
+        } finally {
+            resumeProjection();
+        }
+        await expect.poll(() => worker.activeSessions, { timeout: 10_000 }).toBe(0);
+        expect((await agentMail()).map(m => m.state)).toEqual(["handed_off"]);
+        faux.setResponses([
+            fauxAssistantMessage(fauxToolCall("send_message", {
+                target: "helper", mode: "steer", message: "EXPLICIT_SECOND_INPUT",
+            }), { stopReason: "toolUse" }), respond, respond,
+        ]);
+        const reply = await send(input, "contact helper");
+        await expect.poll(() => mailbox.status(input, reply.id), { timeout: 10_000 }).toMatchObject({ submissionStatus: "done" });
+        await expect.poll(() => worker.activeSessions).toBe(0);
+        expect(childInputs).toHaveLength(2);
+        expect(childInputs[1]).toContain("EXPLICIT_SECOND_INPUT");
+        const assignments = await agentMail();
+        expect(assignments).toHaveLength(2);
+        expect(assignments[0]).toEqual(assignments[1]);
+        expect(assignments[0].state).toBe("handed_off");
 
     } finally {
         await worker.stop(3_000);

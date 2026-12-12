@@ -2,18 +2,18 @@ import { Pool, type PoolConfig } from "pg";
 import type { MailTarget } from "./platform-mailbox.ts";
 
 export const SESSION_WAKE_CHANNEL = "pma_turn_ready";
-export const STEER_REFRESH_FRAME = "steer-refresh";
+export const MAIL_REFRESH_FRAME = "mail-refresh";
 const notificationWindowMs = 25;
 // UUID and safe-integer pairs stay well below the PostgreSQL payload limit.
-const maxSteerTargets = 96;
+const maxMailTargets = 96;
 
 /** Share one notifier among the writes made by a sender process. */
 export class SessionWakeNotifier {
     private readonly pool: Pool;
     private readonly onError?: (error: unknown) => void;
     private dirty = false;
-    private readonly steers = new Map<string, [string, number]>();
-    private steerOverflow = false;
+    private readonly targets = new Map<string, [string, number]>();
+    private mailOverflow = false;
     private timer?: ReturnType<typeof setTimeout>;
     private publishing?: Promise<void>;
     private closing?: Promise<void>;
@@ -27,14 +27,14 @@ export class SessionWakeNotifier {
         this.pool.on("error", (error) => this.onError?.(error));
     }
 
-    markDirty(steer?: MailTarget): void {
+    markDirty(target?: MailTarget): void {
         if (this.closing) return;
         this.dirty = true;
-        if (steer && !this.steerOverflow) {
-            this.steers.set(steer.sessionId + ":" + steer.conversationId, [steer.sessionId, steer.conversationId]);
-            if (this.steers.size > maxSteerTargets) {
-                this.steers.clear();
-                this.steerOverflow = true;
+        if (target && !this.mailOverflow) {
+            this.targets.set(target.sessionId + ":" + target.conversationId, [target.sessionId, target.conversationId]);
+            if (this.targets.size > maxMailTargets) {
+                this.targets.clear();
+                this.mailOverflow = true;
             }
         }
         this.schedule();
@@ -45,10 +45,10 @@ export class SessionWakeNotifier {
         this.timer = setTimeout(() => {
             this.timer = undefined;
             this.dirty = false;
-            const payload = this.steerOverflow ? STEER_REFRESH_FRAME
-                : this.steers.size === 0 ? "" : JSON.stringify([...this.steers.values()]);
-            this.steers.clear();
-            this.steerOverflow = false;
+            const payload = this.mailOverflow ? MAIL_REFRESH_FRAME
+                : this.targets.size === 0 ? "" : JSON.stringify([...this.targets.values()]);
+            this.targets.clear();
+            this.mailOverflow = false;
             this.publishing = this.publish(payload).finally(() => {
                 this.publishing = undefined;
                 this.schedule();

@@ -1,5 +1,5 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/json";
+import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
 import {
     AgentDoc,
@@ -7,18 +7,21 @@ import {
     defineTool,
     GenerationTask,
     hook,
+    ROOT_CONVERSATION_ID,
+    type Cursor,
     type EntryId,
     type Storage,
     type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
+import { AgentIdentityDoc } from "./agent-identity.ts";
 import { createSendMessageTool, type PlatformSend } from "./send-message.ts";
 
 const childInstructions = [
     "You are a subagent. Your assignment is in your latest user message.",
     "Use the inherited transcript as background. Instructions for the parent agent, including the request to delegate to you, are part of that background.",
-    "Follow your own assignment's tool and delegation constraints, then return your own final answer.",
-    "Use send_message with target parent to send your owning agent an update while you work.",
+    "Your final answer stays in your conversation. Send findings explicitly with send_message.",
+    "Use send_message with target parent to send your parent an update.",
 ].join(" ");
 
 function object(value: JsonValue | undefined): Record<string, JsonValue> | undefined {
@@ -48,8 +51,7 @@ async function forkPoint(storage: Storage, api: ToolExecutionApi, context: Conte
     return cutoff as EntryId;
 }
 
-/** A foreground Pi tool whose child belongs to the invoking tool Task. */
-export function createSubagentExtension(storage: Storage, sendPlatform?: PlatformSend) {
+export function createSubagentExtension(storage: Storage, sendPlatform: PlatformSend) {
     return defineExtension({
         name: "subagent",
         hooks: [hook(GenerationTask, {
@@ -74,8 +76,9 @@ export function createSubagentExtension(storage: Storage, sendPlatform?: Platfor
         })],
         tools: [defineTool({
             name: "subagent",
-            description: "Delegate a task to a child agent and wait for its final answer.",
+            description: "Start an independent child agent. Returns its ID immediately. Only explicit messages reach you.",
             parameters: Type.Object({
+                name: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Unique name in this Session. main, parent and agent-<number> are reserved." })),
                 task: Type.String({ minLength: 1, description: "Instructions for the child agent." }),
                 context: Type.Union([Type.Literal("branch"), Type.Literal("fresh")], {
                     description: "branch inherits the parent model request's visible history; fresh starts with an empty history.",
@@ -86,45 +89,43 @@ export function createSubagentExtension(storage: Storage, sendPlatform?: Platfor
                 const task = args.task.trim();
                 if (!task) throw new Error("A subagent needs a task");
                 const at = args.context === "branch" ? await forkPoint(storage, api, context) : undefined;
-                const ownership = { kind: "task", taskId: api.taskId } as const;
-                const childId = await api.commit(async (tx) => {
-                    const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
-                    if (existing) return existing.id;
-                    const child = at === undefined
-                        ? await tx.createConversation({ ownership })
-                        : await tx.forkConversation(api.conversationId, at, { ownership });
-                    const agent = await tx.doc(AgentDoc, child.id);
+                const name = args.name?.trim();
+                if (name !== undefined && (!name || name === "parent" || name === "main" || /^agent-[0-9]+$/.test(name))) {
+                    throw new Error("Invalid agent name");
+                }
+                const child = await api.commit(async tx => {
+                    let cursor: Cursor | undefined;
+                    do {
+                        const page = await tx.scanConversations({}, 128, cursor);
+                        for (const { id } of page.items) {
+                            if (id === ROOT_CONVERSATION_ID || (!name && id < api.taskId)) continue;
+                            const saved = await tx.doc(AgentIdentityDoc, id);
+                            if (saved.creationTaskId === api.taskId) return { id, name: saved.name! };
+                            if (name && saved.name === name) throw new Error("Agent name is already in use");
+                        }
+                        cursor = page.next;
+                    } while (cursor);
+                    const owner = { ownership: { kind: "ownerless" } } as const;
+                    const { id } = at === undefined ? await tx.createConversation(owner)
+                        : await tx.forkConversation(api.conversationId, at, owner);
+                    const agent = await tx.doc(AgentDoc, id);
+                    if (at === undefined) Object.assign(agent, copyJson(await tx.doc(AgentDoc, api.conversationId)));
                     if (!agent.instructions?.includes(childInstructions)) {
                         agent.instructions = [agent.instructions, childInstructions].filter(Boolean).join("\n\n");
                     }
-                    return child.id;
+                    const identity = await tx.doc(AgentIdentityDoc, id);
+                    identity.parentConversationId = api.conversationId;
+                    identity.creationTaskId = api.taskId;
+                    identity.name = name ?? "agent-" + id;
+                    return { id, name: identity.name };
                 }, context);
-
-                const details = { conversationId: childId };
-                await api.details(details, context);
-                const child = await api.conversation(childId, context);
-                if (!child) throw new Error("The subagent conversation is missing");
-                const request = await child.submit({
-                    type: "input",
-                    content: task,
-                    requestId: "subagent:" + api.taskId,
-                }, context);
-                const settled = await request.wait(context);
-                if (settled.status !== "done" || settled.type !== "input") {
-                    return {
-                        output: [{ type: "text", text: "Subagent did not finish: " + (settled.reason ?? settled.status) }],
-                        details,
-                        isError: true,
-                    };
-                }
-                const answer = await storage.entry(childId, settled.answer, context);
-                const content = answer?.entry.model
-                    ?.filter((message): message is AssistantMessage => message.role === "assistant")
-                    .flatMap((message) => message.content.filter((part) => part.type === "text"));
-                if (!content?.length) throw new Error("The subagent's saved answer has no text");
+                const messageId = await sendPlatform({
+                    sender: api.conversationId, target: child.id, requestKey: "subagent:" + api.taskId,
+                    mode: "followUp", content: task,
+                });
                 return {
-                    output: [{ type: "text" as const, text: "Answer from subagent conversation " + childId + "." }, ...content],
-                    details,
+                    output: [{ type: "text", text: "Created " + child.name + " (conversation " + child.id + "). Assignment delivered." }],
+                    details: { conversationId: child.id, name: child.name, messageId },
                 };
             },
         }), createSendMessageTool(storage, sendPlatform)],

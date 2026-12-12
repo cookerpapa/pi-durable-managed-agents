@@ -145,7 +145,7 @@ INSERT INTO pma_platform.session_leases (session_id)
 CREATE TABLE IF NOT EXISTS pma_platform.conversation_settings (
     session_id uuid NOT NULL,
     conversation_id bigint NOT NULL CHECK (conversation_id > 0),
-    desired_model jsonb NOT NULL,
+    desired_agent jsonb NOT NULL,
     desired_workspace jsonb,
     PRIMARY KEY (session_id, conversation_id)
 );
@@ -153,7 +153,6 @@ CREATE TABLE IF NOT EXISTS pma_platform.conversation_settings (
 CREATE TABLE IF NOT EXISTS pma_platform.turns (
     id uuid PRIMARY KEY,
     session_id uuid NOT NULL,
-    model_snapshot jsonb NOT NULL,
     workspace_snapshot jsonb,
     state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'running', 'completed', 'unanswered')),
     created_at timestamptz NOT NULL DEFAULT now(),

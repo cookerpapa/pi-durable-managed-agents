@@ -2,8 +2,8 @@ CREATE OR REPLACE FUNCTION pma_platform.open_next_turn(target_session uuid)
 RETURNS uuid
 LANGUAGE sql
 AS $$
-    INSERT INTO pma_platform.turns (session_id, id, model_snapshot, workspace_snapshot)
-    SELECT c.session_id, gen_random_uuid(), c.desired_model, c.desired_workspace
+    INSERT INTO pma_platform.turns (session_id, id, workspace_snapshot)
+    SELECT c.session_id, gen_random_uuid(), c.desired_workspace
     FROM pma_platform.conversation_settings c
     WHERE c.session_id = target_session AND c.conversation_id = 1
       AND NOT EXISTS (SELECT 1 FROM pi_durable.tasks

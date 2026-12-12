@@ -84,8 +84,8 @@ export class PlatformMailbox {
             const { rows: [saved] } = await this.pool.query<MailRow & { opened: boolean }>(
                 "SELECT (a.mail).*,a.opened FROM pma_platform.accept_mail($1,$2,$3,$4,$5,$6,$7,$8,$9) a", values,
             );
-            if (saved.id === id && (saved.opened || saved.mode === "steer")) {
-                this.wake?.markDirty(!saved.opened && saved.mode === "steer" ? target : undefined);
+            if (saved.id === id && (saved.opened || !lease)) {
+                this.wake?.markDirty(saved.opened ? undefined : target);
             }
             return message(saved);
         } catch (error) {
@@ -163,7 +163,7 @@ export class PlatformMailbox {
             await client.query("UPDATE pma_platform.user_or_agent_messages SET mode=$2 WHERE id=$1", [id, mode]);
             return "updated";
         });
-        if (changed === "updated" && mode === "steer") this.wake?.markDirty(target);
+        if (changed === "updated") this.wake?.markDirty(target);
         return changed;
     }
 
@@ -185,10 +185,10 @@ export class PlatformMailbox {
         });
     }
 
-    async pendingSteerTargets(sessionIds: readonly string[]): Promise<MailTarget[]> {
+    async pendingMailTargets(sessionIds: readonly string[]): Promise<MailTarget[]> {
         const { rows } = await this.pool.query<{ session_id: string; conversation_id: string }>(`
             SELECT DISTINCT m.session_id,m.conversation_id FROM pma_platform.user_or_agent_messages m
-            WHERE m.session_id=ANY($1::uuid[]) AND m.state='pending' AND m.mode='steer'
+            WHERE m.session_id=ANY($1::uuid[]) AND m.state='pending'
         `, [sessionIds]);
         return rows.map((row) => ({ sessionId: row.session_id, conversationId: Number(row.conversation_id) as ConversationId }));
     }
@@ -214,22 +214,24 @@ export class PlatformMailbox {
         });
     }
 
-    /** Hooks select new mail only, even if projection is behind. */
-    reserve(target: MailTarget, boundary?: "steer" | "yield", lease?: SessionLease) {
+    /** Select one stable batch in mailbox order while the same lock excludes edits and new admissions. */
+    reserveBatch(target: MailTarget, boundary: "steer" | "yield" | "idle", lease?: SessionLease) {
         return this.write(target, async (client) => {
             const { rows } = await client.query<MailRow>(`
-                SELECT * FROM pma_platform.user_or_agent_messages
-                WHERE session_id=$1 AND conversation_id=$2 AND state IN ('pending','sending')
-                  AND ($3::text IS NULL OR state='pending')
-                  AND ($3 IS DISTINCT FROM 'steer' OR mode='steer')
-                ORDER BY (state='sending') DESC, position LIMIT 2
-            `, [target.sessionId, target.conversationId, boundary ?? null]);
-            const reserved = rows[0];
-            if (!reserved) return;
-            if (reserved.state === "pending") {
-                await client.query("UPDATE pma_platform.user_or_agent_messages SET state='sending' WHERE id=$1", [reserved.id]);
-            }
-            return { ...message({ ...reserved, state: "sending" }), hasMore: rows.length > 1 };
+                WITH selected AS MATERIALIZED (
+                    SELECT id FROM pma_platform.user_or_agent_messages
+                    WHERE session_id=$1 AND conversation_id=$2 AND state='pending'
+                      AND ($3='idle' OR mode='steer' OR ($3='yield' AND id=(
+                          SELECT id FROM pma_platform.user_or_agent_messages
+                          WHERE session_id=$1 AND conversation_id=$2 AND state='pending' AND mode='followUp'
+                          ORDER BY position LIMIT 1)))
+                    ORDER BY position LIMIT CASE WHEN $3='idle' THEN 1 END
+                ), held AS (
+                    UPDATE pma_platform.user_or_agent_messages SET state='sending'
+                    WHERE session_id=$1 AND id IN (SELECT id FROM selected) RETURNING *
+                ) SELECT * FROM held ORDER BY position
+            `, [target.sessionId, target.conversationId, boundary]);
+            return rows.map(message);
         }, { lease });
     }
 
