@@ -18,7 +18,7 @@ BEGIN
 
     -- Re-read the deadline after acquiring the same lock as renewals and claims.
     UPDATE pma_platform.session_fencing f
-    SET epoch=f.epoch+1, epoch_reserved=true, kafka_offset=NULL
+    SET epoch=f.epoch+1, epoch_reserved=true
     WHERE f.session_id=ANY(locked) AND EXISTS (
         SELECT 1 FROM pma_platform.turns t WHERE t.session_id=f.session_id
           AND t.lease_id IS NOT NULL AND t.lease_until <= clock_timestamp()

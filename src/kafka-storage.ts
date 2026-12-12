@@ -149,8 +149,6 @@ export class KafkaSessionStorage extends MemoryStorage {
         if (this.lastPosition) await waitForProjection(this.pool, this.writer.topic, this.lastPosition, signal);
     }
 
-    get committedPosition(): LogPosition | undefined { return this.lastPosition; }
-
     override close(context: Context): Promise<void> {
         return this.closing ??= this.pending.then(async () => {
             await super.close(context);

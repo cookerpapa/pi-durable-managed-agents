@@ -1,6 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
-import type { LogPosition, SessionRecord } from "./session-log.ts";
+import type { SessionRecord } from "./session-log.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { turnFromRow, type PlatformTurn, type TurnRow } from "./turn-record.ts";
 
@@ -38,17 +38,13 @@ export async function assertSessionWrite(client: PoolClient, sessionId: string, 
 
 export const claimableKafkaLease = `
     NOT l.epoch_reserved AND s.projected_open AND s.projected_epoch = l.epoch AND l.kafka_partition IS NOT NULL
-    AND (l.kafka_offset IS NULL OR p.next_offset > l.kafka_offset)
     AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL)
 `;
 export const claimableDirectLease = `
     NOT EXISTS (SELECT 1 FROM pma_platform.turns held
         WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL AND held.lease_until>clock_timestamp())
 `;
-export const kafkaLeaseProjection = (topicParameter: string) => `
-    LEFT JOIN pi_durable.sessions s USING (session_id)
-    LEFT JOIN pi_durable.projection_offsets p ON p.topic=${topicParameter} AND p.partition=l.kafka_partition
-`;
+export const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
 
 // Reserve the initial fence here and load any durable pending fences.
 export async function prepareKafkaFences(pool: Pool, limit: number, retryPending = true): Promise<SessionRecord[]> {
@@ -65,7 +61,7 @@ export async function prepareKafkaFences(pool: Pool, limit: number, retryPending
                 ORDER BY l.session_id FOR UPDATE OF l SKIP LOCKED LIMIT $1
             )
             UPDATE pma_platform.session_fencing l
-            SET epoch=l.epoch+1, epoch_reserved=true, kafka_offset=NULL
+            SET epoch=l.epoch+1, epoch_reserved=true
             FROM candidates c WHERE l.session_id=c.session_id
             RETURNING l.session_id,l.epoch
         `, [limit]);
@@ -109,17 +105,17 @@ export class SessionLeases {
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query<{ session_id: string }>(`
                 SELECT l.session_id FROM pma_platform.session_fencing l
-                ${kafkaLeaseProjection("$1")}
+                ${kafkaLeaseProjection}
                 JOIN LATERAL (
                     SELECT created_at FROM pma_platform.turns
                     WHERE session_id=l.session_id AND ${kafka ? "state='queued'" : "state IN ('queued','running')"}
                     ORDER BY created_at,id LIMIT 1
                 ) t ON true
                 WHERE (${kafka ? claimableKafkaLease : claimableDirectLease})
-                  AND NOT (l.session_id=ANY($2::uuid[]))
-                ORDER BY (l.session_id=$3::uuid) DESC NULLS LAST,t.created_at,l.session_id
-                FOR UPDATE OF l SKIP LOCKED LIMIT $4
-            `, [this.kafkaTopic ?? null, excludedSessions, preferredSession ?? null, limit]);
+                  AND NOT (l.session_id=ANY($1::uuid[]))
+                ORDER BY (l.session_id=$2::uuid) DESC NULLS LAST,t.created_at,l.session_id
+                FOR UPDATE OF l SKIP LOCKED LIMIT $3
+            `, [excludedSessions, preferredSession ?? null, limit]);
             if (locked.rows.length === 0) return [];
             let sessions = locked.rows.map((row) => row.session_id);
 
@@ -147,7 +143,7 @@ export class SessionLeases {
                     SELECT l.session_id,c.position,t.id,l.epoch
                     FROM unnest($1::uuid[]) WITH ORDINALITY c(session_id,position)
                     JOIN pma_platform.session_fencing l USING (session_id)
-                    ${kafkaLeaseProjection("$2")}
+                    ${kafkaLeaseProjection}
                     JOIN pma_platform.turns t ON t.session_id=l.session_id AND t.state='queued'
                     WHERE ${kafka ? claimableKafkaLease : claimableDirectLease}
                 ), started AS (
@@ -157,7 +153,7 @@ export class SessionLeases {
                 )
                 SELECT t.* FROM started t JOIN candidate c USING (session_id)
                 ORDER BY c.position
-            `, [sessions, this.kafkaTopic ?? null]);
+            `, [sessions]);
             return rows.map((claimed) => ({
                 sessionId: claimed.session_id,
                 epoch: claimed.epoch,
@@ -168,33 +164,26 @@ export class SessionLeases {
     }
 
     renew(lease: SessionLease): Promise<boolean> {
-        return this.updateCurrent(lease, "clock_timestamp()+$3::bigint*interval '1 millisecond'", [this.durationMs]);
+        return this.updateDeadline(lease, this.durationMs);
     }
 
-    async finish(lease: SessionLease, recover: boolean, position?: LogPosition): Promise<boolean> {
-        const finished = await this.updateCurrent(lease, recover ? "clock_timestamp()" : "NULL", [], recover ? undefined : position);
-        if (finished) this.wake?.markDirty();
-        return finished;
+    async expire(lease: SessionLease): Promise<boolean> {
+        const expired = await this.updateDeadline(lease, 0);
+        if (expired) this.wake?.markDirty();
+        return expired;
     }
 
-    private updateCurrent(lease: SessionLease, deadline: string, params: number[] = [], position?: LogPosition): Promise<boolean> {
+    private updateDeadline(lease: SessionLease, durationMs: number): Promise<boolean> {
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query(`
-                SELECT 1 FROM pma_platform.session_fencing
-                WHERE session_id=$1 AND NOT epoch_reserved AND ($2::integer IS NULL OR kafka_partition=$2) FOR UPDATE
-            `, [lease.sessionId, position?.partition ?? null]);
+                SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 AND NOT epoch_reserved FOR UPDATE
+            `, [lease.sessionId]);
             if (locked.rowCount !== 1) return false;
-            const release = deadline === "NULL";
             const changed = await client.query(`
-                UPDATE pma_platform.turns SET lease_until=${deadline}${release ? ",lease_id=NULL" : ""}
+                UPDATE pma_platform.turns SET lease_until=clock_timestamp()+$3::bigint*interval '1 millisecond'
                 WHERE session_id=$1 AND lease_id=$2::uuid AND lease_until>clock_timestamp()
-                  ${release && this.kafkaTopic ? "AND state='completed'" : ""}
-            `, [lease.sessionId, lease.leaseId, ...params]);
-            if (changed.rowCount !== 1) return false;
-            if (release && position) await client.query(`
-                UPDATE pma_platform.session_fencing SET kafka_offset=$2 WHERE session_id=$1
-            `, [lease.sessionId, position.offset.toString()]);
-            return true;
+            `, [lease.sessionId, lease.leaseId, durationMs]);
+            return changed.rowCount === 1;
         });
     }
 }

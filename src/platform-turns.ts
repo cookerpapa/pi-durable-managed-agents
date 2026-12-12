@@ -54,11 +54,13 @@ export class PlatformTurns {
         });
     }
 
-    async isRunning(lease: SessionLease, turnId: string): Promise<boolean> {
-        const result = await this.pool.query(`
-            SELECT 1 FROM pma_platform.turns WHERE session_id=$1 AND id=$2 AND lease_id=$3 AND state='running'
-        `, [lease.sessionId, turnId, lease.leaseId]);
-        return result.rowCount === 1;
+    async leaseState(lease: SessionLease, turnId: string): Promise<"running" | "completed" | undefined> {
+        const result = await this.pool.query<{ state: "running" | "completed" }>(`
+            SELECT t.state FROM pma_platform.turns t JOIN pma_platform.session_fencing f USING (session_id)
+            WHERE t.session_id=$1 AND t.id=$2 AND f.epoch=$4 AND NOT f.epoch_reserved
+              AND ((t.state='running' AND t.lease_id=$3) OR t.state='completed')
+        `, [lease.sessionId, turnId, lease.leaseId, lease.epoch]);
+        return result.rows[0]?.state;
     }
 
     async running(sessionId: string) {
@@ -73,12 +75,12 @@ export class PlatformTurns {
         if (!findClaimable) return { claimable: [] };
         const { rows } = await this.pool.query<{ session_id: string }>(`
             SELECT l.session_id FROM pma_platform.session_fencing l
-            ${kafkaLeaseProjection("$1")}
+            ${kafkaLeaseProjection}
             WHERE (${kafkaTopic ? claimableKafkaLease : claimableDirectLease})
               AND EXISTS (SELECT 1 FROM pma_platform.turns t WHERE t.session_id=l.session_id
                 AND (${kafkaTopic ? "t.state='queued'" : "t.state IN ('queued','running')"}))
-            ORDER BY l.session_id LIMIT $2
-        `, [kafkaTopic ?? null, limit]);
+            ORDER BY l.session_id LIMIT $1
+        `, [limit]);
         return { claimable: rows.map((row) => row.session_id) };
     }
 }

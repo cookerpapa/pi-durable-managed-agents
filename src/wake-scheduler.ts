@@ -183,6 +183,7 @@ export async function startWakeScheduler(options: {
                 if (id) send(socket, "session:" + id);
             } else if (frame.startsWith("released:")) {
                 forget(frame.slice("released:".length));
+                offered = false;
             } else if (frame.startsWith("warm:")) {
                 const [id, rawTtl] = frame.slice("warm:".length).split(":");
                 const ttl = Number(rawTtl);

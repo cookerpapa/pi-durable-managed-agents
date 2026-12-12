@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
-import { createRegistry, GenerationTask, Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
+import { createRegistry, Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
@@ -17,7 +17,6 @@ import { SessionWakeNotifier, STEER_REFRESH_FRAME } from "./session-wake-notifie
 import { SteerHints } from "./steer-hints.ts";
 import { PostgresStorage } from "./storage.ts";
 import { createSubagentExtension } from "./subagent.ts";
-import type { PlatformTurn } from "./turn-record.ts";
 
 type WorkerOptions = {
     pool: Pool;
@@ -124,7 +123,7 @@ export function startSessionWorker(options: WorkerOptions) {
     ): Promise<void> {
         const context = withAbortSignal(abort.signal, BACKGROUND_CONTEXT);
         let harness: Harness | undefined;
-        let recover = true;
+        let settled = false;
         let closingLease = false;
         let renewal: Promise<void> | undefined;
         const loseLease = () => abort.abort(new SessionLeaseLost(lease.sessionId));
@@ -174,29 +173,34 @@ export function startSessionWorker(options: WorkerOptions) {
                     events.emit("progress");
                 }
             });
-            const root = await current.root(context, { agent: { ...options.agent, model: lease.turn.model } });
-
-            async function startTurn(turn: PlatformTurn): Promise<void> {
-                if ((await current.inspect(context)).tasks.some(({ record }) => record.kind === GenerationTask.definition.name)) {
-                    await delivery.deliverSessionIdle(lease.turn.id, context, true);
-                    return;
-                }
-
+            const prepare = async () => {
+                const turn = lease.turn;
+                const root = await current.root(context, { agent: { ...options.agent, model: turn.model } });
                 await root.configure({ model: turn.model, cwd: turn.workspace?.cwd ?? null }, context);
+            };
+
+            if ((await current.inspect(context)).tasks.length > 0) {
+                await delivery.deliverSessionIdle(lease.turn.id, context, true);
+            } else {
                 while (!abort.signal.aborted) {
-                    if (await delivery.deliverSessionIdle(turn.id, context) !== undefined) return;
-                    if (await turns.finishEmpty(lease, turn.id)) return;
-                    if ((await current.inspect(context)).tasks.length > 0) return;
+                    if (await delivery.deliverSessionIdle(lease.turn.id, context, false, prepare) !== undefined) break;
+                    if ((await current.inspect(context)).tasks.length > 0) break;
+                    // Empty startup has no native Task transition to settle the Turn.
+                    await kafkaStorage?.waitUntilProjected(abort.signal);
+                    if (await turns.finishEmpty(lease, lease.turn.id)) {
+                        settled = true;
+                        break;
+                    }
                 }
             }
 
-            await startTurn(lease.turn);
-            harness.resume();
-            while (!abort.signal.aborted) {
+            if (!settled) harness.resume();
+            while (!settled && !abort.signal.aborted) {
                 const observed = progress;
                 if ((await harness.inspect(context)).tasks.length === 0) {
-                    if (!await turns.isRunning(lease, lease.turn.id)) {
-                        recover = false;
+                    const state = await turns.leaseState(lease, lease.turn.id);
+                    if (state !== "running") {
+                        settled = state === "completed";
                         break;
                     }
                     await delivery.deliverSessionIdle(lease.turn.id, context, true);
@@ -204,7 +208,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 if (observed === progress) await waitForProgress(events, abort.signal, cadenceMs);
             }
         } catch (error) {
-            if (!abort.signal.aborted) options.onError?.(error);
+            if (!abort.signal.aborted && !(error instanceof SessionLeaseLost)) options.onError?.(error);
         } finally {
             let closed = false;
             try {
@@ -215,10 +219,12 @@ export function startSessionWorker(options: WorkerOptions) {
                 clearInterval(heartbeat);
                 clearTimeout(deadlineTimer);
                 await renewal;
-                const clean = closed && !recover && !abort.signal.aborted;
-                const returned = await leases.finish(lease, !clean, kafkaStorage?.committedPosition);
-                if (clean && returned) history.keep(lease.sessionId);
-                else history.discard(lease.sessionId);
+                if (closed && settled && !abort.signal.aborted) {
+                    history.keep(lease.sessionId);
+                } else {
+                    history.discard(lease.sessionId);
+                    await leases.expire(lease);
+                }
             }
         }
     }
@@ -230,7 +236,7 @@ export function startSessionWorker(options: WorkerOptions) {
         const limit = Math.min(batchSize, options.maxSessions - sessions.size);
         const claimed = await leases.claimBatch(limit, [...sessions.keys()], preferredSession);
         if (stopped) {
-            await Promise.all(claimed.map((lease) => leases.finish(lease, true)));
+            await Promise.all(claimed.map((lease) => leases.expire(lease)));
             return [];
         }
         const hints = new Map(claimed.map((lease) => [lease.sessionId, new SteerHints()]));

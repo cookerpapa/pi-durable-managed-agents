@@ -73,7 +73,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             base: boolean; projection: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            turn_task_settlement: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            turn_task_settlement: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
@@ -90,6 +90,9 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 EXISTS(SELECT 1 FROM pg_attribute
                     WHERE attrelid=to_regclass('pi_durable.sessions') AND attname='fence_offset'
                       AND NOT attisdropped) AS legacy_fence_position,
+                EXISTS(SELECT 1 FROM pg_attribute
+                    WHERE attrelid IN (to_regclass('pma_platform.session_fencing'), to_regclass('pma_platform.session_leases'))
+                      AND attname='kafka_offset' AND NOT attisdropped) AS legacy_handoff_offset,
                 EXISTS(SELECT 1 FROM pg_constraint
                     WHERE conrelid=to_regclass('pma_platform.user_or_agent_messages')
                       AND conname='user_or_agent_messages_mode_check'
@@ -126,11 +129,24 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             FOR EACH ROW WHEN (NEW.projected_open)
             EXECUTE FUNCTION pma_platform.requeue_on_projected_fence();
         `);
+        if (schema.legacy_handoff_offset) await client.query(`
+            -- Put a fence after any legacy handoff whose acknowledged tail may still need projection.
+            UPDATE pma_platform.session_fencing f SET epoch=epoch+1, epoch_reserved=true
+            WHERE f.kafka_offset IS NOT NULL AND NOT f.epoch_reserved
+              AND NOT EXISTS (
+                  SELECT 1 FROM pma_platform.turns t WHERE t.session_id=f.session_id AND t.lease_id IS NOT NULL
+              )
+              AND NOT coalesce((
+                  SELECT min(p.next_offset) > f.kafka_offset FROM pi_durable.projection_offsets p
+                  WHERE p.partition=f.kafka_partition
+              ), false);
+            ALTER TABLE pma_platform.session_fencing DROP COLUMN kafka_offset;
+        `);
         await client.query(await readFile(new URL("./turn-lease-expiry.sql", import.meta.url), "utf8"));
         if (!schema.session_turns || !schema.turn_leases) {
             await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
         }
-        if (!schema.turn_task_settlement) {
+        if (!schema.turn_task_settlement || schema.legacy_handoff_offset) {
             await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         }
         if (!schema.session_turns) {

@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId, type DocumentId, type EntryId, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId, type DocumentId, type EntryId, type Seq, type TaskId, type StorageWrite } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { expect, it, vi } from "vitest";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
@@ -95,7 +95,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
             expect(executions).toBe(1);
             expect(await snapshot()).toEqual(stored);
             // Control can issue epoch 2 while historical epoch 1 records still await projection.
-            const b = await epoch("2");
+            await pool.query("UPDATE pma_platform.session_fencing SET epoch=2 WHERE session_id=$1", [sessionId]);
             startProjector();
             await storage.waitUntilProjected(deadline);
             const accepted = await snapshot();
@@ -103,6 +103,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
             expect(accepted.projected_epoch).toBe("1");
             await first.harness.close(context);
 
+            const b = await epoch("2");
             const replacement = await openProjectedTestSession(pool, writer, b, deadline);
             const reopened = await openHarness(replacement);
             expect(JSON.stringify(await reopened.root.context(context))).toContain("Final answer");
@@ -151,7 +152,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
             await reopened.harness.close(context);
             expect(executions).toBe(1);
             await runDraftHandoff(pool, writer, topic, deadline);
-            await runManagedTurn(pool, writer, deadline);
+            await runManagedTurn(pool, writer, deadline, stopProjector, startProjector);
         } finally {
             if (!deadline.aborted) await first.harness.close(context);
         }
@@ -269,7 +270,22 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
     } finally { await first.close(context); }
 }
 
-async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, signal: AbortSignal) {
+async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, signal: AbortSignal,
+    stopProjection: () => Promise<void>, resumeProjection: () => void) {
+    const sessionId = randomUUID();
+    let finalAcknowledged = false;
+    const workerWriter: typeof writer = {
+        ...writer,
+        async publish(record) {
+            const final = !finalAcknowledged && record.sessionId === sessionId && record.kind === "commit"
+                && record.writes.some((write) => write.type === "task" && write.value.kind === "pi.generation"
+                    && write.value.state.status === "terminal");
+            if (final) await stopProjection();
+            const position = await writer.publish(record);
+            if (final) finalAcknowledged = true;
+            return position;
+        },
+    };
     const secret = randomUUID();
     const scheduler = await startWakeScheduler({
         databaseUrl: databaseUrl!, secret, host: "127.0.0.1", port: 0, pollMs: 50, kafkaTopic: writer.topic,
@@ -285,7 +301,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
     ]);
     let executions = 0;
     const worker = startSessionWorker({
-        pool, kafka: writer, models, agent: { model: { provider: model.provider, modelId: model.id } },
+        pool, kafka: workerWriter, models, agent: { model: { provider: model.provider, modelId: model.id } },
         schedulerUrl: "ws://127.0.0.1:" + scheduler.port + "/worker",
         secret, maxSessions: 1, leaseMs: 10_000,
         extensions: [defineExtension({
@@ -301,12 +317,24 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         })],
     });
     try {
-        const sessionId = randomUUID();
         const input = { sessionId, conversationId: ROOT_CONVERSATION_ID };
+        const mailbox = new PlatformMailbox(pool);
         await new PlatformTurns(pool).configure(input, { model: { provider: model.provider, modelId: model.id } });
-        const mail = await new PlatformMailbox(pool).accept(input, {
+        const mail = await mailbox.accept(input, {
             source: "user", senderId: "test", requestKey: "managed", mode: "followUp", content: "test managed turn",
         });
+        await expect.poll(() => finalAcknowledged, { timeout: 10_000 }).toBe(true);
+        const turns = async () => (await pool.query<{ state: string; lease_id: string | null }>(
+            "SELECT state,lease_id FROM pma_platform.turns WHERE session_id=$1 ORDER BY created_at", [sessionId],
+        )).rows;
+        expect(await turns()).toEqual([{ state: "running", lease_id: expect.any(String) }]);
+        faux.setResponses([fauxAssistantMessage("SECOND_TURN")]);
+        const next = await mailbox.accept(input, {
+            source: "user", senderId: "test", requestKey: "next", mode: "followUp", content: "another turn",
+        });
+        expect(await mailbox.status(input, next.id)).toMatchObject({ state: "pending" });
+        expect(await new SessionLeases(pool, 30_000, undefined, writer.topic).claimNext()).toBeUndefined();
+        resumeProjection();
         for (;;) {
             signal.throwIfAborted();
             const { rows: [state] } = await pool.query<{ state: string; mail_state: string }>(
@@ -322,18 +350,15 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         expect(executions).toBe(1);
         const { rows } = await pool.query("SELECT record FROM pi_durable.entries WHERE session_id=$1", [sessionId]);
         expect(JSON.stringify(rows)).toContain("MANAGED_FINAL");
-        const lease = async () => (await pool.query<{ epoch: string; lease_id: string | null; kafka_offset: string | null }>(
-            `SELECT f.epoch,t.lease_id,f.kafka_offset FROM pma_platform.session_fencing f
+        const lease = async () => (await pool.query<{ epoch: string; lease_id: string | null }>(
+            `SELECT f.epoch,t.lease_id FROM pma_platform.session_fencing f
              LEFT JOIN pma_platform.turns t ON t.session_id=f.session_id AND t.lease_id IS NOT NULL WHERE f.session_id=$1`, [sessionId],
         )).rows[0];
-        await expect.poll(lease).toMatchObject({ epoch: "1", lease_id: null, kafka_offset: expect.any(String) });
-        faux.setResponses([fauxAssistantMessage("SECOND_TURN")]);
-        const next = await new PlatformMailbox(pool).accept(input, {
-            source: "user", senderId: "test", requestKey: "next", mode: "followUp", content: "another turn",
-        });
-        await expect.poll(async () => (await pool.query("SELECT state FROM pma_platform.turns WHERE session_id=$1 ORDER BY created_at", [sessionId])).rows)
-            .toEqual([{ state: "completed" }, { state: "completed" }]);
-        expect(await new PlatformMailbox(pool).status(input, next.id)).toMatchObject({ submissionStatus: "done" });
+        await expect.poll(lease).toMatchObject({ epoch: "1", lease_id: null });
+        await expect.poll(turns, { timeout: 10_000 }).toEqual([
+            { state: "completed", lease_id: null }, { state: "completed", lease_id: null },
+        ]);
+        expect(await mailbox.status(input, next.id)).toMatchObject({ submissionStatus: "done" });
         expect((await lease()).epoch).toBe("1");
 
     } finally {
@@ -558,15 +583,21 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         expect(successor.turn.id).not.toBe(turnId);
         expect(successor.epoch).toBe("3");
 
-        await pool.query("UPDATE pma_platform.turns SET state='completed' WHERE id=$1", [successor.turn.id]);
-        expect(await leases.finish(successor, false, { partition: 0, offset: 4n })).toBe(true);
+
         await new PlatformMailbox(pool).accept(target, {
             source: "user", senderId: "test", requestKey: "after-handoff", mode: "followUp", content: "one more",
         });
         expect(await leases.claimNext()).toBeUndefined();
         await projector.apply([{ offset: 4n, record: {
-            kind: "commit", sessionId, epoch: "3", seq: 1 as Seq, nextId: 2, writes: [],
+            kind: "commit", sessionId, epoch: "3", seq: 1 as Seq, nextId: 3,
+            writes: [{ type: "task", value: {
+                id: 2 as TaskId<null>, conversationId: ROOT_CONVERSATION_ID, kind: "pi.compaction",
+                version: 1, input: {}, background: true, abortRequested: false,
+                state: { status: "terminal", outcome: { status: "completed", result: {} } },
+            } }],
         } }]);
+        expect(await pool.query("SELECT state,lease_id FROM pma_platform.turns WHERE id=$1", [successor.turn.id]))
+            .toMatchObject({ rows: [{ state: "completed", lease_id: null }] });
         expect(await leases.claimNext()).toMatchObject({ epoch: "3", turn: { state: "running" } });
     } finally {
         try {
@@ -574,6 +605,8 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
             await pool.query("DELETE FROM pma_platform.user_or_agent_messages WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.conversation_settings WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]);
+            await pool.query("DELETE FROM pi_durable.tasks WHERE session_id=$1", [sessionId]);
+            await pool.query("DELETE FROM pi_durable.record_ids WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.sessions WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.projection_offsets WHERE topic=$1", [topic]);
         } finally { await pool.end(); }

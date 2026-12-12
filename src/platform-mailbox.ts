@@ -176,7 +176,10 @@ export class PlatformMailbox {
             }
             if (current.state === "pending") {
                 await client.query("UPDATE pma_platform.user_or_agent_messages SET state='withdrawn' WHERE id=$1", [id]);
-                await client.query("SELECT pma_platform.settle_session_turn($1,true)", [target.sessionId]);
+                await client.query(`
+                    SELECT pma_platform.settle_session_turn($1,true)
+                    WHERE EXISTS (SELECT 1 FROM pma_platform.turns WHERE session_id=$1 AND state='queued')
+                `, [target.sessionId]);
             }
             return { status: "withdrawn" as const, content: message(current).content };
         });

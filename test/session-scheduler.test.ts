@@ -7,7 +7,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, defineExtension, defineTool, Harness, ROOT_CONVERSATION_ID, type DocumentId } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, defineTool, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { Client, Pool } from "pg";
 import { Type } from "typebox";
 import { WebSocket } from "ws";
@@ -100,12 +100,12 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         await expect(old.commit(rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.reserve(address, undefined, a)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.accept(address, { ...input, requestKey: "stale-owner" }, a)).rejects.toBeInstanceOf(SessionLeaseLost);
-        expect(await leases.finish(a, false)).toBe(false);
+        expect(await leases.expire(a)).toBe(false);
         const fresh = await PostgresStorage.open(pool, address.sessionId, b);
         expect(await fresh.commit(rootWrite, context)).toBe(1);
         await old.close(context);
         await fresh.close(context);
-        expect(await leases.finish(b, false)).toBe(true);
+        expect(await leases.expire(b)).toBe(true);
     });
 
     it("uses a committed wake to notify just one Worker for one new Turn", async () => {
@@ -357,15 +357,12 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             await root.submit({ type: "input", content: opening.content, requestId: platformMailRequestId(opening.id) }, context);
             await root.waitForIdle(context);
             if (lastRevision === "delta") {
-                const { rows: [live] } = await pool.query<{ id: string }>(`
-                    SELECT id FROM pi_durable.documents WHERE session_id=$1 AND kind=$2
+                await pool.query(`
+                    SELECT pi_durable.append_document_delta(s.session_id,s.next_seq,s.next_id,d.id,1,'[]')
+                    FROM pi_durable.sessions s JOIN pi_durable.documents d USING (session_id)
+                    WHERE s.session_id=$1 AND d.kind=$2
                 `, [address.sessionId, JSON.stringify("pi.live")]);
-                await storage.commit([{
-                    type: "document.change", id: Number(live.id) as DocumentId,
-                    content: { kind: "delta", version: 1, ops: [] },
-                }], context);
             }
-            await leases.finish(lease, false);
             connects.mockClear();
             const next = await mailbox.accept(address, { ...input, mode: "followUp", requestKey: "next" });
             expect(connects).toHaveBeenCalledTimes(1);
@@ -453,7 +450,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             const replacement = await PostgresStorage.open(pool, address.sessionId, next);
             expect(await replacement.conversation(ROOT_CONVERSATION_ID, context)).toEqual({ id: ROOT_CONVERSATION_ID });
             await replacement.close(context);
-            await leases.finish(next, false);
+            await leases.expire(next);
         } finally {
             await hold.query("ROLLBACK");
             hold.release();
@@ -609,12 +606,12 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const first = await admit(address);
         const lease = (await new SessionLeases(pool, 30_000).claimNext())!;
         expect(await mailbox.withdrawUser(address, input.senderId, first.id)).toMatchObject({ status: "withdrawn" });
+        expect(await activeTurnId(address.sessionId)).toBe(lease.turn.id);
+        expect(await turns.finishEmpty(lease, lease.turn.id)).toBe(true);
         const next = await mailbox.accept(address, { ...input, requestKey: "next" });
         expect(await activeTurnId(address.sessionId)).not.toBe(lease.turn.id);
-        expect(await mailbox.reserve(address, undefined, lease, false, lease.turn.id)).toBeUndefined();
+        await expect(mailbox.reserve(address, undefined, lease, false, lease.turn.id)).rejects.toBeInstanceOf(SessionLeaseLost);
         const leases = new SessionLeases(pool, 30_000);
-        expect(await leases.claimNext()).toBeUndefined();
-        expect(await leases.finish(lease, false)).toBe(true);
         const successor = (await leases.claimNext())!;
         expect(await mailbox.reserve(address, undefined, successor, false, successor.turn.id)).toMatchObject({ id: next.id });
     });
@@ -779,13 +776,11 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             expect(await savedTurns()).toEqual([
                 { id: lease.turn.id, state: "completed" }, { id: expect.any(String), state: "queued" },
             ]);
-            expect(await leases.claimNext()).toBeUndefined();
+            expect(await leases.claimNext()).toMatchObject({ turn: { state: "running" } });
         } finally {
             finishSummary(fauxAssistantMessage("Released"));
             await harness.close(context);
         }
-        expect(await leases.finish(lease, false)).toBe(true);
-        expect(await leases.claimNext()).toMatchObject({ turn: { state: "running" } });
     });
 
     it("keeps native follow-up in the same Turn and applies new settings only to the next Turn", async () => {

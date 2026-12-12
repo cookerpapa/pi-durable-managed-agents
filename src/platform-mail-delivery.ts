@@ -21,15 +21,16 @@ export function createPlatformMailDelivery(
     lease?: SessionLease,
     steerHints?: SteerHints,
 ) {
-    async function deliver(conversationId: ConversationId, context: Context, boundary?: UserMailMode, reservedOnly = false, turnId?: string) {
+    async function deliver(conversationId: ConversationId, context: Context, boundary?: UserMailMode,
+        reservedOnly = false, turnId?: string, prepare?: () => Promise<void>) {
         const hints = boundary === "steer" ? steerHints : undefined;
         const observed = hints?.get(conversationId);
         if (hints && !observed) return;
 
         const harness = getHarness();
-        const conversation = await harness.conversation(conversationId, context);
-        if (!conversation) throw new Error("The target Pi Conversation is not open");
-        if (boundary === undefined && (await harness.snapshot(LiveDoc, conversationId, context))?.run) return;
+        let conversation = await harness.conversation(conversationId, context);
+        if (conversation && boundary === undefined && (await harness.snapshot(LiveDoc, conversationId, context))?.run) return;
+        if (!conversation && !prepare) throw new Error("The target Pi Conversation is not open");
 
         const target = { sessionId, conversationId };
         const mail = await mailbox.reserve(target, boundary, lease, reservedOnly, turnId);
@@ -37,6 +38,9 @@ export function createPlatformMailDelivery(
             if (observed) hints?.clear(conversationId, observed);
             return;
         }
+        await prepare?.();
+        conversation ??= await harness.conversation(conversationId, context);
+        if (!conversation) throw new Error("The target Pi Conversation is not open");
         try {
             const submission = await conversation.submit({
                 type: "input",
@@ -67,9 +71,9 @@ export function createPlatformMailDelivery(
             })],
         }),
         deliverIdle: (conversationId: ConversationId, context: Context) => deliver(conversationId, context),
-        async deliverSessionIdle(turnId: string, context: Context, reservedOnly = false) {
+        async deliverSessionIdle(turnId: string, context: Context, reservedOnly = false, prepare?: () => Promise<void>) {
             for (const conversationId of await mailbox.idleTargets(sessionId, reservedOnly)) {
-                const submission = await deliver(conversationId, context, undefined, reservedOnly, turnId);
+                const submission = await deliver(conversationId, context, undefined, reservedOnly, turnId, prepare);
                 if (submission !== undefined) return submission;
             }
         },
