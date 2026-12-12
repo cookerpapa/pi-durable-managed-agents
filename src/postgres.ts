@@ -73,9 +73,10 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             base: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            turn_task_settlement: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.platform_turns_claimable') IS NOT NULL AS base,
+                to_regclass('pma_platform.platform_messages_one_sending') IS NOT NULL AS single_reservation,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
                 to_regprocedure('pma_platform.settle_session_turn(uuid,boolean)') IS NOT NULL AS session_turns,
                 to_regprocedure('pma_platform.settle_on_terminal_task()') IS NOT NULL AS turn_task_settlement,
@@ -163,10 +164,20 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.session_turns || !schema.turn_leases || !schema.initial_epoch) {
             await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
         }
-        if (!schema.turn_task_settlement || schema.legacy_handoff_offset) {
+        if (schema.single_reservation) {
+            await client.query(`
+                DROP INDEX pma_platform.platform_messages_one_sending;
+                UPDATE pma_platform.user_or_agent_messages m SET state='sending'
+                FROM pi_durable.submissions s
+                WHERE s.status='queued' AND m.state='handed_off'
+                  AND (s.session_id,s.conversation_id)=(m.session_id,m.conversation_id)
+                  AND s.request_id=to_json('platform-mail:' || m.id::text)::text
+            `);
+        }
+        if (!schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
             await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         }
-        if (!schema.session_turns) {
+        if (!schema.session_turns || schema.single_reservation) {
             await client.query(`SELECT pma_platform.open_next_turn(session_id)
                 FROM (SELECT DISTINCT session_id FROM pma_platform.user_or_agent_messages WHERE state IN ('pending','sending')) waiting`);
         }

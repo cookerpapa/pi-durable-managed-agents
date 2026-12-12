@@ -129,8 +129,6 @@ CREATE TABLE IF NOT EXISTS pma_platform.user_or_agent_messages (
 CREATE INDEX IF NOT EXISTS platform_messages_pending
     ON pma_platform.user_or_agent_messages (session_id, conversation_id, position)
     WHERE state IN ('pending', 'sending');
-CREATE UNIQUE INDEX IF NOT EXISTS platform_messages_one_sending
-    ON pma_platform.user_or_agent_messages (session_id, conversation_id) WHERE state = 'sending';
 
 CREATE TABLE IF NOT EXISTS pma_platform.session_leases (
     session_id uuid PRIMARY KEY,

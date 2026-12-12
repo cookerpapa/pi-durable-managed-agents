@@ -43,6 +43,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
         const delivery = createPlatformMailDelivery(mailbox, address.sessionId, () => harness, undefined, hints);
         const opened = await openHarness(storage, { extensions: [delivery.extension] });
         harness = opened.harness;
+        harness.subscribeCommits(delivery.observe);
         return { ...opened, storage, delivery };
     }
 
@@ -75,6 +76,9 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
             expect(first).toMatchObject({ state: "handed_off", submissionId: delivered, mode: "steer" });
             expect(first?.entryId).toBeTypeOf("number");
             await root.waitForIdle(context);
+            expect(await mailbox.status(address, a.id)).toMatchObject({ state: "sending", submissionId: undefined });
+            await delivery.deliverReserved(context);
+            await root.waitForIdle(context);
             expect((await mailbox.status(address, a.id))?.entryId).toBeTypeOf("number");
             expect((await mailbox.pendingUser(address, "alice"))).toEqual([]);
             expect(inputs).toEqual([["Reordered first"], ["Reordered first", "Original first"]]);
@@ -85,7 +89,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
 
     it("hands steer and follow-up to the right native boundary and drops adopted mail from the pending view", async () => {
         const address = target();
-        const { root, harness, faux } = await openWorker(address);
+        const { root, harness, faux, delivery } = await openWorker(address);
         let release!: (answer: AssistantMessage) => void;
         const first = new Promise<AssistantMessage>((resolve) => { release = resolve; });
         const requestInputs: string[][] = [];
@@ -103,6 +107,10 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
             expect((await mailbox.pendingUser(address, "alice")).map(({ id, state, entryId }) => [id, state, entryId]))
                 .toEqual([[a.id, "pending", undefined], [b.id, "pending", undefined]]);
             release(fauxAssistantMessage(fauxToolCall("echo", { text: "running tool" }), { stopReason: "toolUse" }));
+            await root.waitForIdle(context);
+            expect(await mailbox.status(address, b.id)).toMatchObject({ submissionStatus: "done" });
+            expect(await mailbox.status(address, a.id)).toMatchObject({ state: "sending", submissionId: undefined });
+            await delivery.deliverReserved(context);
             await root.waitForIdle(context);
             expect(requestInputs).toEqual([["Current work", "STEER"], ["Current work", "STEER", "FOLLOW_UP"]]);
             expect((await mailbox.status(address, b.id))?.entryId).toBeTypeOf("number");

@@ -4,16 +4,44 @@ import {
     defineExtension,
     GenerationTask,
     hook,
+    InboxDoc,
     LiveDoc,
+    UserEntry,
+    type CommitPublication,
+    type Conversation,
     type ConversationId,
     type Harness,
 } from "@earendil-works/pi-durable";
-import { platformMailRequestId, type PlatformMailbox } from "./platform-mailbox.ts";
+import { platformMailRequestId, type MailDraft, type PlatformMailbox } from "./platform-mailbox.ts";
 import type { SessionLease } from "./session-leases.ts";
 import type { SteerHints } from "./steer-hints.ts";
-import type { UserMailMode } from "./user-mailbox.ts";
 
-/** Install the hooks before opening the Worker-owned Harness; open it only once capacity is available. */
+type Reservation = { id: string } & Pick<MailDraft, "mode" | "content">;
+
+// A failed generation can leave a queued input with no run to place it.
+// Re-submitting its request ID would only return the same queued receipt.
+async function resumeQueued(conversation: Conversation, requestId: string, context: Context) {
+    const id = conversation.id;
+    return conversation.commit(async (tx) => {
+        const receipt = await tx.submissionByRequest(id, requestId);
+        if (receipt?.status !== "queued" || receipt.type !== "input") return;
+        const live = await tx.doc(LiveDoc, id);
+        if (live.run) return;
+        const inbox = await tx.doc(InboxDoc, id);
+        const index = inbox.items.findIndex((item) => item.id === receipt.id);
+        const item = inbox.items[index];
+        if (!item || item.mode === "write") throw new Error("Missing queued platform input");
+        const entry = await tx.appendEntry(UserEntry, id, {
+            model: [{ role: "user", content: item.content, timestamp: Date.now() }],
+        });
+        tx.placeSubmission(receipt.id, entry.id);
+        inbox.items.splice(index, 1);
+        const taskId = await tx.createTask(GenerationTask, {}, { ownership: { kind: "conversation" }, conversationId: id });
+        live.run = { taskId, inputs: [receipt.id] };
+        return receipt.id;
+    }, context);
+}
+
 export function createPlatformMailDelivery(
     mailbox: PlatformMailbox,
     sessionId: string,
@@ -21,64 +49,108 @@ export function createPlatformMailDelivery(
     lease?: SessionLease,
     steerHints?: SteerHints,
     signal?: AbortSignal,
+    onReservationError?: (error: unknown) => void,
 ) {
-    async function deliver(conversationId: ConversationId, context: Context, boundary?: UserMailMode,
-        reservedOnly = false, turnId?: string, prepare?: () => Promise<void>) {
-        signal?.throwIfAborted();
-        const hints = boundary === "steer" ? steerHints : undefined;
-        const observed = hints?.get(conversationId);
-        if (hints && !observed) return;
+    const reserved = new Map<ConversationId, Reservation[]>();
 
-        const harness = getHarness();
-        let conversation = await harness.conversation(conversationId, context);
-        if (conversation && boundary === undefined && (await harness.snapshot(LiveDoc, conversationId, context))?.run) return;
-        if (!conversation && !prepare) throw new Error("The target Pi Conversation is not open");
+    function remember(id: ConversationId, mail: Reservation) {
+        const queue = reserved.get(id) ?? [];
+        queue.push(mail);
+        reserved.set(id, queue);
+    }
 
-        const target = { sessionId, conversationId };
-        const mail = await mailbox.reserve(target, boundary, lease, reservedOnly, turnId);
-        if (!mail) {
-            if (observed) hints?.clear(conversationId, observed);
-            return;
+    function observe({ changes }: CommitPublication) {
+        for (const change of changes) {
+            if (change.type !== "submission" || change.value.status === "queued") continue;
+            const { conversationId, requestId } = change.value;
+            const queue = reserved.get(conversationId);
+            if (!queue) continue;
+            const index = queue.findIndex((mail) => platformMailRequestId(mail.id) === requestId);
+            if (index >= 0) queue.splice(index, 1);
+            if (!queue.length) reserved.delete(conversationId);
         }
-        await prepare?.();
-        conversation ??= await harness.conversation(conversationId, context);
+    }
+
+    async function submit(id: ConversationId, mail: Reservation, context: Context, steer = false) {
+        signal?.throwIfAborted();
+        const harness = getHarness();
+        const conversation = await harness.conversation(id, context);
         if (!conversation) throw new Error("The target Pi Conversation is not open");
+        const requestId = platformMailRequestId(mail.id);
+        if (!steer) {
+            if ((await harness.snapshot(LiveDoc, id, context))?.run) return;
+            if ((await harness.snapshot(InboxDoc, id, context))?.items.length) {
+                const resumed = await resumeQueued(conversation, requestId, context);
+                if (resumed !== undefined) return resumed;
+            }
+        }
         try {
             signal?.throwIfAborted();
             const submission = await conversation.submit({
-                type: "input",
-                content: mail.content,
-                whenBusy: boundary === undefined ? "reject" : mail.mode,
-                requestId: platformMailRequestId(mail.id),
+                type: "input", content: mail.content, whenBusy: steer ? "steer" : "reject", requestId,
             }, context);
-            if (observed && !mail.hasMore) hints?.clear(conversationId, observed);
             return submission.id;
         } catch (error) {
-            // If an idle wake raced another input, the next eligible boundary can finish this reservation.
-            if (boundary === undefined && error instanceof ConversationBusy) return;
+            if (!steer && error instanceof ConversationBusy) return;
             throw error;
         }
     }
 
+    async function reserve(id: ConversationId, boundary?: "steer" | "yield") {
+        signal?.throwIfAborted();
+        const mail = await mailbox.reserve({ sessionId, conversationId: id }, boundary, lease).catch((error) => {
+            // A lost COMMIT response can leave a reservation only the next owner knows about.
+            onReservationError?.(error);
+            throw error;
+        });
+        if (mail) remember(id, mail);
+        return mail;
+    }
+
+    async function deliverReserved(context: Context) {
+        for (const [id, queue] of reserved) await submit(id, queue[0], context);
+    }
+
     return {
+        observe,
+        deliverReserved,
         extension: defineExtension({
             name: "platform-mail",
             hooks: [hook(GenerationTask, {
                 async afterTools(_assistant, _results, api, context) {
-                    await deliver(api.conversationId, context, "steer");
+                    const id = api.conversationId;
+                    const existing = reserved.get(id)?.[0];
+                    const hint = steerHints?.get(id);
+                    if (existing && existing.mode !== "steer") return;
+                    if (!existing && steerHints && !hint) return;
+                    const inbox = await api.snapshot(InboxDoc, id, context);
+                    if (inbox?.items.some((item) => item.mode === "steer")) return;
+                    if (existing) {
+                        await submit(id, existing, context, true);
+                        return;
+                    }
+                    const mail = await reserve(id, "steer");
+                    if (mail) await submit(id, mail, context, true);
+                    if (hint && !mail?.hasMore) steerHints?.clear(id, hint);
                 },
-                async onYield(_answer, api, context) {
-                    await deliver(api.conversationId, context, "followUp");
+                async onYield(_answer, api) {
+                    if (!reserved.has(api.conversationId)) await reserve(api.conversationId, "yield");
                     return undefined;
                 },
             })],
         }),
-        deliverIdle: (conversationId: ConversationId, context: Context) => deliver(conversationId, context),
-        async deliverSessionIdle(turnId: string, context: Context, reservedOnly = false, prepare?: () => Promise<void>) {
-            for (const conversationId of await mailbox.idleTargets(sessionId, reservedOnly)) {
-                const submission = await deliver(conversationId, context, undefined, reservedOnly, turnId, prepare);
-                if (submission !== undefined) return submission;
-            }
+        async deliverIdle(id: ConversationId, context: Context) {
+            const mail = reserved.get(id)?.[0] ?? await reserve(id);
+            if (mail) return submit(id, mail, context);
+        },
+        async start(context: Context, busy: boolean, prepare?: () => Promise<void>) {
+            signal?.throwIfAborted();
+            const initial = await mailbox.reserveSession(sessionId, lease, busy);
+            if (!initial.length) return false;
+            for (const mail of initial) remember(mail.conversationId, mail);
+            await prepare?.();
+            await deliverReserved(context);
+            return true;
         },
     };
 }

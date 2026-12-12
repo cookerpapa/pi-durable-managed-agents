@@ -176,7 +176,12 @@ export function startSessionWorker(options: WorkerOptions) {
                 return message.id;
             }));
             for (const extension of options.extensions ?? []) registry.install(extension);
-            const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, steerHints, abort.signal);
+            const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, steerHints,
+                abort.signal, (error) => {
+                    if (abort.signal.aborted) return;
+                    abort.abort(error);
+                    if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
+                });
             registry.install(delivery.extension);
             if (!harness) {
                 harness = await Harness.open(storage, { models, registry }, context);
@@ -185,8 +190,9 @@ export function startSessionWorker(options: WorkerOptions) {
             const current = harness;
             let progress = 0;
             events.on("progress", () => { progress++; });
-            unsubscribeCommit = current.subscribeCommits(({ changes }) => {
-                if (changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
+            unsubscribeCommit = current.subscribeCommits((publication) => {
+                delivery.observe(publication);
+                if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
                     events.emit("progress");
                 }
             });
@@ -197,10 +203,10 @@ export function startSessionWorker(options: WorkerOptions) {
             };
 
             if ((await current.inspect(context)).tasks.length > 0) {
-                await delivery.deliverSessionIdle(lease.turn.id, context, true);
+                await delivery.start(context, true);
             } else {
                 while (!abort.signal.aborted) {
-                    if (await delivery.deliverSessionIdle(lease.turn.id, context, false, prepare) !== undefined) break;
+                    if (await delivery.start(context, false, prepare)) break;
                     if ((await current.inspect(context)).tasks.length > 0) break;
                     // Empty startup has no native Task transition to settle the Turn.
                     await kafkaStorage?.waitUntilProjected(abort.signal);
@@ -214,13 +220,13 @@ export function startSessionWorker(options: WorkerOptions) {
             if (!settled) harness.resume();
             while (!settled && !abort.signal.aborted) {
                 const observed = progress;
+                await delivery.deliverReserved(context);
                 if ((await harness.inspect(context)).tasks.length === 0) {
                     const state = await turns.leaseState(lease, lease.turn.id);
                     if (state !== "running") {
                         settled = state === "completed";
                         break;
                     }
-                    await delivery.deliverSessionIdle(lease.turn.id, context, true);
                 }
                 if (observed === progress) await waitForProgress(events, abort.signal, cadenceMs);
             }

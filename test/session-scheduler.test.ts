@@ -98,6 +98,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const b = (await leases.claimNext())!;
         expect(b).toMatchObject({ sessionId: address.sessionId, epoch: "2", turn: { id: a.turn.id } });
         await expect(old.commit(rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
+        await expect(mailbox.reserveSession(address.sessionId, a, false)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.reserve(address, undefined, a)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.accept(address, { ...input, requestKey: "stale-owner" }, a)).rejects.toBeInstanceOf(SessionLeaseLost);
         expect(await leases.expire(a)).toBe(false);
@@ -610,10 +611,10 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect(await turns.finishEmpty(lease, lease.turn.id)).toBe(true);
         const next = await mailbox.accept(address, { ...input, requestKey: "next" });
         expect(await activeTurnId(address.sessionId)).not.toBe(lease.turn.id);
-        await expect(mailbox.reserve(address, undefined, lease, false, lease.turn.id)).rejects.toBeInstanceOf(SessionLeaseLost);
+        await expect(mailbox.reserve(address, undefined, lease)).rejects.toBeInstanceOf(SessionLeaseLost);
         const leases = new SessionLeases(pool, 30_000);
         const successor = (await leases.claimNext())!;
-        expect(await mailbox.reserve(address, undefined, successor, false, successor.turn.id)).toMatchObject({ id: next.id });
+        expect(await mailbox.reserve(address, undefined, successor)).toMatchObject({ id: next.id });
     });
 
     it("resumes a reserved child message under the same Session Turn before taking root mail", async () => {
@@ -660,6 +661,136 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
+    it("recovers reservations for two idle Conversations even when the other one is now busy", async () => {
+        const address = target();
+        const seed = await openHarness(await PostgresStorage.open(pool, address.sessionId));
+        const child = await seed.harness.createConversation({ ownership: { kind: "ownerless" } }, context);
+        const childAddress = { ...address, conversationId: child.id };
+        const model = seed.faux.getModel();
+        const agent = { model: { provider: model.provider, modelId: model.id } };
+        await child.configure(agent, context);
+        await seed.harness.close(context);
+        await turns.configure(address, agent);
+        const first = await mailbox.accept(address, { ...input, content: "ROOT" });
+        const second = await mailbox.accept(childAddress, { ...input, content: "CHILD" });
+        const leases = new SessionLeases(pool, 30_000);
+        const a = (await leases.claimNext())!;
+        await mailbox.reserve(address, undefined, a);
+        await mailbox.reserve(childAddress, undefined, a);
+        await leases.expire(a);
+
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test" });
+        const models = createModels();
+        models.setProvider(seed.faux.provider);
+        let release!: (answer: AssistantMessage) => void;
+        const hold = new Promise<AssistantMessage>((resolve) => { release = resolve; });
+        const respond: FauxResponseFactory = ({ messages }) =>
+            messages.some((m) => m.content === "ROOT") ? hold : fauxAssistantMessage("Child answered");
+        seed.faux.setResponses([respond, respond]);
+        const worker = startSessionWorker({ pool, models, agent, secret: "test", maxSessions: 1, leaseMs: 3_000,
+            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker` });
+        try {
+            await expect.poll(async () => (await mailbox.status(childAddress, second.id))?.submissionStatus).toBe("done");
+            expect(await mailbox.status(address, first.id)).toMatchObject({ submissionStatus: "placed" });
+            expect(await activeTurnId(address.sessionId)).toBe(a.turn.id);
+            release(fauxAssistantMessage("Root answered"));
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            expect((await pool.query("SELECT id,state FROM pma_platform.turns")).rows)
+                .toEqual([{ id: a.turn.id, state: "completed" }]);
+        } finally {
+            release(fauxAssistantMessage("Released"));
+            await worker.stop(1_000);
+            await scheduler.close();
+        }
+    });
+
+    it("places an orphaned queued input after upgrade without requiring another letter", async () => {
+        const address = target();
+        const storage = await PostgresStorage.open(pool, address.sessionId);
+        const seed = await openHarness(storage);
+        const model = seed.faux.getModel();
+        const agent = { model: { provider: model.provider, modelId: model.id } };
+        const mail = await mailbox.accept(address, { ...input, content: "QUEUED" });
+        await mailbox.reserve(address);
+        let release!: (answer: AssistantMessage) => void;
+        const delayed = new Promise<AssistantMessage>((resolve) => { release = resolve; });
+        seed.faux.setResponses([() => delayed]);
+        const first = await seed.root.submit({ type: "input", content: "First" }, context);
+        const queued = await seed.root.submit({
+            type: "input", content: mail.content, whenBusy: "steer", requestId: platformMailRequestId(mail.id),
+        }, context);
+        release(fauxAssistantMessage("Failure", { stopReason: "error", errorMessage: "Invalid input" }));
+        expect((await first.wait(context)).status).toBe("unanswered");
+        expect(await mailbox.status(address, mail.id)).toMatchObject({ state: "sending", submissionStatus: "queued" });
+        await seed.harness.close(context);
+
+        await pool.query(`
+            UPDATE pma_platform.user_or_agent_messages SET state='handed_off';
+            CREATE UNIQUE INDEX platform_messages_one_sending
+            ON pma_platform.user_or_agent_messages (session_id, conversation_id) WHERE state='sending'
+        `);
+        await turns.configure(address, agent);
+        expect(await activeTurnId(address.sessionId)).toBeUndefined();
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        const turn = await activeTurnId(address.sessionId);
+        expect(turn).toBeDefined();
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test" });
+        const models = createModels();
+        models.setProvider(seed.faux.provider);
+        seed.faux.setResponses([fauxAssistantMessage("Recovered")]);
+        const errors: unknown[] = [];
+        const worker = startSessionWorker({ pool, models, agent, secret: "test", maxSessions: 1, leaseMs: 3_000,
+            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: (error) => errors.push(error) });
+        try {
+            await expect.poll(async () => (await mailbox.status(address, mail.id))?.submissionStatus).toBe("done");
+            expect(await mailbox.status(address, mail.id)).toMatchObject({ submissionId: queued.id, entryId: expect.any(Number) });
+            expect((await pool.query("SELECT id,state FROM pma_platform.turns")).rows)
+                .toEqual([{ id: turn, state: "completed" }]);
+            expect(errors).toEqual([]);
+        } finally {
+            await worker.stop(1_000);
+            await scheduler.close();
+        }
+    });
+
+    it("reclaims the Turn if the Worker loses PG confirmation of a yield reservation", async () => {
+        const address = target();
+        await admit(address);
+        const later = await mailbox.accept(address, { ...input, requestKey: "later", mode: "followUp" });
+        const turn = await activeTurnId(address.sessionId);
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", pollMs: 50 });
+        const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+        const models = createModels();
+        models.setProvider(faux.provider);
+        faux.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("Answer")));
+        const lost = new Error("Lost reservation confirmation");
+        const original = PlatformMailbox.prototype.reserve;
+        const reserve = vi.spyOn(PlatformMailbox.prototype, "reserve").mockImplementationOnce(
+            async function (this: PlatformMailbox, ...args) {
+                const held = await original.apply(this, args);
+                if (held?.id === later.id) throw lost;
+                return held;
+            },
+        );
+        const errors: unknown[] = [];
+        const worker = startSessionWorker({ pool, models, agent: defaultConfiguration, secret: "test",
+            maxSessions: 1, leaseMs: 1_500, schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`,
+            onError: (error) => errors.push(error) });
+        try {
+            await expect.poll(async () => (await mailbox.status(address, later.id))?.submissionStatus,
+                { timeout: 5_000 }).toBe("done");
+            expect(errors).toContain(lost);
+            expect(worker.stats.harnessOpens).toBe(2);
+            expect((await pool.query("SELECT id,state FROM pma_platform.turns")).rows)
+                .toEqual([{ id: turn, state: "completed" }]);
+        } finally {
+            reserve.mockRestore();
+            await worker.stop(1_000);
+            await scheduler.close();
+        }
+    });
+
     it("settles a Turn and opens its successor in the native commit of the last follow-up", async () => {
         const address = target();
         const opening = await admit(address);
@@ -669,6 +800,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const delivery = createPlatformMailDelivery(mailbox, address.sessionId, () => harness, lease);
         const opened = await openHarness(storage, { extensions: [delivery.extension] });
         harness = opened.harness;
+        harness.subscribeCommits(delivery.observe);
         let answerFirst!: (answer: AssistantMessage) => void;
         let answerLast!: (answer: AssistantMessage) => void;
         const firstAnswer = new Promise<AssistantMessage>((resolve) => { answerFirst = resolve; });
@@ -683,7 +815,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const original = mailbox.reserve.bind(mailbox);
         const reserve = vi.spyOn(mailbox, "reserve").mockImplementation(async (...args) => {
             const selected = await original(...args);
-            if (args[1] === "followUp" && requests === 2 && selected === undefined && !late) {
+            if (args[1] === "yield" && requests === 2 && selected === undefined && !late) {
                 late = await mailbox.accept(address, { ...input, requestKey: "late", mode: "followUp" });
             }
             return selected;
@@ -695,6 +827,10 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             expect((await turns.running(address.sessionId))[0]?.id).toBe(lease.turn.id);
             const followUp = await mailbox.accept(address, { ...input, requestKey: "follow-up", mode: "followUp" });
             answerFirst(fauxAssistantMessage("Answered the opener"));
+            await opened.root.waitForIdle(context);
+            expect(await mailbox.status(address, followUp.id)).toMatchObject({ state: "sending", submissionId: undefined });
+            expect(await activeTurnId(address.sessionId)).toBe(lease.turn.id);
+            await delivery.deliverReserved(context);
             await expect.poll(() => requests).toBe(2);
             expect(await mailbox.status(address, opening.id)).toMatchObject({ submissionStatus: "done" });
             expect((await turns.running(address.sessionId))[0]?.id).toBe(lease.turn.id);
@@ -744,7 +880,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const first = await mailbox.accept(address, { ...input, mode: "followUp" });
         const leases = new SessionLeases(pool, 30_000);
         const lease = (await leases.claimNext())!;
-        expect(await mailbox.reserve(address, undefined, lease, false, lease.turn.id)).toMatchObject({ id: first.id });
+        expect(await mailbox.reserve(address, undefined, lease)).toMatchObject({ id: first.id });
         const harness = await Harness.open(await PostgresStorage.open(pool, address.sessionId, lease), {
             models, registry, settings: { compaction: { reserveTokens: 64, keepRecentTokens: 4, backgroundTokens: 440 } },
         }, context);
@@ -783,7 +919,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
-    it("keeps native follow-up in the same Turn and applies new settings only to the next Turn", async () => {
+    it("keeps follow-up and a steer without tools in the same Turn and applies new settings only to the next Turn", async () => {
         const address = target();
         const workspaceA = { workspaceId: "workspace-a", cwd: "/workspace/a", sandboxType: "cube" };
         const workspaceB = { workspaceId: "workspace-b", cwd: "/workspace/b", sandboxType: "boxlite" };
@@ -797,7 +933,8 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         let followUpAnswer!: (answer: AssistantMessage) => void;
         const firstGate = new Promise<AssistantMessage>((resolve) => { firstAnswer = resolve; });
         const followUpGate = new Promise<AssistantMessage>((resolve) => { followUpAnswer = resolve; });
-        faux.setResponses([firstGate, followUpGate, Promise.resolve(fauxAssistantMessage("Next Turn"))]
+        faux.setResponses([firstGate, followUpGate, Promise.resolve(fauxAssistantMessage("Steer done")),
+            Promise.resolve(fauxAssistantMessage("Next Turn"))]
             .map((reply) => (_request, _options, _state, model) => { seenModels.push(model.id); return reply; }));
 
         const scheduler = await startWakeScheduler({ databaseUrl, secret: "test" });
@@ -828,7 +965,11 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             expect(await mailbox.status(address, followUp.id)).toMatchObject({ submissionStatus: "placed" });
             expect(await savedTurns()).toEqual([original]);
             followUpAnswer(fauxAssistantMessage("Follow-up done"));
-            await expect.poll(() => seenModels).toEqual([modelA.modelId, modelA.modelId, modelB.modelId]);
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            expect(seenModels).toEqual([modelA.modelId, modelA.modelId, modelA.modelId]);
+            expect(await savedTurns()).toEqual([{ ...original, state: "completed" }]);
+            await mailbox.accept(address, { ...input, requestKey: "later" });
+            await expect.poll(() => seenModels).toEqual([modelA.modelId, modelA.modelId, modelA.modelId, modelB.modelId]);
             expect(await cwd()).toBe(workspaceB.cwd);
             await expect.poll(async () => (await savedTurns()).map(({ state, workspace_snapshot }) =>
                 [state, workspace_snapshot])).toEqual([

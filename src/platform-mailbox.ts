@@ -188,43 +188,48 @@ export class PlatformMailbox {
     async pendingSteerTargets(sessionIds: readonly string[]): Promise<MailTarget[]> {
         const { rows } = await this.pool.query<{ session_id: string; conversation_id: string }>(`
             SELECT DISTINCT m.session_id,m.conversation_id FROM pma_platform.user_or_agent_messages m
-            WHERE m.session_id=ANY($1::uuid[]) AND m.state IN ('pending','sending')
-              AND (m.state='sending' OR m.mode='steer')
+            WHERE m.session_id=ANY($1::uuid[]) AND m.state='pending' AND m.mode='steer'
         `, [sessionIds]);
         return rows.map((row) => ({ sessionId: row.session_id, conversationId: Number(row.conversation_id) as ConversationId }));
     }
 
-    async idleTargets(sessionId: string, reservedOnly: boolean): Promise<ConversationId[]> {
-        const { rows } = await this.pool.query<{ conversation_id: string }>(`
-            SELECT conversation_id FROM pma_platform.user_or_agent_messages
-            WHERE session_id=$1 AND state IN ('pending','sending') AND (NOT $2 OR state='sending')
-            GROUP BY conversation_id ORDER BY bool_or(state='sending') DESC, min(position)
-        `, [sessionId, reservedOnly]);
-        return rows.map((row) => Number(row.conversation_id) as ConversationId);
+    /** On takeover the projected prefix has already retired every adopted reservation. */
+    reserveSession(sessionId: string, lease: SessionLease | undefined, busy: boolean) {
+        return inTransaction(this.pool, "write", async (client) => {
+            await assertSessionWrite(client, sessionId, lease);
+            const { rows } = await client.query<MailRow & { conversation_id: string }>(`
+                WITH held AS MATERIALIZED (
+                    SELECT * FROM pma_platform.user_or_agent_messages
+                    WHERE session_id=$1 AND state='sending'
+                ), first_mail AS (
+                    UPDATE pma_platform.user_or_agent_messages SET state='sending'
+                    WHERE NOT $2 AND NOT EXISTS (SELECT FROM held) AND id=(
+                        SELECT id FROM pma_platform.user_or_agent_messages
+                        WHERE session_id=$1 AND state='pending' ORDER BY position LIMIT 1
+                    ) RETURNING *
+                )
+                SELECT * FROM held UNION ALL SELECT * FROM first_mail ORDER BY position
+            `, [sessionId, busy]);
+            return rows.map((row) => ({ ...message(row), conversationId: Number(row.conversation_id) as ConversationId }));
+        });
     }
 
-    /** A recovering owner retries the same reservation before claiming another. */
-    reserve(target: MailTarget, mode?: UserMailMode, lease?: SessionLease, reservedOnly = false, turnId?: string) {
+    /** Hooks select new mail only, even if projection is behind. */
+    reserve(target: MailTarget, boundary?: "steer" | "yield", lease?: SessionLease) {
         return this.write(target, async (client) => {
-            const reserved = (await client.query<MailRow & { has_more: boolean }>(`
-                WITH candidates AS MATERIALIZED (
-                    SELECT m.id FROM pma_platform.user_or_agent_messages m
-                    WHERE session_id=$1 AND conversation_id=$2 AND state IN ('pending','sending')
-                      AND (state='sending' OR (NOT $4 AND ($3::text IS NULL OR mode=$3)))
-                      AND ($5::uuid IS NULL OR EXISTS (
-                          SELECT 1 FROM pma_platform.turns t WHERE t.id=$5 AND t.session_id=$1 AND t.state='running'
-                      ))
-                    ORDER BY (state='sending') DESC, position LIMIT 2
-                )
-                SELECT m.*,count(*) OVER ()>1 AS has_more FROM candidates
-                JOIN pma_platform.user_or_agent_messages m USING (id)
-                ORDER BY (m.state='sending') DESC,m.position LIMIT 1
-            `, [target.sessionId, target.conversationId, mode ?? null, reservedOnly, turnId ?? null])).rows[0];
-            if (!reserved) return undefined;
+            const { rows } = await client.query<MailRow>(`
+                SELECT * FROM pma_platform.user_or_agent_messages
+                WHERE session_id=$1 AND conversation_id=$2 AND state IN ('pending','sending')
+                  AND ($3::text IS NULL OR state='pending')
+                  AND ($3 IS DISTINCT FROM 'steer' OR mode='steer')
+                ORDER BY (state='sending') DESC, position LIMIT 2
+            `, [target.sessionId, target.conversationId, boundary ?? null]);
+            const reserved = rows[0];
+            if (!reserved) return;
             if (reserved.state === "pending") {
                 await client.query("UPDATE pma_platform.user_or_agent_messages SET state='sending' WHERE id=$1", [reserved.id]);
             }
-            return { ...message({ ...reserved, state: "sending" }), hasMore: reserved.has_more };
+            return { ...message({ ...reserved, state: "sending" }), hasMore: rows.length > 1 };
         }, { lease });
     }
 

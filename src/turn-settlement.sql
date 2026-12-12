@@ -49,7 +49,7 @@ CREATE CONSTRAINT TRIGGER observe_mail_submission
 AFTER INSERT OR UPDATE OF status ON pi_durable.submissions
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
-WHEN (NEW.request_id ~ '^"platform-mail:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"$' AND NEW.record::jsonb ->> 'type' = 'input')
+WHEN (NEW.status <> 'queued' AND NEW.request_id ~ '^"platform-mail:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"$')
 EXECUTE FUNCTION pma_platform.observe_mail_submission();
 
 CREATE OR REPLACE FUNCTION pma_platform.settle_on_terminal_task()

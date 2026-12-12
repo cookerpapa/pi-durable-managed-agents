@@ -78,7 +78,7 @@ export async function applyNativeProjection(client: PoolClient, commits: readonl
                     break;
                 case "submission":
                     if (!submissionStates.has(write.value.status)) throw new Error("Invalid native Submission status");
-                    // Projection stores the latest receipt. The scheduler owns mailbox and Turn settlement.
+                    // Projection stores the latest receipt. Deferred triggers settle mail and the Turn.
                     submissions.set(key, {
                         ...row, conversation_id: write.value.conversationId, status: write.value.status,
                         request_id: write.value.requestId === undefined ? undefined : encodeIndexedString(write.value.requestId),
