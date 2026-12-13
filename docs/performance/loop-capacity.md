@@ -89,7 +89,7 @@ All 480 timed pre-submission traces with 2 ms linger recorded five publications 
 
 Sampling long admissions with `pg_stat_activity` and `pg_blocking_pids` found waits on Projector transactions during warmup. The [initial partition binding](../../src/postgres-projector.ts) and [admission](../../src/tool-operations.sql) both lock the Session fencing row. We did not observe a Projector blocker during the 64-Session measurement windows. These samples identify a possible startup delay. The cause of the 768-Session tail remains unverified.
 
-Production linger remains 2 ms. A [96-Session follow-up](tool-commit-path.md) compares producer delay, progress persistence and two alternatives to the operation memo. Retest both settings at sustained high load on a host with verified thermal headroom. Measure throughput, broker CPU, tool P95/P99 and backlog together before changing the default.
+The [96-Session follow-up](tool-commit-path.md) compared producer delay, progress persistence and two alternatives to the operation memo. The shared writer now uses zero linger. The earlier runs above used the settings shown for each experiment. Sustained multi-Worker throughput, broker CPU, tool P95/P99 and backlog with the new default still need measurement on a host with adequate cooling.
 
 ## Reproduction
 

@@ -8,7 +8,7 @@ export async function connectKafkaWriter(brokers: string, topic: string, onFailu
     const kafka = new client.KafkaJS.Kafka({ kafkaJS: { brokers: brokers.split(",").map((broker) => broker.trim()) } });
     const producer = kafka.producer({
         kafkaJS: { acks: -1, idempotent: true, allowAutoTopicCreation: false },
-        "linger.ms": 2,
+        "linger.ms": 0,
         partitioner: "murmur2",
     });
     await producer.connect();

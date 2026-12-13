@@ -364,6 +364,12 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             });
             expect(worker.stats.parks).toBe(1);
             expect(addresses).toHaveLength(1);
+            const { sessionId, taskId, ...operation } = addresses[0];
+            const readMemo = async () => (await pool.query(
+                "SELECT record::json #> '{memos,pma.operation}' AS memo FROM pi_durable.tasks WHERE session_id=$1 AND id=$2",
+                [sessionId, taskId],
+            )).rows[0].memo;
+            expect(await readMemo()).toEqual(operation);
             await mail.accept(a, user("steer after tool"));
             await delay(100);
             expect((await turns.active(a.sessionId))?.state).toBe("sleeping");
@@ -374,6 +380,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             expect(inputs[0]).toContain("completed once");
             expect(inputs[0]).toContain("steer after tool");
             expect(addresses).toHaveLength(1);
+            expect(await readMemo()).toBeNull();
             expect(await replies.accept(addresses[0], "again")).toBe("closed");
             expect(
                 (

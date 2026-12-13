@@ -42,4 +42,8 @@ We killed the Worker process before the first admission, immediately after admis
 
 A shorter deadline exposed the difference. With 300 ms allowed and takeover after more than two seconds, the current memo prevented a never-admitted request from starting. First admission instead granted a new deadline 2,560 ms later and dispatched it. When the executor had already accepted, retries recovered the original deadline and did not dispatch again. Preserving the original pre-admission cutoff requires durable evidence before the failure.
 
-The next useful change to evaluate is zero linger alone under sustained multi-Worker traffic on a host with adequate cooling. It preserves the existing deadline and progress semantics. Compare broker CPU, sustained projection backlog and P99 alongside P95 before changing the default.
+## Selected setting
+
+The shared Kafka writer now uses `linger.ms=0`. Idempotence, all-ISR acknowledgments, Session partitioning and the wait for the delivery offset remain in place. The Worker retains `persistWithinMs=0` and the pre-dispatch operation memo. Sustained multi-Worker testing on a host with adequate cooling remains open.
+
+A post-change smoke run used the maintained runtime with one Worker, 96 Sessions and a 17-second measurement. Commit P95 was 2.20 ms and tool start P95 was 12.30 ms. Across ramp, warmup, measurement and drain, 21,711 native batches matched the projection cursor and 655 dispatches produced 655 tool results. A separate process-kill check recovered the same operation metadata under a new lease. A previously admitted request returned duplicate. A never-admitted request whose deadline had passed produced no dispatch.

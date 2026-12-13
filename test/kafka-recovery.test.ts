@@ -28,6 +28,33 @@ const databaseUrl = process.env.PMA_TEST_DATABASE_URL;
 const brokers = process.env.PMA_TEST_KAFKA_BROKERS;
 const crashPostgres = process.env.PMA_TEST_RESTART_POSTGRES;
 
+it("sends without a batching delay and waits for Kafka's delivery report", async () => {
+    const producer = new KafkaJS.Kafka({ kafkaJS: { brokers: ["localhost:9092"] } }).producer();
+    const create = vi.spyOn(KafkaJS.Kafka.prototype, "producer").mockReturnValue(producer);
+    vi.spyOn(producer, "connect").mockResolvedValue(undefined);
+    vi.spyOn(producer, "disconnect").mockResolvedValue(undefined);
+    let confirm!: (records: KafkaJS.RecordMetadata[]) => void;
+    const send = vi.spyOn(producer, "send").mockReturnValue(new Promise(resolve => { confirm = resolve; }));
+    try {
+        const writer = await connectKafkaWriter("localhost:9092", "sessions");
+        expect(create).toHaveBeenCalledWith(expect.objectContaining({
+            "linger.ms": 0,
+            kafkaJS: expect.objectContaining({ idempotent: true, acks: -1 }),
+        }));
+        const sessionId = randomUUID();
+        const published = writer.publish({ kind: "fence", sessionId, epoch: "2" });
+        expect(send).toHaveBeenCalledWith(expect.objectContaining({
+            messages: [expect.objectContaining({ key: sessionId })],
+        }));
+        expect(await Promise.race([published, Promise.resolve("pending")])).toBe("pending");
+        confirm([{ topicName: "sessions", partition: 1, errorCode: 0, baseOffset: "42" }]);
+        await expect(published).resolves.toMatchObject({ partition: 1, offset: 42n });
+        await writer.disconnect();
+    } finally {
+        vi.restoreAllMocks();
+    }
+});
+
 it("closes a cached Harness after five idle minutes", async () => {
     vi.useFakeTimers();
     const close = vi.fn(async () => {});
