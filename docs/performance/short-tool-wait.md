@@ -1,16 +1,16 @@
 # Short waits for durable tool replies
 
-Study based on `64da00f`, 2026-12-13. The experiments used isolated copies of the Worker. In the maintained runtime, SessionJobs.wait still requests Pi Task sleep on admission. This alone does not release a Worker slot. The candidate retains synchronous admission, the operation memo, the reply store and the original deadline.
+Study based on `64da00f`, 2026-12-13. The original experiments used isolated copies of the Worker. The baseline requests Pi Task sleep on admission. This alone does not release a Worker slot. Both versions retain synchronous admission, the operation memo, the reply store and the original deadline.
 
-## Proposed delivery rules
+## Delivery rules
 
-1. Before calling the execution service, the current lease owner registers a local waiter for the Task and operation UUID. This catches a completion that beats the admission response.
-2. The receiver still commits the first valid reply to PG. Its existing directed hint wakes the Worker. Extend the Worker's current query for ready operations to return the result body for local waiters. Keep the ordinary signal path for other operations.
+1. Before calling the execution service, the current lease owner observes the committed operation memo. A fresh `execute` checkpoint with `replay: "safe"` enables a local waiter for this Task and operation UUID. This catches a completion that beats the admission response.
+2. The receiver commits the first valid reply to PG. Its existing directed hint wakes the Worker. The query for ready operations returns the result body for local waiters. Other operations keep the ordinary signal path.
 3. After acceptance, wait for up to 500 ms, bounded by the original deadline. Resolve a matching waiter directly with the committed body. Pi writes the canonical result through its normal tool completion. Suppress repeat delivery until the Task finishes.
-4. If the wait expires or the scheduler needs capacity, remove the waiter synchronously and return the usual Pi sleep request. Recheck ready operations once at this transition to cover a missed notification. A signal racing the sleep commit remains available to the sleeping Task. A late result for a closed Task cannot reopen it.
+4. If the wait expires or the scheduler needs capacity, stop accepting local delivery synchronously and return the usual Pi sleep request. On observing the sleep commit, remove the waiter and recheck ready operations once. This covers a lost hint and a result saved during the transition. A late result for a closed Task cannot reopen it.
 5. Stop interrupts the local wait, and abort cleanup checks PG for an already saved result. The projected terminal Task still retires the operation. On loss of the lease the local waiter is disposable. The replacement can read a saved result or use the same operation identity with the existing admission check.
 
-The experiment used a replay-safe Pi wrapper backed by the deduplicating executor. An arbitrary non-idempotent external action remains subject to the execution service's single dispatch decision. A replay-unsafe Pi tool can have different recovery behavior before parking and needs its own review.
+The experiment used a replay-safe Pi wrapper backed by the deduplicating executor. An arbitrary non-idempotent external action remains subject to the execution service's single dispatch decision. A replay-unsafe Pi tool still requests immediate sleep.
 
 ## Measured cost
 
@@ -25,6 +25,19 @@ The [continuous driver](../../test/tool-replies/capacity.mjs) ran with one Worke
 The fast path removed five Pi batches per call. The paced workload completed about 3.5 calls/s in each case. The measurements do not establish higher maximum concurrency. Kafka latency runs were interrupted by the benchmark's temperature guard and excluded. The separate process-loss tests below ran with real Kafka.
 
 In a second PG trial, each Session ran eight sequential calls with a fixed delay. At 50 ms both windows handled all eight replies directly. At 250 ms the 150 ms window parked all eight, while the 500 ms window parked none. At 600 ms both parked all eight. The wait covers durable delivery. In a separate near-boundary trace, five of eight 130 ms calls missed a 150 ms window as the reply save finished late. The slowest of those saves returned about 230 ms after callback entry. Its cause remains unverified.
+
+## Integrated Kafka comparison
+
+On Debian 13 the unchanged continuous driver compared the baseline at `7a9d3d3` and the integrated Worker in both orders. The test used 128 active Sessions, eight Worker processes, two Projectors, three local Kafka brokers, PostgreSQL 17.12 and a separate HTTP executor simulating a 50 ms job. The driver and its children ran on logical CPUs 16, 20, 24 and 28. Run `PMA_TEST_WARM_SECONDS=5 node test/tool-replies/capacity.mjs kafka 128 14` with a disposable PG database and the three broker addresses. Each window covered all 128 Sessions.
+
+| Order | Version | Dispatches including drain | Pi batches/call | Commit P95 ms | Tool start P95 ms | Request to afterTools P95 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Immediate sleep | 795 | 33.16 | 2.88 | 18.60 | 87.89 |
+| 2 | Interruptible wait | 796 | 28.16 | 2.64 | 15.96 | 71.70 |
+| 3 | Interruptible wait | 797 | 28.16 | 2.49 | 16.52 | 73.53 |
+| 4 | Immediate sleep | 795 | 33.16 | 2.83 | 18.23 | 85.20 |
+
+Tool start spans model response to admission. Request to afterTools spans the HTTP request through Pi processing the result. The two intervals overlap. Both integrated runs wrote about 15% fewer batches per call. At 28.5–28.6 dispatches/s, all four runs drained with matching native sequence and projection counts, one result per dispatch and zero outstanding operations. These fixed-load runs measure latency and write volume. Maximum concurrency remains unmeasured for this version.
 
 ## Slot pressure
 
@@ -49,8 +62,8 @@ With a three-broker Kafka cluster, a real Projector, PG and a simulated executor
 | Same cut followed by Stop | Saved output retained, no further model call |
 | Reply saved while no Worker owned delivery | Replacement found the result on startup |
 
-These process-loss checks used the first local-wait prototype. The pressure-aware variant was separately exercised with PG and the parking regression suite. The PG checks covered an early and duplicate result, a reply between waiter removal and the sleep commit, a deliberately omitted notification, mixed parallel calls, a deadline shorter than the wait, and Stop. A three-second test wait was interrupted by Stop in about 28 ms. The pressure-aware prototype passed 29 regression tests with three Kafka tests skipped. It needs a combined Kafka handoff and load test before rollout.
+All four process-loss checks passed on both the first prototype and the integrated Worker. The [parking suite](../../test/turn-parking.test.ts) also exercises early and duplicate results, unsafe replay policy, a silent reply saved during the sleep transition, parallel calls, Stop, pressure, lease expiry and handoff with delayed Kafka projection.
 
 ## Tradeoffs
 
-There is no new durable table or transport. Local waiters, one bounded timer per waiting call, an extra readiness check for slow calls and possible scheduler traffic on full Workers are the costs to measure. The 500 ms value is a candidate upper bound. It does not extend operation deadlines. Choose the deployment default against representative tool durations, contention and reply sizes.
+There is no new durable table or transport. Each waiting call uses a local waiter and a bounded timer. Slow calls need an additional readiness check and full Workers can send additional reclamation offers. The 500 ms upper bound does not extend operation deadlines. Revisit it against representative tool durations, contention and reply sizes.

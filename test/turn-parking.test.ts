@@ -184,6 +184,10 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const hooks = {
             topic,
             beforePark: async (_r: SessionRecord) => {},
+            beforeAck: async (_address: ReplyAddress) => {},
+            beforeSleep: async () => {},
+            beforeResult: async () => {},
+            replay: "safe" as "safe" | "unsafe",
             loseDispatchAck: false,
             pressure: false,
             timeout: 120_000 as number | null,
@@ -271,6 +275,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const executor = new ToolExecutor(pool, async ({ address }) => {
             addresses.push(address);
             if (hooks.loseDispatchAck) throw Error("Dispatch confirmation lost");
+            await hooks.beforeAck(address);
         });
         const addWorker = (maxSessions = 1, tokensPerSecond = 1_000_000) => {
             const faux = fauxProvider({ tokensPerSecond });
@@ -296,9 +301,9 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                                 name: "job",
                                 description: "simulated operation",
                                 parameters: Type.Object({}),
-                                replay: "safe",
-                                execute: async (args, api, ctx) =>
-                                    jobs.wait(
+                                replay: hooks.replay,
+                                execute: async (args, api, ctx) => {
+                                    const result = await jobs.wait(
                                         api,
                                         ctx,
                                         hooks.timeout,
@@ -307,7 +312,11 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                                             requests.push(request);
                                             return executor.submit(request);
                                         },
-                                    ),
+                                    );
+                                    if (result.kind === "sleep") await hooks.beforeSleep();
+                                    else await hooks.beforeResult();
+                                    return result;
+                                },
                             }),
                         ],
                     }),
@@ -330,6 +339,167 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             launch,
         };
     }
+
+    function toolWrites(records: ProjectionRecord[]) {
+        return records.flatMap(({ record }) => record.kind === "commit"
+            ? record.writes.flatMap(write => write.type === "task" && write.value.kind === "pi.tool" ? [write.value] : [])
+            : []);
+    }
+
+    it.each(["safe", "unsafe"] as const)("handles a reply before admission returns for a %s tool", async replay => {
+        const { addWorker, hooks, records, addresses, requests, errors } = await lab();
+        hooks.replay = replay;
+        const { faux } = addWorker();
+        const a = target();
+        const statuses: string[] = [];
+        hooks.beforeAck = async address => {
+            statuses.push(await replies.accept(address, "early"));
+            statuses.push(await replies.accept(address, "early"));
+            await delay(50);
+        };
+        let output = "";
+        faux.setResponses([runJob(), ({ messages }) => {
+            output = JSON.stringify(messages);
+            return msg("done");
+        }]);
+        await start(a);
+        await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+        expect(statuses).toEqual(["saved", "duplicate"]);
+        expect(output).toContain("early");
+        expect(addresses).toHaveLength(1);
+        expect(requests).toHaveLength(1);
+        const tasks = toolWrites(records);
+        expect(tasks.some(t => t.state.status === "sleeping")).toBe(replay === "unsafe");
+        expect(tasks.filter(t => t.state.status === "terminal")).toHaveLength(1);
+        if (replay === "safe") expect(JSON.stringify(tasks)).not.toContain("pi.signal.");
+        expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+        expect(errors).toEqual([]);
+    });
+
+    async function saveSilently({ sessionId, taskId, id, epoch, deadline }: ReplyAddress) {
+        const result = await pool.query("SELECT pma_platform.accept_tool_reply($1,$2,$3,$4,$5,$6) AS status",
+            [sessionId, taskId, id, epoch, new Date(deadline!), JSON.stringify("silent result")]);
+        expect(result.rows[0].status).toBe("saved");
+    }
+
+    it("preserves an unannounced result on Stop during a local wait", async () => {
+        const { addWorker, addresses, records, errors } = await lab();
+        const { faux, worker } = addWorker();
+        const a = target();
+        faux.setResponses([runJob()]);
+        const first = await start(a);
+        await expect.poll(() => worker.reclaimableSlots, { interval: 10 }).toBe(1);
+        await saveSilently(addresses[0]);
+        const turn = (await turns.active(a.sessionId))!;
+        expect(await turns.requestStop(a.sessionId, turn.id)).toBe("requested");
+        await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+        expect((await mail.status(a, first.id)).submissionStatus).toBe("unanswered");
+        expect(toolWrites(records).some(t => t.state.status === "sleeping")).toBe(false);
+        const results = await pool.query("SELECT record FROM pi_durable.entries WHERE record::json->>'kind'='pi.tool-result'");
+        expect(results.rows).toEqual([{ record: expect.stringContaining("silent result") }]);
+        expect(errors).toEqual([]);
+    });
+
+    it("recovers a locally delivered reply when the lease expires before Pi stores its result", async () => {
+        const { addWorker, hooks, addresses, requests, records, errors } = await lab();
+        const first = addWorker();
+        const a = target(), read = latch(), release = latch();
+        hooks.beforeResult = async () => {
+            read.resolve();
+            await release.promise;
+        };
+        first.faux.setResponses([runJob()]);
+        const original = await start(a);
+        try {
+            await expect.poll(() => first.worker.reclaimableSlots, { interval: 10 }).toBe(1);
+            expect(await replies.accept(addresses[0], "only once")).toBe("saved");
+            await read.promise;
+            expect(toolWrites(records).at(-1)?.state.status).toBe("running");
+            const leases = new SessionLeases(pool, 3000, wake, hooks.topic);
+            expect(await leases.expire({ sessionId: a.sessionId, ...requests[0] })).toBe(true);
+            hooks.beforeResult = async () => {};
+            const second = addWorker();
+            let output = "";
+            second.faux.setResponses([({ messages }) => {
+                output = JSON.stringify(messages);
+                return msg("recovered");
+            }]);
+            await expect.poll(() => mail.status(a, original.id), { timeout: 5000 }).toMatchObject({ submissionStatus: "done" });
+            expect(output).toContain("only once");
+            expect(addresses).toHaveLength(1);
+            expect(requests).toHaveLength(1);
+            expect(toolWrites(records).filter(t => t.state.status === "terminal")).toHaveLength(1);
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+            expect(errors).toEqual([]);
+        } finally {
+            release.resolve();
+        }
+    }, 10000);
+
+    it("delivers a fast and a sleeping sibling separately, even if the second notification is lost", async () => {
+        const { addWorker, hooks, records, addresses, errors } = await lab();
+        const { faux, worker } = addWorker();
+        const a = target();
+        const boundary = latch(), release = latch();
+        hooks.beforeSleep = async () => {
+            boundary.resolve();
+            await release.promise;
+        };
+        let output = "";
+        faux.setResponses([msg([call("job", {}), call("job", {})], { stopReason: "toolUse" }), ({ messages }) => {
+            output = JSON.stringify(messages);
+            return msg("done");
+        }]);
+        await start(a);
+        try {
+            await expect.poll(() => addresses.length, { interval: 10 }).toBe(2);
+            expect(await replies.accept(addresses[0], "direct result")).toBe("saved");
+            await boundary.promise;
+            await saveSilently(addresses[1]);
+        } finally {
+            release.resolve();
+        }
+        await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+        const tasks = toolWrites(records);
+        expect(new Set(tasks.filter(t => t.state.status === "sleeping").map(t => t.id))).toEqual(new Set([addresses[1].taskId]));
+        expect(tasks.filter(t => t.state.status === "terminal")).toHaveLength(2);
+        expect(output).toContain("direct result");
+        expect(output).toContain("silent result");
+        expect(addresses).toHaveLength(2);
+        expect(worker.stats.parks).toBe(0);
+        expect(errors).toEqual([]);
+    });
+
+    it("interrupts a short wait on pressure but keeps the slot until the sleep is durable", async () => {
+        const { addWorker, hooks, addresses, errors, records } = await lab();
+        const { faux, worker } = addWorker();
+        const a = target(), b = target();
+        const boundary = latch(), release = latch();
+        hooks.beforeSleep = async () => {
+            boundary.resolve();
+            await release.promise;
+        };
+        faux.setResponses([runJob(), msg("B"), msg("A")]);
+        await start(a);
+        try {
+            await expect.poll(() => worker.reclaimableSlots, { interval: 10 }).toBe(1);
+            const began = performance.now();
+            await start(b);
+            await boundary.promise;
+            expect(performance.now() - began).toBeLessThan(450);
+            expect(worker.stats.parks).toBe(0);
+            expect((await turns.active(b.sessionId))?.state).toBe("queued");
+            expect(toolWrites(records).some(t => t.state.status === "sleeping")).toBe(false);
+        } finally {
+            release.resolve();
+        }
+        await expect.poll(() => turns.active(b.sessionId)).toBeUndefined();
+        expect(worker.stats.parks).toBe(1);
+        expect(await replies.accept(addresses[0], "original reply")).toBe("saved");
+        await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+        expect(addresses).toHaveLength(1);
+        expect(errors).toEqual([]);
+    });
 
     it.each([false, true])(
         "only trades a real wait for queued work and continues on the same Turn (Kafka %s)",

@@ -4,11 +4,13 @@ import {
     defineExtension,
     hook,
     ToolTask,
+    type CommitPublication,
     type Harness,
     type TaskId,
     type ToolExecutionApi,
     type ToolExecutionResult,
     type ToolPark,
+    type ToolTaskCheckpoint,
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
@@ -61,19 +63,114 @@ export class ToolReplies {
     }
 }
 
+const shortWaitMs = 500;
+
+function localReply(id: string) {
+    let resolve!: (text?: string) => void;
+    const result = new Promise<string | undefined>((done) => { resolve = done; });
+    return { id, result, resolve, state: "pending" as "pending" | "received" | "parking" };
+}
+
+/** One lease's waiters. PG retains the reply until Pi commits the terminal Task. */
+export class ShortToolWaits {
+    private readonly calls = new Map<TaskId, ReturnType<typeof localReply>>();
+    private readonly timers = new Set<() => void>();
+    private readonly changed: (waiting: boolean) => void;
+    private readonly recheck: () => void;
+
+    constructor(changed: (waiting: boolean) => void, recheck: () => void) {
+        this.changed = changed;
+        this.recheck = recheck;
+    }
+
+    observe({ changes }: CommitPublication) {
+        for (const change of changes) {
+            if (change.type !== "task" || change.value.kind !== "pi.tool") continue;
+            const task = change.value;
+            if (task.state.status !== "running") {
+                if (this.calls.delete(task.id) && task.state.status === "sleeping") this.recheck();
+                continue;
+            }
+            // Pi publishes the memo before execute can submit, even if the callback beats the admission ACK.
+            const op = task.memos?.[memo] as Operation | undefined;
+            const checkpoint = task.state.checkpoint as ToolTaskCheckpoint;
+            if (op && checkpoint.phase === "execute" && checkpoint.replay === "safe" && !checkpoint.wake &&
+                !this.calls.has(task.id)) this.calls.set(task.id, localReply(op.id));
+        }
+    }
+
+    pendingIds() {
+        return [...this.calls.values()].filter(call => call.state === "pending").map(call => call.id);
+    }
+
+    offer(task: TaskId, id: string, body: string | null) {
+        const call = this.calls.get(task);
+        if (!call || call.id !== id) return false;
+        if (call.state === "pending") {
+            if (body === null) this.recheck(); // The query began before memo publication.
+            else {
+                call.state = "received";
+                call.resolve(JSON.parse(body) as string);
+            }
+        }
+        return true;
+    }
+
+    get parking() {
+        return [...this.calls.values()].some(call => call.state === "parking");
+    }
+
+    interrupt() {
+        for (const expire of this.timers) expire();
+    }
+
+    async wait(api: ToolExecutionApi, op: Operation, signal?: AbortSignal) {
+        const call = this.calls.get(api.taskId);
+        if (!call || call.id !== op.id) return;
+        signal?.throwIfAborted();
+        if (call.state === "received") return call.result;
+        const expire = () => {
+            if (call.state !== "pending") return;
+            // Keep suppressing signals until Pi publishes sleep, then check once for any missed reply.
+            call.state = "parking";
+            call.resolve();
+        };
+        const ms = op.deadline === null ? shortWaitMs : Math.min(shortWaitMs, op.deadline - api.now());
+        if (ms <= 0) return expire();
+        const timer = setTimeout(expire, ms);
+        signal?.addEventListener("abort", expire, { once: true });
+        this.timers.add(expire);
+        try {
+            if (this.timers.size === 1) this.changed(true);
+            const text = await call.result;
+            signal?.throwIfAborted();
+            return text;
+        } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", expire);
+            this.timers.delete(expire);
+            if (!this.timers.size) this.changed(false);
+        }
+    }
+}
+
 export async function deliverReplies(
     pool: Pool,
     sessionId: string,
     harness: Harness,
     context: Context,
     stopping: () => boolean,
+    local?: ShortToolWaits,
 ) {
-    const { rows } = await pool.query<{ task_id: string; operation_id: string }>(
-        "SELECT task_id,operation_id FROM pma_platform.tool_operations WHERE result IS NOT NULL AND session_id=$1",
-        [sessionId],
+    const { rows } = await pool.query<{ task_id: string; operation_id: string; body: string | null }>(
+        `SELECT task_id, operation_id, CASE WHEN operation_id=ANY($2::uuid[]) THEN result END AS body
+         FROM pma_platform.tool_operations WHERE session_id=$1 AND result IS NOT NULL`,
+        [sessionId, local?.pendingIds() ?? []],
     );
     for (const row of rows) {
+        if (stopping()) return;
         const id = Number(row.task_id) as TaskId;
+        if (local?.offer(id, row.operation_id, row.body)) continue;
         const task = await harness.getTask(id, context);
         const op = task?.memos?.[memo] as Operation | undefined;
         if (task?.kind !== "pi.tool" || op?.id !== row.operation_id || stopping()) continue;
@@ -84,10 +181,12 @@ export async function deliverReplies(
 export class SessionJobs {
     private readonly pool: Pool;
     private readonly lease: SessionLease;
+    private readonly local?: ShortToolWaits;
     private readonly onRefusal: (reason: "fenced" | "stopped") => void;
-    constructor(pool: Pool, lease: SessionLease, onRefusal: (reason: "fenced" | "stopped") => void) {
+    constructor(pool: Pool, lease: SessionLease, onRefusal: (reason: "fenced" | "stopped") => void, local?: ShortToolWaits) {
         this.pool = pool;
         this.lease = lease;
+        this.local = local;
         this.onRefusal = onRefusal;
     }
 
@@ -162,6 +261,9 @@ export class SessionJobs {
             this.onRefusal(status);
         } else if (status !== "accepted" && status !== "duplicate") {
             return { output: [{ type: "text", text: `Tool admission refused (${status}).` }], isError: true };
+        } else if (this.local) {
+            const text = await this.local.wait(api, op, context.abortSignal);
+            if (text !== undefined) return { output: [{ type: "text", text }] };
         }
         return { kind: "sleep", signals: [ready.key(op.id)], ...(op.deadline === null ? {} : { until: op.deadline }) };
     }

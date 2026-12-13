@@ -16,7 +16,7 @@ import { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH, SessionLeaseLost, SessionLeases, type TurnClaim } from "./session-leases.ts";
 import { chooseWaits, durableWait, memoryPressure, type PressureSlot } from "./worker-capacity.ts";
-import { deliverReplies, SessionJobs } from "./tool-replies.ts";
+import { deliverReplies, SessionJobs, ShortToolWaits } from "./tool-replies.ts";
 import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
@@ -46,6 +46,7 @@ type OwnedSession = PressureSlot & {
     turnId: string;
     stop: boolean;
     reply: boolean;
+    short?: ShortToolWaits;
     freezeMail?: () => void;
     epoch: string;
     mailHints: MailHints;
@@ -109,11 +110,12 @@ export function startSessionWorker(options: WorkerOptions) {
     let offered = false;
     let retiring = false;
     const waiting = new Set<OwnedSession>();
+    const interruptible = new Set<OwnedSession>();
     let reported = 0;
     let reclaiming = false;
     function reportWaits() {
         const count = !stopped && !retiring && !claiming && !reclaiming && sessions.size === options.maxSessions
-            ? Math.min(waiting.size, batchSize) : 0;
+            ? Math.min(waiting.size + interruptible.size, batchSize) : 0;
         if (count !== reported && socket?.readyState === WebSocket.OPEN) {
             reported = count;
             socket.send("reclaimable:" + count);
@@ -121,15 +123,23 @@ export function startSessionWorker(options: WorkerOptions) {
     }
 
     function requestReclaim(count: number) {
-        return Promise.all(chooseWaits(waiting, count).map(owner => new Promise<void>(resolve => {
+        const chosen = chooseWaits(waiting, count);
+        for (const owner of interruptible) {
+            if (chosen.length >= count) break;
+            if (!owner.reclaim && !owner.closing && !owner.stop) chosen.push(owner);
+        }
+        return Promise.all(chosen.map(owner => new Promise<void>(resolve => {
             waiting.delete(owner);
+            interruptible.delete(owner);
             owner.reclaim = resolve;
+            owner.short?.interrupt();
             owner.events.emit("progress");
         })));
     }
 
     function stopWork(owner: OwnedSession) {
         waiting.delete(owner);
+        interruptible.delete(owner);
         reportWaits();
         owner.stop = true;
         owner.freezeMail?.();
@@ -268,10 +278,21 @@ export function startSessionWorker(options: WorkerOptions) {
             };
             registry.install(createSubagentExtension(storage));
             if (options.sessionExtensions) {
+                owner.short = new ShortToolWaits(active => {
+                    if (active) {
+                        waiting.delete(owner);
+                        if (stopped || retiring || owner.reclaim) owner.short!.interrupt();
+                        else if (!owner.stop && !owner.closing) interruptible.add(owner);
+                    } else interruptible.delete(owner);
+                    reportWaits();
+                }, () => {
+                    owner.reply = true;
+                    events.emit("progress");
+                });
                 const jobs = new SessionJobs(options.pool, lease, reason => {
                     if (reason === "fenced") loseLease();
                     else stopWork(owner);
-                });
+                }, owner.short);
                 registry.install(jobs.extension());
                 for (const extension of options.sessionExtensions(jobs)) registry.install(extension);
             }
@@ -296,6 +317,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 advance(publication) {
                     committed++;
                     delivery.observe(publication);
+                    owner.short?.observe(publication);
                     if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
                         // The publishing task still counts as active until its invocation unwinds.
                         setImmediate(() => events.emit("progress"));
@@ -349,7 +371,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 }
                 if (owner.reply) {
                     owner.reply = false;
-                    await deliverReplies(options.pool,lease.sessionId,current,context,()=>owner.stop);
+                    await deliverReplies(options.pool,lease.sessionId,current,context,()=>owner.stop,owner.short);
                     if (!owner.stop) current.resume();
                 }
                 if (owner.stop) continue;
@@ -397,7 +419,7 @@ export function startSessionWorker(options: WorkerOptions) {
                     owner.wait=undefined;
                     current.resume();
                 }
-                if (owner.reclaim) {
+                if (owner.reclaim && !owner.short?.parking) {
                     owner.reclaim();
                     owner.reclaim=undefined;
                 }
@@ -412,6 +434,7 @@ export function startSessionWorker(options: WorkerOptions) {
         } finally {
             owner.closing=true;
             waiting.delete(owner);
+            interruptible.delete(owner);
             owner.wait=undefined;
             reportWaits();
             const completed = settled && !abort.signal.aborted;
@@ -582,14 +605,17 @@ export function startSessionWorker(options: WorkerOptions) {
         stats,
         retired,
         get retiring() { return retiring; },
-        get reclaimableSlots() { return waiting.size; },
+        get reclaimableSlots() { return waiting.size + interruptible.size; },
         get activeSessions() { return sessions.size; },
         async stop(graceMs = 30_000): Promise<boolean> {
             stopped = true;
             clearTimeout(reconnect);
             clearInterval(checkMemory);
             clearInterval(repairTimer);
-            for (const owner of sessions.values()) owner.events.emit("progress");
+            for (const owner of sessions.values()) {
+                owner.short?.interrupt();
+                owner.events.emit("progress");
+            }
             socket?.terminate();
             const drained = Promise.all([idleHarnesses.close(), claiming, repairing,
                 ...[...sessions.values()].map((session) => session.finished)]);
