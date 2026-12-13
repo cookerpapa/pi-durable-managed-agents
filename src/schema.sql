@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS pma_platform.user_or_agent_messages (
     id uuid PRIMARY KEY,
     session_id uuid NOT NULL,
     conversation_id bigint NOT NULL CHECK (conversation_id > 0),
-    source text NOT NULL CHECK (source IN ('user', 'agent', 'schedule')),
+    source text NOT NULL CHECK (source IN ('user', 'agent', 'schedule', 'system')),
     sender_id text COLLATE "C" NOT NULL,
     request_key text COLLATE "C" NOT NULL,
     mode text NOT NULL CHECK (mode IN ('steer', 'followUp')),

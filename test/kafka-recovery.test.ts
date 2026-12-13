@@ -515,7 +515,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         }
         await expect.poll(() => worker.activeSessions).toBe(0);
         const agentMail = async () => (await pool.query(
-            "SELECT conversation_id,state FROM pma_platform.user_or_agent_messages WHERE session_id=$1 AND source='agent' ORDER BY position",
+            "SELECT conversation_id,state FROM pma_platform.user_or_agent_messages WHERE sender_id=$1 AND source='agent' ORDER BY position",
             [sessionId],
         )).rows;
         const parentInputs: string[] = [];
@@ -537,13 +537,14 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         await stopProjection();
         try {
             await send(input, "delegate with projection paused");
-            await expect.poll(() => childInputs.length, { timeout: 5_000 }).toBe(1);
-            await expect.poll(() => parentInputs.length).toBe(1);
-            expect((await agentMail()).map(m => m.state)).toEqual(["sending"]);
+            await expect.poll(() => parentInputs.length, { timeout: 5_000 }).toBe(1);
+            expect(childInputs).toHaveLength(0);
+            expect(await agentMail()).toEqual([]);
             expect(parentInputs[0]).not.toContain("PRIVATE_ANSWER");
         } finally {
             resumeProjection();
         }
+        await expect.poll(() => childInputs.length, { timeout: 15_000 }).toBe(1);
         await expect.poll(() => worker.activeSessions, { timeout: 10_000 }).toBe(0);
         expect((await agentMail()).map(m => m.state)).toEqual(["handed_off"]);
         faux.setResponses([
@@ -553,6 +554,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         ]);
         const reply = await send(input, "contact helper");
         await expect.poll(() => mailbox.status(input, reply.id), { timeout: 10_000 }).toMatchObject({ submissionStatus: "done" });
+        await expect.poll(() => childInputs.length, { timeout: 10_000 }).toBe(2);
         await expect.poll(() => worker.activeSessions).toBe(0);
         expect(childInputs).toHaveLength(2);
         expect(childInputs[1]).toContain("EXPLICIT_SECOND_INPUT");

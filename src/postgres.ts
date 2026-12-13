@@ -82,10 +82,11 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            base: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.turns') IS NOT NULL AS base,
+                to_regclass('pma_platform.agent_links') IS NOT NULL AS routes,
                 EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('pma_platform.turns')
                        AND attname='model_snapshot' AND NOT attisdropped) AS turn_model,
                 to_regclass('pma_platform.platform_turns_queued') IS NOT NULL
@@ -190,7 +191,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             );
         `);
         await client.query(await readFile(new URL("./turn-lease-expiry.sql", import.meta.url), "utf8"));
-        if (!schema.session_turns || !schema.turn_leases || !schema.initial_epoch) {
+        if (!schema.routes || !schema.session_turns || !schema.turn_leases || !schema.initial_epoch) {
             await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
         }
         if (schema.single_reservation) {
@@ -210,7 +211,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             await client.query(`SELECT pma_platform.open_next_turn(session_id)
                 FROM (SELECT DISTINCT session_id FROM pma_platform.user_or_agent_messages WHERE state IN ('pending','sending')) waiting`);
         }
-        if (!schema.native_projection || schema.legacy_projection_state) {
+        if (!schema.routes) await client.query(await readFile(new URL("./agent-routing.sql", import.meta.url), "utf8"));
+        if (!schema.routes || !schema.native_projection || schema.legacy_projection_state) {
             await client.query(await readFile(new URL("./native-projection.sql", import.meta.url), "utf8"));
         }
     });

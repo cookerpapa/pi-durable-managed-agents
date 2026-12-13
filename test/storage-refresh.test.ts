@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { LiveDoc, type EntryId, type StorageWrite } from "@earendil-works/pi-durable";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { listAgents, migratePostgres, SessionLeases } from "../src/index.ts";
+import { migratePostgres, SessionLeases } from "../src/index.ts";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
 import { KafkaStorageView } from "../src/kafka-storage-view.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
@@ -47,7 +47,7 @@ describe.skipIf(!connectionString)("Kafka storage refresh", () => {
         await pool.query("INSERT INTO pma_platform.turns (id,session_id) VALUES (gen_random_uuid(),$1)", [sessionId]);
         const [lease] = await leases.claimBatch(1, [], sessionId);
         const store = await KafkaSessionStorage.open(pool, writer, lease, controller.signal);
-        const opened = await openHarness(store, { subagents: true });
+        const opened = await openHarness(store);
         async function flush() {
             const end = records.length;
             await projection.apply(records.slice(at, end));
@@ -113,22 +113,24 @@ describe.skipIf(!connectionString)("Kafka storage refresh", () => {
         }
     });
 
-    it("preserves two running children after their parent has finished", async () => {
+    it("preserves concurrent native Conversations during a storage refresh", async () => {
         const { harness, root, faux, store, confirm, flush, close, records } = await setup();
         const release = gate<void>();
         const children = vi.fn(async () => {
             await release.promise;
             return fauxAssistantMessage("child finished");
         });
-        const respond: FauxResponseFactory = ({ messages }) =>
-            messages.some(m => m.role === "toolResult") ? fauxAssistantMessage("both assigned") : children();
-        faux.setResponses([
-            fauxAssistantMessage(["branch", "fresh"].map(mode =>
-                fauxToolCall("subagent", { task: "report", context: mode })), { stopReason: "toolUse" }),
-            respond, respond, respond,
-        ]);
+        faux.setResponses([fauxAssistantMessage("parent finished"), children, children]);
         try {
             const input = await root.submit({ type: "input", content: "delegate", requestId: "parent" }, context);
+            expect((await input.wait(context)).status).toBe("done");
+            const model = faux.getModel();
+            for (const content of ["one", "two"]) {
+                const cv = await harness.createConversation({
+                    ownership: { kind: "ownerless" }, agent: { model: { provider: model.provider, modelId: model.id } },
+                }, context);
+                await cv.submit({ type: "input", content }, context);
+            }
             await expect.poll(() => children.mock.calls.length).toBe(2);
             expect((await input.wait(context)).status).toBe("done");
             const proof = await confirm();
@@ -143,7 +145,7 @@ describe.skipIf(!connectionString)("Kafka storage refresh", () => {
             await harness.waitForIdle(context);
             await flush();
             expect(children).toHaveBeenCalledTimes(2);
-            expect(await listAgents(store, context)).toHaveLength(2);
+            expect((await store.scanConversations({}, 10, undefined, context)).items).toHaveLength(3);
             expect((await store.scanSubmissions({ status: "done" }, 10, undefined, context)).items).toHaveLength(3);
             expect((await harness.inspect(context)).tasks).toHaveLength(0);
         } finally {

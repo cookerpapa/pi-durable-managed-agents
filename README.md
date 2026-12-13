@@ -8,14 +8,13 @@ Use Node.js 22.19 or later and an existing PostgreSQL database. Use a persistent
 
 ```ts
 import { Pool } from "pg";
-import { Harness } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { migratePostgres, PostgresStorage } from "./src/index.ts";
+import { migratePostgres, openAgentHarness, PostgresStorage } from "./src/index.ts";
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 await migratePostgres(pool);
 const storage = await PostgresStorage.open(pool, sessionId);
-const harness = await Harness.open(storage, { models, registry }, context);
+const harness = await openAgentHarness(storage, { models, registry }, context);
 harness.resume();
 ```
 
@@ -29,20 +28,22 @@ The Worker streams text and thinking to Pi and forwards tool calls with the succ
 
 ## Subagents
 
-The Worker installs `createSubagentExtension(storage, post)` with a lease-bound platform mailbox sender. The tool takes a task, an optional Session-wide name and a context mode.
+Each managed agent has its own Session UUID, root Conversation, Turn, workspace choice and execution lease. The Worker installs `createSubagentExtension(storage)`. Use `openAgentHarness` for managed storage. On first opening a child, it initializes the root before running Pi so Pi discovers inherited history and its compaction boundary.
 
-- `branch` forks the parent Conversation at the cutoff of the model request that produced the call. The tool saves that cutoff in the generation Task's native memo before the tool round starts.
-- `fresh` creates a child with its own empty transcript and the parent's agent configuration.
+`subagent` takes a task, an optional name unique within the agent family, and a context mode.
 
-Each child is an independent ownerless Pi Conversation in the same Harness. The native `pma.agent` document stores its management parent, name and creating Task ID. Branch ancestry controls visible history independently of that relationship. The tool returns the child ID, name and assignment message ID after mailbox acceptance. The parent can finish immediately. Each agent keeps its own final answers and can delegate again.
+- `branch` shares immutable ancestor Entries through the model request's cutoff. It inherits the agent configuration at that Entry. New IDs start above the cutoff. The child's first submission and all new work belong to its own Session.
+- `fresh` starts with an empty transcript and the parent's agent configuration at delegation. Both modes inherit the delegating Turn's workspace and start with a new provider identity.
 
-`send_message` accepts a Conversation ID, an agent name, `"main"` or `"parent"`, plus a message and either `"steer"` or `"followUp"`. An unnamed child gets `agent-<conversation ID>`. Use `listAgents(storage, context)` to list the child identities.
+The tool returns a submission acknowledgment and the allocated Session UUID. Keep that UUID for subsequent messages. An unnamed agent gets `agent-<UUID>`. Use `listAgents(pool, sessionId)` to read the projected family members. The caller must authorize access to the supplied Session.
+
+`send_message` accepts a Session UUID, an agent name, `"main"` or `"parent"` in the same family. Only explicit messages pass between agents. A child's final answer stays in its own history.
 
 ```json
 {"target":"parent","mode":"steer","message":"The tests passed."}
 ```
 
-Assignments and replies use the same platform mailbox. The sending Tool Task supplies the stable request key. Replaying a creation or delivery after a lost acknowledgment resolves the same child and mail. Local delivery wakes the owning Worker after the mailbox commit. A previously idle recipient can start while another agent runs in the same Turn.
+A Tool Result acknowledges submission. The deferred PG trigger processes successful native results in commit order after fencing. Delegation creates the child and its assignment atomically. A following message can reference the new child even when projection lags. Unavailable recipients and name conflicts produce a single `system` steer back to the sender, including the failed request. The notice wakes an idle sender or waits for its next input boundary. Infrastructure errors roll back projection and the delivery together.
 
 ## Platform mailbox
 
@@ -65,18 +66,18 @@ const accepted = await mail.accept(target, {
 });
 ```
 
-User, Agent, and schedule mail choose `steer` or `followUp`. The choice is stored when the mail arrives.
+Platform ingress accepts user and schedule mail. Agent mail and system notices come from projected tool receipts. The mailbox stores the original `steer` or `followUp` mode.
 
-Admission uses one PostgreSQL function call with synchronous commit. A Session with pending mail can have one queued or running Turn, with its shared Workspace, sandbox type and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for all Conversations. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending mail remains editable until reserved.
+External admission uses one PostgreSQL function call with synchronous commit. Projected mail shares the sender’s transaction and recovery boundary. A Session with pending mail can have one queued or running Turn, with its workspace, sandbox type and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for all Conversations. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending user mail remains editable until reserved.
 
-Each Conversation takes at most one platform message per boundary.
+The Conversation takes a batch at each input boundary.
 
 - At `afterTools`, a local hint lets the Worker skip empty checks. One reservation takes all pending steers. Pi adopts them together from its native Inbox.
 - At `onYield`, one reservation takes all pending steers and the earliest follow-up in mailbox order. Once Pi commits the answer and clears the run, the Worker starts the next run with this batch. Later mail waits for its next boundary or Turn.
 
 Each input keeps a separate request ID, Submission and Entry. The Worker tracks reservations through `harness.observeCommits`. A replacement reuses the projected receipts and outstanding reservations. If a failed run left inputs queued, one Pi transaction places those inputs and starts their generation.
 
-Use `PlatformTurns.configure` with the recipient's Conversation ID to set the desired model, thinking level and instructions. Only the root can set the shared Workspace. Each new run applies its Conversation's settings to `pi.agent` in the input commit. A steer during a run and a resumed generation retain the settings already in use. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
+Use `PlatformTurns.configure` with the recipient's Conversation ID to set the desired model, thinking level and instructions. Each managed agent sets its workspace through its own Session's root. Each new run applies its Conversation's settings to `pi.agent` in the input commit. A steer during a run and a resumed generation retain the settings already in use. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
 
 Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.
 
@@ -125,9 +126,9 @@ On normal completion, the transaction projecting the final native batch settles 
 
 On a cold open, the Kafka Worker reads Conversations, live Tasks, queued and placed Submissions, documents, draft references and Session counters in one short snapshot. It preloads terminal results named by waiting Tasks and recent task wakes in one batched query. Other completed Tasks and settled Submissions stay in PostgreSQL until requested. IDs restored at open stay local when their status changes. Historical scans merge both sources in ID order, including across warm reuse.
 
-Pi checks request IDs before admission. The Worker always checks local receipts, even when projection lags. For a platform letter reserved under the current lease it can skip looking for a historical settlement during that delivery, since projection would already have removed the letter from the deliverable set. Other retries, including child submissions, can recover the original receipt by Conversation and request ID.
+Pi checks request IDs before admission. The Worker always checks local receipts, even when projection lags. For a platform letter reserved under the current lease it can skip looking for a historical settlement during that delivery, since projection would already have removed the letter from the deliverable set. Other retries can recover the original receipt by Conversation and request ID.
 
-Pi requests older Entries from PostgreSQL by ID, head marker or page, using the existing indexes. Each local storage view uses its snapshot's `next_id` to bound those queries. A new Fork uses the local parent links and their inclusive cutoffs even while projection lags. Pi selects the active context from the latest visible head marker. A Conversation without a marker can still need its entire history.
+Pi requests older Entries from PostgreSQL by ID, head marker or page, using the existing indexes. Each local storage view uses its snapshot's `next_id` to bound those queries. Native same-Session forks use local parent links during projection lag. An independent branch becomes claimable only after projection has accepted its source and cutoff. Its storage reads ancestor ranges together, excluding later writes by every ancestor. Pi selects the active context from the latest visible head marker. A Conversation without a marker can still need its entire history.
 
 Each Worker opens one idempotent Kafka producer. A single Storage adapter owns each Session's lease, epoch, ID allocator and ordered commits. Its replaceable view retains new records after Kafka acknowledgement and charges each distinct historical record fetched from PostgreSQL once against the idle budget.
 
@@ -137,7 +138,9 @@ The model adapter forwards streaming text and thinking and delivers tool calls w
 
 For each partition, PG commits the native rows, draft references, effective writer epoch, and next Kafka offset together with `synchronous_commit=off`. The Projector applies consecutive accepted commits with bulk SQL. Document creation, copying and retirement follow the native storage path at their original positions in the same transaction. After a disconnect or a partition reassignment, the Projector rereads PG's committed position and resumes there. After a PG process crash, PostgreSQL first recovers its data from WAL, then the Projector reapplies any lost asynchronous tail from Kafka. Retain the Kafka prefix required by both partition positions and active drafts. For recovery experiments, disable time and size expiry on the test topic.
 
-Drain outstanding delegations and previous writers before upgrading the scheduler, Workers and Projectors together. Start the fence publisher. The migration moves `conversation_settings.desired_model` into `desired_agent.model` and drops `turns.model_snapshot`. Existing queued work takes the desired model at run admission. Existing historical tool-owned Conversations retain their original history. Only children created by the new extension get a `pma.agent` identity. The queue migration builds `platform_turns_queued` and drops `platform_turns_claimable` in one transaction. Allow time for the index build on large Turn tables. The mailbox migration removes the single-reservation index and restores outstanding queued platform submissions to `sending`. It admits a Turn for any of those Sessions that already settled and can run. The scheduler and Workers must agree on the Kafka topic and lease admission rules. If the previous deployment registered a pg_cron job, remove its `pma-turn-lease-expiry:<application database>` job in the cron metadata database under the role that registered it.
+Drain old delegations, mail and writers, then project the remaining Kafka records before deploying the matched roles. The migration adds `pma_platform.agent_links`, enables system notices, and removes the lease-based sender overload of `accept_mail`. Old Conversations remain in their original Session. They are not converted into independently addressable agents. New delegation results use the new routing protocol. Preserve linked ancestry when retaining Entries. Physical removal of a referenced cutoff is restricted. Subtree deletion and GC policy are outside this release.
+
+The queue migration builds `platform_turns_queued` and drops `platform_turns_claimable` in one transaction. Allow time for the index build on large Turn tables. The mailbox migration removes the single-reservation index and restores outstanding queued platform submissions to `sending`. It admits a Turn for any of those Sessions that already settled and can run. The scheduler and Workers must agree on the Kafka topic and lease admission rules. If the previous deployment registered a pg_cron job, remove its `pma-turn-lease-expiry:<application database>` job in the cron metadata database under the role that registered it.
 
 The Kafka recovery suite uses a disposable PostgreSQL instance and a three-broker Kafka test cluster. Set `PMA_TEST_DATABASE_URL` and `PMA_TEST_KAFKA_BROKERS` and run `npm test -- test/kafka-recovery.test.ts`. The suite tests lease expiration through the fence publisher. For the PG crash case, set `PMA_TEST_RESTART_POSTGRES` to a test-only executable that stops this isolated database in immediate mode and starts it again. The test instance needs a sufficiently delayed asynchronous WAL flush to exercise loss of the acknowledged tail.
 

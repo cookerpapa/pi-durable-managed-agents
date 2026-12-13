@@ -165,6 +165,8 @@ export class KafkaSessionStorage implements Storage {
         };
     }
 
+    get initialAgent() { return this.view.initialAgent; }
+
     get estimatedBytes(): number {
         return 64 * 1024 + (this.view.storedBytes + this.view.appendedBytes) * ESTIMATED_HEAP_FACTOR;
     }

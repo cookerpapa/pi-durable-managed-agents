@@ -1,28 +1,30 @@
-import { defineDoc, ROOT_CONVERSATION_ID, type ConversationId, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord/context";
+import type { Pool } from "pg";
 
-type AgentIdentity = { name: string; parentConversationId: ConversationId; creationTaskId: TaskId };
+export type AgentIdentity = {
+    sessionId: string;
+    parentSessionId: string;
+    creationTaskId: number;
+    forkEntryId: number | null;
+    name: string;
+};
 
-export const AgentIdentityDoc = defineDoc<Partial<AgentIdentity>>({
-    kind: "pma.agent", scope: "conversation", version: 1, history: "latest", fork: "initial",
-    initial: () => ({}), checkpointWhen: () => true,
-});
-
-export async function listAgents(storage: Storage, context: Context) {
-    const agents: ({ conversationId: ConversationId } & AgentIdentity)[] = [];
-    let cursor: Cursor | undefined;
-    do {
-        const page = await storage.scanConversations({}, 128, cursor, context);
-        for (const { id } of page.items) {
-            if (id === ROOT_CONVERSATION_ID) continue;
-            const doc = await storage.findDocument({
-                scope: { kind: "conversation", conversationId: id }, kind: AgentIdentityDoc.definition.kind,
-            }, "current", context);
-            if (!doc) continue;
-            const record = await storage.document(doc.id, "current", context);
-            if (record?.value.creationTaskId) agents.push({ ...record.value as AgentIdentity, conversationId: id });
-        }
-        cursor = page.next;
-    } while (cursor);
-    return agents;
+export async function listAgents(pool: Pool, sessionId: string): Promise<AgentIdentity[]> {
+    const { rows } = await pool.query(
+        `
+        SELECT a.child_session_id, a.parent_session_id, a.creation_task_id, a.fork_entry_id, a.name
+        FROM pma_platform.agent_links a
+        JOIN pma_platform.conversation_settings c ON c.session_id=a.child_session_id AND c.conversation_id=1
+        WHERE a.root_session_id=coalesce(
+          (SELECT root_session_id FROM pma_platform.agent_links WHERE child_session_id=$1), $1::uuid)
+        ORDER BY a.name
+    `,
+        [sessionId],
+    );
+    return rows.map((row) => ({
+        sessionId: row.child_session_id,
+        name: row.name,
+        parentSessionId: row.parent_session_id,
+        creationTaskId: Number(row.creation_task_id),
+        forkEntryId: row.fork_entry_id === null ? null : Number(row.fork_entry_id),
+    }));
 }

@@ -2,14 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { ConversationId, SubmissionRecord, UserInput } from "@earendil-works/pi-durable";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
-import { assertSessionWrite, lockSessionFencing, SessionLeaseLost, type SessionLease } from "./session-leases.ts";
+import { assertSessionWrite, lockSessionFencing, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { UserMailMode } from "./user-mailbox.ts";
 
 export type MailTarget = { sessionId: string; conversationId: ConversationId };
-export type MailSource = "user" | "agent" | "schedule";
+export type MailSource = "user" | "agent" | "schedule" | "system";
 export type MailDraft = {
-    source: MailSource;
+    source: "user" | "schedule";
     senderId: string;
     requestKey: string;
     mode: UserMailMode;
@@ -73,27 +73,18 @@ export class PlatformMailbox {
         this.wake = wake;
     }
 
-    async accept(target: MailTarget, draft: MailDraft, lease?: SessionLease) {
+    async accept(target: MailTarget, draft: MailDraft) {
         checkMode(draft.mode);
+        if (!["user", "schedule"].includes(draft.source)) throw new Error("Invalid mail source");
         if (!draft.senderId.trim() || !draft.requestKey.trim()) throw new Error("Mail requires a sender and request key");
-        if (lease && lease.sessionId !== target.sessionId) throw new SessionLeaseLost(target.sessionId);
         const id = randomUUID();
-        const values = [target.sessionId, target.conversationId, draft.source, draft.senderId, draft.requestKey,
-            draft.mode, JSON.stringify(draft.content), id, lease?.leaseId ?? null];
-        try {
-            const { rows: [saved] } = await this.pool.query<MailRow & { opened: boolean }>(
-                "SELECT (a.mail).*,a.opened FROM pma_platform.accept_mail($1,$2,$3,$4,$5,$6,$7,$8,$9) a", values,
-            );
-            if (saved.id === id && (saved.opened || !lease)) {
-                this.wake?.markDirty(saved.opened ? undefined : target);
-            }
-            return message(saved);
-        } catch (error) {
-            if (error instanceof Error && "code" in error && error.code === "PMA01") {
-                throw new SessionLeaseLost(target.sessionId);
-            }
-            throw error;
-        }
+        const { rows: [saved] } = await this.pool.query<MailRow & { opened: boolean }>(
+            "SELECT (a.mail).*,a.opened FROM pma_platform.accept_mail($1,$2,$3,$4,$5,$6,$7,$8) a",
+            [target.sessionId, target.conversationId, draft.source, draft.senderId, draft.requestKey,
+                draft.mode, JSON.stringify(draft.content), id],
+        );
+        if (saved.id === id) this.wake?.markDirty(saved.opened ? undefined : target);
+        return message(saved);
     }
 
     /** Look up delivery and the committed native Entry receipt in one PostgreSQL snapshot. */

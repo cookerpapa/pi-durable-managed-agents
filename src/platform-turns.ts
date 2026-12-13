@@ -1,3 +1,4 @@
+import { agentInstructions } from "./agent-harness.ts";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import type { MailTarget } from "./platform-mailbox.ts";
@@ -42,11 +43,15 @@ export class PlatformTurns {
     }
 
     async settings(target: MailTarget): Promise<AgentSettings | undefined> {
-        const result = await this.pool.query<{ desired_agent: AgentSettings }>(
-            "SELECT desired_agent FROM pma_platform.conversation_settings WHERE session_id=$1 AND conversation_id=$2",
+        const result = await this.pool.query<{ desired_agent: AgentSettings; child: boolean }>(
+            `SELECT desired_agent, EXISTS(SELECT 1 FROM pma_platform.agent_links WHERE child_session_id=$1) AS child
+             FROM pma_platform.conversation_settings WHERE session_id=$1 AND conversation_id=$2`,
             [target.sessionId, target.conversationId],
         );
-        return result.rows[0]?.desired_agent;
+        const row = result.rows[0];
+        if (!row?.child) return row?.desired_agent;
+        const { model, thinkingLevel, instructions } = row.desired_agent;
+        return { model, thinkingLevel, instructions: agentInstructions(instructions) };
     }
 
     finishEmpty(lease: SessionLease, turnId: string) {

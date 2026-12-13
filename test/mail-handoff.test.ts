@@ -19,11 +19,21 @@ const tool = () => fauxAssistantMessage(fauxToolCall("echo", { text: "tool" }), 
 
 describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", () => {
     let pool: Pool;
+    const database = "pma_handoff_" + randomUUID().replaceAll("-", "");
+    let admin: Pool;
     beforeAll(async () => {
-        pool = new Pool({ connectionString });
+        admin = new Pool({ connectionString });
+        await admin.query("CREATE DATABASE " + database);
+        const url = new URL(connectionString!);
+        url.pathname = "/" + database;
+        pool = new Pool({ connectionString: url.href });
         await migratePostgres(pool);
     });
-    afterAll(() => pool?.end());
+    afterAll(async () => {
+        await pool?.end();
+        await admin.query("DROP DATABASE " + database);
+        await admin.end();
+    });
 
     async function scenario(subagents = false) {
         const sessionId = randomUUID();
@@ -61,10 +71,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease,
                 undefined, undefined, undefined, storage.beginReservedDelivery.bind(storage));
             const opened = await openHarness(storage, {
-                subagents, post: async draft => (await mailbox.accept({ sessionId, conversationId: draft.target }, {
-                    source: "agent", senderId: String(draft.sender), requestKey: draft.requestKey,
-                    mode: draft.mode, content: draft.content,
-                }, lease)).id,
+                subagents,
                 extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
             });
             harness = opened.harness;
@@ -161,7 +168,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         }
     });
 
-    it.each(["branch", "fresh"])("reuses a %s child and its mail after losing the assignment acknowledgement", async (mode) => {
+    it.each(["branch", "fresh"])("recovers an acknowledged %s without posting the assignment twice", async mode => {
         const { sessionId, initial, start, records, takeover, flush, first, status } = await scenario(true);
         initial.faux.setResponses([
             fauxAssistantMessage(fauxToolCall("subagent", { task: "check", context: mode }), { stopReason: "toolUse" }),
@@ -169,31 +176,21 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         ]);
         await start(initial);
         const cut = records.findIndex(({ record }) => record.kind === "commit" && record.writes.some(w =>
-            w.type === "conversation" && w.value.id !== ROOT_CONVERSATION_ID));
+            w.type === "entry" && w.value.kind === "pi.tool-result"));
         expect(cut).toBeGreaterThan(0);
-        const assignments = async () => (await pool.query(
-            "SELECT id,conversation_id,state FROM pma_platform.user_or_agent_messages WHERE session_id=$1 AND source='agent'", [sessionId],
-        )).rows;
-        const posted = await assignments();
-        expect(posted).toEqual([{ id: expect.any(String), conversation_id: expect.any(String), state: "pending" }]);
+        expect(await listAgents(pool, sessionId)).toHaveLength(0);
         const next = await takeover(cut + 1);
         try {
-            const requests: string[] = [];
-            next.faux.setResponses([({ messages }) => {
-                requests.push(JSON.stringify(messages.filter(m => m.role === "toolResult")));
-                return fauxAssistantMessage("continued");
-            }]);
+            const agents = await listAgents(pool, sessionId);
+            expect(agents).toHaveLength(1);
+            next.faux.setResponses([fauxAssistantMessage("continued")]);
             await start(next);
-            expect(requests).toEqual([expect.stringContaining("Assignment delivered")]);
-            const children = await listAgents(next.storage, context);
-            expect(children).toHaveLength(1);
-            expect(String(children[0].conversationId)).toBe(posted[0].conversation_id);
-            expect(await assignments()).toEqual(posted);
-            next.faux.setResponses([fauxAssistantMessage("child finished")]);
-            await next.delivery.deliverIdle(children[0].conversationId, context);
-            await next.harness.waitForIdle(context);
             await flush();
-            expect(await assignments()).toEqual([{ ...posted[0], state: "handed_off" }]);
+            expect(await listAgents(pool, sessionId)).toEqual(agents);
+            const child = agents[0];
+            expect(child.forkEntryId !== null).toBe(mode === "branch");
+            expect((await pool.query("SELECT source,state FROM pma_platform.user_or_agent_messages WHERE session_id=$1",
+                [child.sessionId])).rows).toEqual([{ source: "agent", state: "pending" }]);
             expect((await status(first))?.submissionStatus).toBe("done");
         } finally {
             await next.harness.close(context);

@@ -2,11 +2,12 @@ import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
-import { createRegistry, Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
+import { createRegistry, type Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
 import type { KafkaSessionStorage } from "./kafka-storage.ts";
+import { openAgentHarness } from "./agent-harness.ts";
 import { withCompleteToolCalls } from "./complete-tool-calls.ts";
 import { EntryHistoryCache } from "./entry-history-cache.ts";
 import { IdleHarnessCache } from "./idle-harness-cache.ts";
@@ -215,20 +216,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 abort.abort(error);
                 if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
             };
-            registry.install(createSubagentExtension(storage, async (draft) => {
-                abort.signal.throwIfAborted();
-                const target = { sessionId: lease.sessionId, conversationId: draft.target };
-                const message = await mailbox.accept(target, {
-                    source: "agent", senderId: String(draft.sender), requestKey: draft.requestKey,
-                    mode: draft.mode, content: draft.content,
-                }, lease).catch(error => {
-                    deliveryFailed(error);
-                    throw error;
-                });
-                mailHints.mark(target.conversationId);
-                events.emit("progress");
-                return message.id;
-            }));
+            registry.install(createSubagentExtension(storage));
             for (const extension of options.extensions ?? []) registry.install(extension);
             const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, mailHints,
                 abort.signal, deliveryFailed, kafkaStorage?.beginReservedDelivery.bind(kafkaStorage), async conversationId => ({
@@ -237,7 +225,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 }));
             registry.install(delivery.extension);
             if (!harness) {
-                harness = await Harness.open(storage, { models, registry, settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
+                harness = await openAgentHarness(storage, { models, registry, settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
                 stats.harnessOpens++;
             }
             const current = harness;

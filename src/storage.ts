@@ -2,7 +2,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { apply, type Op } from "@earendil-works/chord/delta";
-import { StorageRequestError } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, StorageRequestError } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import type {
 	CommitResult,
@@ -36,6 +36,8 @@ import type {
 	TaskRecord,
 } from "@earendil-works/pi-durable";
 import { inTransaction, SessionQueries, type SqlValue } from "./postgres.ts";
+import { agentMetadata, type AgentMetadata, branchSegments, readBranch, type Segment } from "./branch-history.ts";
+import { lockAgentRoutes } from "./agent-locks.ts";
 import type { CachedEntry, EntryHistoryCache } from "./entry-history-cache.ts";
 import { assertSessionWrite, ensureSessionFencing, type SessionLease } from "./session-leases.ts";
 
@@ -89,7 +91,7 @@ function scanStart(cursor: Cursor | undefined, requested?: ScanOrder, fallback: 
 		throw new StorageRequestError("Invalid storage cursor or scan order");
 	}
 	const ascending = order === "ascending";
-	return { order: order as ScanOrder, after: typeof after === "number" ? after : undefined, ascending, direction: ascending ? "ASC" : "DESC" };
+	return { order: order as ScanOrder, after: typeof after === "number" ? after : undefined, ascending, direction: ascending ? "ASC" as const : "DESC" as const };
 }
 
 function page<T extends { readonly id: Id<string> }>(values: readonly T[], limit: number, order: ScanOrder = "ascending"): Page<T, Cursor> {
@@ -198,6 +200,7 @@ export async function readConversationDocument(
 }
 
 type EntryReadOptions = {
+	branch?: readonly Segment[];
 	history?: EntryHistoryCache;
 	firstLocalId?: number;
 	conversation?: (id: ConversationId) => Promise<ConversationRecord | undefined>;
@@ -247,6 +250,16 @@ export class PostgresEntries {
 			conversation = await this.readConversation(conversationId);
 			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		}
+		const branch = this.options.branch;
+		if (branch?.length && id <= branch[0].hi) {
+			while (conversation?.parent) {
+				if (id > conversation.parent.at) return undefined;
+				conversation = await this.readConversation(conversation.parent.conversationId);
+			}
+			if (conversation && conversation.id !== ROOT_CONVERSATION_ID) return undefined;
+			const [entry] = await readBranch(this.db, branch, id, id, 1, "DESC", false, this.options.onRead);
+			return entry ? { entry, commitSeq: readSequence("1") } : undefined;
+		}
 		const row = await this.db.get<EntryJsonRow>("SELECT record, commit_seq FROM pi_durable.entries WHERE session_id = $1 AND id = $2", id);
 		if (row === undefined) return undefined;
 		const entry = parseJson<EntryRecord>(row.record);
@@ -278,7 +291,11 @@ export class PostgresEntries {
 				);
 				if (row) return this.decode(row.record) as EntryRecord & { readonly head: EntryId };
 			}
-			if (conversation.parent === undefined) return undefined;
+			if (conversation.parent === undefined) {
+				if (conversation.id !== ROOT_CONVERSATION_ID || !this.options.branch?.length) return undefined;
+				const [marker] = await readBranch(this.db, this.options.branch, 1, upper, 1, "DESC", true, this.options.onRead);
+				return marker?.head === undefined ? undefined : { ...marker, head: marker.head };
+			}
 			upper = Math.min(upper, conversation.parent.at);
 			conversation = (await this.readConversation(conversation.parent.conversationId))!;
 		}
@@ -312,7 +329,13 @@ export class PostgresEntries {
 		}
 		if (ascending) segments.reverse();
 		const values: EntryRecord[] = ascending ? [] : [...local];
+		const readAncestors = async () => {
+			if (!this.options.branch?.length || conversation.id !== ROOT_CONVERSATION_ID || values.length > limit) return;
+			values.push(...await readBranch(this.db, this.options.branch, lower, upper, limit + 1 - values.length, direction, false, this.options.onRead));
+		};
+		if (ascending) await readAncestors();
 		for (const { id, upper } of segments) {
+			if (values.length > limit) break;
 			const remaining = limit + 1 - values.length;
 			const cached = this.options.history?.page(this.sessionId, id, lower, upper, remaining, ascending);
 			const params: SqlValue[] = [id, lower, upper, remaining];
@@ -338,6 +361,7 @@ export class PostgresEntries {
 			}
 			if (values.length > limit) break;
 		}
+		if (!ascending) await readAncestors();
 		return page(ascending && local.length ? values.concat(local) : values, limit, order);
 	}
 }
@@ -464,11 +488,14 @@ export class PostgresStorage implements Storage {
 	private activeOperations = 0;
 	private operationsDrained: (() => void) | undefined;
 
-	private constructor(pool: Pool, sessionId: string, metadata: MetadataRow, lease?: SessionLease, history?: EntryHistoryCache) {
+	readonly initialAgent?: NonNullable<AgentMetadata["seed"]>;
+
+	private constructor(pool: Pool, sessionId: string, metadata: AgentMetadata & { branch?: Segment[] }, lease?: SessionLease, history?: EntryHistoryCache) {
 		this.pool = pool;
 		this.sessionId = sessionId;
 		this.db = new SessionQueries(pool, sessionId);
-		this.entries = new PostgresEntries(this.db, sessionId, { history });
+		this.initialAgent = metadata.seed ?? undefined;
+		this.entries = new PostgresEntries(this.db, sessionId, { history, branch: metadata.branch });
 		this.work = new PostgresWork(this.db);
 		this.lease = lease;
 		this.history = history;
@@ -485,9 +512,9 @@ export class PostgresStorage implements Storage {
 			await assertSessionWrite(client, sessionId, lease);
 			const db = new SessionQueries(client, sessionId);
 			await db.run("INSERT INTO pi_durable.sessions (session_id) VALUES ($1) ON CONFLICT (session_id) DO NOTHING");
-			const row = await db.get<MetadataRow>("SELECT next_id, next_seq FROM pi_durable.sessions WHERE session_id = $1");
+			const row = await db.get<AgentMetadata>(agentMetadata);
 			if (!row) throw new Error("Durable Session metadata is missing");
-			return row;
+			return row.fork_entry_id ? { ...row, branch: await branchSegments(db) } : row;
 		});
 		return new PostgresStorage(pool, sessionId, metadata, lease, history);
 	}
@@ -506,6 +533,7 @@ export class PostgresStorage implements Storage {
 		let nextId = this.nextId;
 		const entries: CachedEntry[] | undefined = this.history ? [] : undefined;
 		const result = await inTransaction<CommitResult>(this.pool, "write", async (client) => {
+			await lockAgentRoutes(client, batches.map(writes => ({ sessionId: this.sessionId, writes })));
 			await assertSessionWrite(client, this.sessionId, this.lease);
 			const transaction = new SessionQueries(client, this.sessionId);
 			const only = batches[0]?.[0];

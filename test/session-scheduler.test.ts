@@ -15,6 +15,7 @@ import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     createPlatformMailDelivery,
+    listAgents,
     migratePostgres,
     PlatformMailbox,
     PlatformTurns,
@@ -103,7 +104,6 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         await expect(commitWrites(old, rootWrite, context)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.reserveSession(address.sessionId, a, false)).rejects.toBeInstanceOf(SessionLeaseLost);
         await expect(mailbox.reserveBatch(address, "idle", a)).rejects.toBeInstanceOf(SessionLeaseLost);
-        await expect(mailbox.accept(address, { ...input, requestKey: "stale-owner" }, a)).rejects.toBeInstanceOf(SessionLeaseLost);
         expect(await leases.expire(a)).toBe(false);
         const fresh = await PostgresStorage.open(pool, address.sessionId, b);
         expect(await commitWrites(fresh, rootWrite, context)).toBe(1);
@@ -358,11 +358,11 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         });
     });
 
-    it.each(["agent", "schedule"] as const)("allows %s mail to open an idle Conversation", async (source) => {
+    it("allows scheduled mail to open an idle Conversation", async () => {
         const address = target();
         await turns.configure(address, defaultConfiguration);
         const opened = await mailbox.accept(address, {
-            source, senderId: "source", requestKey: "first", mode: "followUp", content: "First message",
+            source: "schedule", senderId: "source", requestKey: "first", mode: "followUp", content: "First message",
         });
         expect(await activeTurnId(address.sessionId)).toBeTruthy();
         expect(opened.mode).toBe("followUp");
@@ -1094,62 +1094,6 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
-    it("recovers a lost assignment receipt under the original model without creating a second child", async () => {
-        const address = target();
-        const model = (modelId: string) => ({ provider: "faux", modelId });
-        const faux = fauxProvider({ models: [{ id: "one" }, { id: "two" }], tokensPerSecond: 1_000_000 });
-        const models = createModels();
-        models.setProvider(faux.provider);
-        await turns.configure(address, { model: model("one") });
-        const first = await mailbox.accept(address, input);
-        const lost = new Error("Lost agent mail acknowledgement");
-        const original = PlatformMailbox.prototype.accept;
-        const attempts: string[] = [];
-        const accept = vi.spyOn(PlatformMailbox.prototype, "accept").mockImplementation(
-            async function (this: PlatformMailbox, ...args) {
-                const result = await original.apply(this, args);
-                if (args[1].source === "agent") {
-                    attempts.push(result.id);
-                    if (attempts.length === 1) {
-                        await turns.configure(address, { model: model("two") });
-                        throw lost;
-                    }
-                }
-                return result;
-            },
-        );
-        const after: string[] = [];
-        const respond: FauxResponseFactory = ({ messages }, _options, _state, selected) => {
-            after.push(selected.id);
-            return fauxAssistantMessage(messages.some(m => m.role === "toolResult") ? "parent" : "child");
-        };
-        faux.setResponses([
-            fauxAssistantMessage(fauxToolCall("subagent", { context: "fresh", task: "work" }), { stopReason: "toolUse" }),
-            respond, respond, respond,
-        ]);
-        const errors: unknown[] = [];
-        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", pollMs: 50 });
-        const worker = startSessionWorker({
-            pool, models, agent: { model: model("one") }, secret: "test", maxSessions: 1, leaseMs: 2_000,
-            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: error => errors.push(error),
-        });
-        try {
-            await expect.poll(() => mailbox.status(address, first.id), { timeout: 5_000 }).toMatchObject({ submissionStatus: "done" });
-            await expect.poll(() => worker.activeSessions).toBe(0);
-            expect(errors).toContain(lost);
-            expect(attempts).toEqual([expect.any(String), attempts[0]]);
-            expect(after).toEqual(["one", "one"]);
-            expect((await pool.query("SELECT id FROM pi_durable.conversations")).rowCount).toBe(2);
-            expect((await pool.query("SELECT state FROM pma_platform.user_or_agent_messages WHERE source='agent'")).rows)
-                .toEqual([{ state: "handed_off" }]);
-            expect((await pool.query("SELECT state FROM pma_platform.turns")).rows).toEqual([{ state: "completed" }]);
-        } finally {
-            accept.mockRestore();
-            await worker.stop(1_000);
-            await scheduler.close();
-        }
-    }, 10_000);
-
     it("migrates desired models and keeps an already queued Turn's workspace", async () => {
         const address = target();
         const workspace = { workspaceId: "w", cwd: "/workspace/src", sandboxType: "cube" };
@@ -1170,94 +1114,64 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         });
     });
 
-    it.each(["branch", "fresh"])("wakes an idle parent and later reuses its independent %s child", async mode => {
-        const address = target();
-        const workspace = { workspaceId: "w", cwd: "/workspace/w", sandboxType: "cube" };
-        const model = (modelId: string) => ({ provider: "faux", modelId });
-        const faux = fauxProvider({ models: ["one", "two", "three"].map(id => ({ id })), tokensPerSecond: 1_000_000 });
+    it.each(["branch", "fresh"])("runs A, its %s child and A again using only one Worker slot", async mode => {
+        const a = target();
+        const workspace = { workspaceId: "w", cwd: "/workspace/test", sandboxType: "cube" };
+        const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
         const models = createModels();
         models.setProvider(faux.provider);
-        const gate = () => {
-            let release!: (value: AssistantMessage) => void;
-            return { promise: new Promise<AssistantMessage>(resolve => { release = resolve; }), release };
-        };
-        const child = gate(), finish = gate();
-        const rootRequests: string[] = [];
-        const childRequests: string[] = [];
-        const respond: FauxResponseFactory = ({ messages }, _options, _state, selected) => {
-            const inputs = JSON.stringify(messages.filter(m => m.role === "user"));
-            if (inputs.includes("CHILD_TASK")) {
-                childRequests.push(selected.id);
-                if (inputs.includes("AGAIN")) return fauxAssistantMessage("SECOND_CHILD_FINAL");
-                return childRequests.length === 1 ? child.promise : finish.promise;
-            }
-            rootRequests.push(selected.id);
-            return fauxAssistantMessage(inputs.includes("EXPLICIT") ? "got it" : "assigned");
+        const requests: string[] = [];
+        const respond = (next: AssistantMessage): FauxResponseFactory => ({ messages }) => {
+            requests.push(JSON.stringify(messages));
+            return next;
         };
         faux.setResponses([
-            fauxAssistantMessage(fauxToolCall("subagent", {
-                context: mode, name: "helper", task: "CHILD_TASK",
-            }), { stopReason: "toolUse" }), ...Array<FauxResponseFactory>(8).fill(respond),
+            respond(fauxAssistantMessage(fauxToolCall("subagent", {
+                context: mode, name: "helper", task: "CHILD_JOB",
+            }), { stopReason: "toolUse" })),
+            respond(fauxAssistantMessage(fauxToolCall("send_message", {
+                target: "helper", mode: "steer", message: "EXTRA_INPUT",
+            }), { stopReason: "toolUse" })),
+            respond(fauxAssistantMessage("PARENT_FINISHED")),
+            respond(fauxAssistantMessage(fauxToolCall("send_message", {
+                target: "parent", mode: "followUp", message: "EXPLICIT_REPLY",
+            }), { stopReason: "toolUse" })),
+            respond(fauxAssistantMessage("PRIVATE_FINAL")),
+            respond(fauxAssistantMessage("ACK")),
         ]);
-        const topic = randomUUID();
-        let offset = 0n;
-        const projection = new PartitionProjection(pool, topic, 0, 0n);
-        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", kafkaTopic: topic });
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", pollMs: 100 });
         const errors: unknown[] = [];
         const worker = startSessionWorker({
-            pool, models, agent: { model: model("one") }, secret: "test", maxSessions: 1, leaseMs: 5_000,
+            pool, models, agent: defaultConfiguration, secret: "test", maxSessions: 1, leaseMs: 10_000,
             schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: e => errors.push(e),
-            kafka: {
-                topic, async disconnect() {}, async *readSession() { throw new Error("Unexpected draft"); },
-                async publish(record) {
-                    const current = offset++;
-                    await projection.apply([{ offset: current, record }]);
-                    return { partition: 0, offset: current };
-                },
-            },
         });
         try {
-            await turns.configure(address, { model: model("one"), workspace });
-            const root = await mailbox.accept(address, input);
-            await expect.poll(() => childRequests).toEqual(["one"]);
-            await expect.poll(() => mailbox.status(address, root.id)).toMatchObject({ submissionStatus: "done" });
-            const getTurn = async () => (await pool.query("SELECT id,state,lease_id FROM pma_platform.turns")).rows;
-            const running = await getTurn();
-            expect(running).toEqual([{ id: expect.any(String), state: "running", lease_id: expect.any(String) }]);
-            const agents = await pool.query("SELECT conversation_id FROM pma_platform.user_or_agent_messages WHERE source='agent'");
-            const recipient = { ...address, conversationId: Number(agents.rows[0].conversation_id) as typeof ROOT_CONVERSATION_ID };
-            expect(recipient.conversationId).toBeGreaterThan(1);
-            await expect(turns.configure(recipient, { model: model("three"), workspace })).rejects.toThrow("physical Session");
-            await turns.configure(recipient, { model: model("three"), instructions: "Run as helper" });
-            await turns.configure(address, { model: model("two"), thinkingLevel: "low" });
-            child.release(fauxAssistantMessage(fauxToolCall("send_message", {
-                target: "parent", mode: "followUp", message: "EXPLICIT",
-            }), { stopReason: "toolUse" }));
-            await expect.poll(() => rootRequests).toEqual(["one", "two"]);
-            await expect.poll(() => childRequests).toEqual(["one", "one"]);
-            expect(await getTurn()).toEqual(running);
-            expect(worker.stats.claims).toBe(1);
-            finish.release(fauxAssistantMessage("PRIVATE_FINAL"));
+            await turns.configure(a, { ...defaultConfiguration, workspace, thinkingLevel: "low" });
+            await mailbox.accept(a, { ...input, content: "PARENT_INPUT" });
+            await expect.poll(() => requests.length, { timeout: 6_000 }).toBe(6);
             await expect.poll(() => worker.activeSessions).toBe(0);
-            const again = await mailbox.accept(recipient, { ...input, mode: "followUp", requestKey: "again", content: "AGAIN" });
-            await expect.poll(() => mailbox.status(recipient, again.id)).toMatchObject({ submissionStatus: "done" });
-            await expect.poll(() => worker.activeSessions).toBe(0);
-            expect(worker.stats.warmHarnessHits).toBe(1);
-            expect(rootRequests).toEqual(["one", "two"]);
-            expect(childRequests).toEqual(["one", "one", "three"]);
-            const q = new SessionQueries(pool, address.sessionId);
-            expect((await readConversationDocument(q, recipient.conversationId, "pi.agent"))?.value)
-                .toMatchObject({ model: model("three"), cwd: workspace.cwd, instructions: "Run as helper" });
-            expect((await readConversationDocument(q, recipient.conversationId, "pma.agent"))?.value)
-                .toMatchObject({ name: "helper", parentConversationId: ROOT_CONVERSATION_ID });
-            expect((await readConversationDocument(q, address.conversationId, "pi.agent"))?.value)
-                .toMatchObject({ model: model("two"), thinkingLevel: "low" });
-            expect((await pool.query("SELECT source,state FROM pma_platform.user_or_agent_messages ORDER BY position")).rows)
-                .toEqual(["user","agent","agent","user"].map(source => ({ source, state: "handed_off" })));
             expect(errors).toEqual([]);
+            const agents = await listAgents(pool, a.sessionId);
+            expect(agents).toHaveLength(1);
+            const [b] = agents;
+            expect(b.sessionId).not.toBe(a.sessionId);
+            expect(b.forkEntryId !== null).toBe(mode === "branch");
+            expect(requests[1]).toContain("Delegation submitted");
+            expect(requests[2]).toContain("Message submitted");
+            expect(requests[3].includes("PARENT_INPUT")).toBe(mode === "branch");
+            expect(requests[3]).toContain("CHILD_JOB");
+            expect(requests[3]).not.toContain("PARENT_FINISHED");
+            expect(requests[3]).not.toContain("EXTRA_INPUT");
+            expect(requests[4]).toContain("EXTRA_INPUT");
+            expect(requests[5]).toContain("EXPLICIT_REPLY");
+            expect(requests[5]).not.toContain("PRIVATE_FINAL");
+            const rows = (await pool.query("SELECT session_id,state,workspace_snapshot FROM pma_platform.turns ORDER BY created_at")).rows;
+            expect(rows).toEqual([a.sessionId,b.sessionId,a.sessionId].map(session_id =>
+                ({ session_id, state: "completed", workspace_snapshot: workspace })));
+            const doc = await readConversationDocument(new SessionQueries(pool,b.sessionId),ROOT_CONVERSATION_ID,"pi.agent");
+            expect(doc?.value).toMatchObject({ cwd: workspace.cwd, thinkingLevel: "low", instructions: expect.stringContaining("subagent") });
+            expect((await pool.query("SELECT DISTINCT conversation_id FROM pi_durable.submissions")).rows).toEqual([{conversation_id:"1"}]);
         } finally {
-            child.release(fauxAssistantMessage("released"));
-            finish.release(fauxAssistantMessage("released"));
             await worker.stop(1_000);
             await scheduler.close();
         }

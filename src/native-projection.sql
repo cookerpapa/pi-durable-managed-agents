@@ -27,8 +27,9 @@ BEGIN
 
     INSERT INTO pi_durable.entries (session_id, id, conversation_id, head, commit_seq, record)
     SELECT session_id, id, conversation_id, head, commit_seq, record
-    FROM jsonb_to_recordset(data->'entries') AS r(
-        session_id uuid, id bigint, conversation_id bigint, head bigint, commit_seq bigint, record text);
+    FROM ROWS FROM (jsonb_to_recordset(data->'entries') AS (
+        session_id uuid, id bigint, conversation_id bigint, head bigint, commit_seq bigint, record text))
+        WITH ORDINALITY AS r ORDER BY ordinality;
 
     INSERT INTO pi_durable.tasks (session_id, id, conversation_id, kind, status, abort_requested, background, record)
     SELECT session_id, id, conversation_id, kind, status, abort_requested, background, record

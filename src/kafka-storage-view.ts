@@ -1,3 +1,4 @@
+import { agentMetadata, type AgentMetadata, branchSegments, type Segment } from "./branch-history.ts";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage, type DocumentContent, type DocumentRecord, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
@@ -23,10 +24,13 @@ export class KafkaStorageView {
     storedBytes: number;
     appendedBytes = 0;
 
-    private constructor(pool: Pool, sessionId: string, nextId: number, nextSeq: number, bytes: number, restored: number[]) {
+    readonly initialAgent?: NonNullable<AgentMetadata["seed"]>;
+
+    private constructor(pool: Pool, sessionId: string, nextId: number, nextSeq: number, bytes: number, restored: number[], seed: AgentMetadata["seed"], branch?: Segment[]) {
         this.storedBytes = bytes;
         this.firstLocalId = nextId;
-        if (nextSeq > 1) {
+        this.initialAgent = seed ?? undefined;
+        if (nextSeq > 1 || branch?.length) {
             const db = new SessionQueries(pool, sessionId);
             const counted = new Set<number>();
             const onRead = (id: number, bytes: number) => {
@@ -36,7 +40,7 @@ export class KafkaStorageView {
             };
             this.work = new PostgresWork(db, { firstLocalId: nextId, restored, onRead });
             this.history = new PostgresEntries(db, sessionId, {
-                firstLocalId: nextId,
+                firstLocalId: nextId, branch,
                 conversation: (id) => this.memory.conversation(id, BACKGROUND_CONTEXT),
                 onRead,
             });
@@ -51,9 +55,7 @@ export class KafkaStorageView {
         const loaded = await inTransaction(pool, "snapshot", async (client) => {
             if (expected) await client.query("SET LOCAL statement_timeout = '3s'");
             const db = new SessionQueries(client, lease.sessionId);
-            const state = await db.get<{ next_id: string; next_seq: string }>(
-                "SELECT next_id,next_seq FROM pi_durable.sessions WHERE session_id=$1",
-            );
+            const state = await db.get<AgentMetadata>(agentMetadata);
             const grant = await db.get<{
                 epoch: string; lease_id: string; kafka_partition: number | null; next_offset: string | null;
             }>(
@@ -75,7 +77,7 @@ export class KafkaStorageView {
             if (expected && (expected.nextId !== nextId || expected.nextSeq !== nextSeq)) return;
             const before = grant.kafka_partition === null || grant.next_offset === null
                 ? undefined : { partition: grant.kafka_partition, offset: BigInt(grant.next_offset) };
-            return { nextId, nextSeq, snapshot: await KafkaStorageView.readSnapshot(db, nextSeq - 1, signal), before };
+            return { nextId, nextSeq, seed: state.seed, branch: state.fork_entry_id ? await branchSegments(db) : undefined, snapshot: await KafkaStorageView.readSnapshot(db, nextSeq - 1, signal), before };
         });
         if (!loaded) return;
         const { nextId, nextSeq, snapshot, before } = loaded;
@@ -90,7 +92,7 @@ export class KafkaStorageView {
                 });
         }
         signal.throwIfAborted();
-        const view = new KafkaStorageView(pool, lease.sessionId, nextId, nextSeq, snapshot.bytes + recoveredBytes, snapshot.restored);
+        const view = new KafkaStorageView(pool, lease.sessionId, nextId, nextSeq, snapshot.bytes + recoveredBytes, snapshot.restored, loaded.seed, loaded.branch);
         for (const [seq, writes] of [...snapshot.batches].sort(([a], [b]) => a - b)) {
             view.memory.prepareCommit(writes, seq as Seq).apply();
         }

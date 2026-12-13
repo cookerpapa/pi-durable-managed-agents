@@ -1,3 +1,4 @@
+import { lockAgentRoutes } from "./agent-locks.ts";
 import type { Pool } from "pg";
 import { projectDraft, type DraftStart, type LiveDocuments } from "./kafka-drafts.ts";
 import { applyNativeProjection, canBatchNativeCommit, type NativeCommit } from "./native-projection.ts";
@@ -66,6 +67,7 @@ export class PartitionProjection {
                 position,
             );
             if (rows[0]?.next_offset !== expected.toString()) throw new Error("Kafka projection position changed");
+            await lockAgentRoutes(client, batch.flatMap(({ record }) => record.kind === "commit" ? [record] : []));
             const commits: NativeCommit[] = [];
             async function flush() {
                 if (!commits.length) return;
