@@ -117,13 +117,27 @@ The Kafka fence publisher runs an independent deadline sweep every second. In di
 
 ### Trusted job results and Stop
 
-Embedded Workers can supply `sessionExtensions(jobs)` to register trusted tools. A tool calls `jobs.wait(api, context, timeoutMs, submit)` and returns its result or park unchanged. A null timeout means signal-only. The submitter must authenticate the caller, enforce execution authorization and deduplicate by the memoized operation UUID before starting any external work. The supplied reply address belongs to this operation. This library provides no public callback endpoint or automatic shell replay.
+Embedded Workers register trusted tools through `sessionExtensions(jobs)`. Return the result of `jobs.wait(api, context, timeoutMs, command, submit)` unchanged. The command contains a tool name and JSON arguments. Pi commits the operation UUID, original epoch, deadline and command digest in its Task memo. Submit the resulting request to the trusted execution service over an authenticated connection. A replacement sends the same memo with its own current lease. The service must authenticate the caller and enforce its tool and resource policy.
 
-The trusted receiver uses `new ToolReplies(pool)`, passes the original address and result text to `accept()`, and calls `close()` on shutdown. It synchronously saves the first result and sends coalesced hints on a separate connection every 5 ms. A boolean Pi signal wakes the tool. PostgreSQL admission time decides timeliness even when the Worker starts after the deadline. The accepted terminal Task retires the pending result in the same transaction. A local signal acknowledgment cannot retire a reply.
+```ts
+// In the execution service, with its own pool
+const executor = new ToolExecutor(pool, async ({ address, command, workspace }) => {
+    await guest.dispatchOnce(address, command, workspace);
+});
+const decision = await executor.submit(request);
+```
+
+The execution service returns the admission decision to the Worker. PG checks the Session epoch, pending fence, live Turn lease, Stop and deadline under the same lock used by handoff. It synchronously reserves one operation per Task and returns the Turn's frozen workspace only to the winner. No Session-log projection wait is needed. The dispatch callback runs after commit and should return on Guest admission. A duplicate waits for the original result. A lost response may mean the effect already happened. Never retry a non-idempotent downstream action after an uncertain send. A crash after reservation can also leave an operation undispatched. Use a finite deadline and bound transport waits. A null deadline is only suitable for signal-only jobs that have another completion or cancellation path.
+
+The trusted callback receiver uses `new ToolReplies(pool)`, passes the original address and result text to `accept()`, and calls `close()` on shutdown. The first valid reply fills `tool_operations.result` synchronously and sends coalesced hints on a separate connection every 5 ms. Only a result can signal the sleeping tool. PG admission time decides timeliness even when the Worker starts after the deadline. The projected terminal Task removes the operation row and rejects later dispatch. The library supplies the admission and callback logic. The embedding service supplies authenticated transport and the Guest integration.
+
+Drain old remote jobs, project their final writes and stop the old writers before upgrading. The migration replaces the empty `pending_tool_results` table with `tool_operations` and refuses outstanding results or live job memos. Deploy the sender and receiver together.
 
 After authorizing the caller, use `PlatformTurns.active(sessionId)` and `requestStop(sessionId, turnId)` for the intended Turn. The stop intent survives handoff and does not cascade into child Sessions. Repeating a stop for an older Turn cannot stop its successor. Acceptance and completion are separate. The Worker processes a pending stop before resuming recovered work. A saved result survives cancellation. Unknown external outcomes stay unknown. Stopping an Agent does not guarantee that an external process has exited.
 
-Unadopted user inputs become withdrawn. New user input is rejected during cancellation. Agent, schedule and system mail wait until the next explicit user input or `resumeMail(sessionId)`. Resuming with an empty mailbox creates no work.
+Unadopted user inputs become withdrawn. New user input is rejected during cancellation. Agent, schedule and system mail wait until the next explicit user input or `resumeMail(sessionId)`. Resuming mail with an empty mailbox creates no work.
+
+For a one-click continuation, use `continuationOffer(sessionId)` after Stop settles. Enable Continue when there is an offer. Pass its stopped Turn ID to `continueAfterStop(sessionId, stoppedTurnId)` as an opaque target. A repeated request returns `already_requested`. A stale target cannot resume a later Stop. The new Turn records `continued_from` and takes the current workspace. Waiting mail takes priority. With no mail, the Worker asks Pi to continue the aborted root run using the Turn's stable request ID. Original submissions keep their outcomes. No user message is synthesized.
 
 ## Kafka-backed Worker and Projector
 
@@ -182,7 +196,7 @@ This lower-level interface is available for inputs that already belong to an ope
 
 ## Verification
 
-The [tool reply experiment](docs/performance/tool-reply-recovery.md) exercises delayed delivery, Kafka fencing and PostgreSQL rollback in an isolated database.
+The [remote admission experiment](docs/performance/tool-admission.md) measures Kafka ACK through dispatch with projection stopped. The [tool reply experiment](docs/performance/tool-reply-recovery.md) exercises delayed delivery, Kafka fencing and PostgreSQL rollback in an isolated database.
 
 ```sh
 npm ci

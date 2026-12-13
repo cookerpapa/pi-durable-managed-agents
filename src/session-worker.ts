@@ -268,7 +268,10 @@ export function startSessionWorker(options: WorkerOptions) {
             };
             registry.install(createSubagentExtension(storage));
             if (options.sessionExtensions) {
-                const jobs = new SessionJobs(options.pool, lease);
+                const jobs = new SessionJobs(options.pool, lease, reason => {
+                    if (reason === "fenced") loseLease();
+                    else stopWork(owner);
+                });
                 registry.install(jobs.extension());
                 for (const extension of options.sessionExtensions(jobs)) registry.install(extension);
             }
@@ -315,6 +318,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 while (!abort.signal.aborted && !owner.stop) {
                     if (await delivery.start(context, false, prepare)) break;
                     if ((await current.inspect(context)).tasks.length > 0) break;
+                    if (lease.turn.continuedFrom && await delivery.continueRun(lease.turn.id, context)) break;
                     await kafkaStorage?.waitUntilProjected(abort.signal);
                     if (await turns.finishEmpty(lease, lease.turn.id)) {
                         settled = true;

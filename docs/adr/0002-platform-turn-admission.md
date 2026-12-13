@@ -9,3 +9,5 @@ The management parent and the optional immutable branch cutoff live in agent_lin
 The existing deferred PostgreSQL triggers settle a Turn when all native Tasks and mail reservations are finished, or requeue the same Turn after a projected writer fence.
 
 A sleeping Turn retains its sole active position and frozen configuration without holding a lease. Stop is durable on its target Turn. It requeues a sleeping Turn for native cancellation and pauses automatic mail activation for this Session until explicit user continuation. Children remain independent.
+
+Explicit continuation targets the most recent settled Stop. Under the Session lock, pending mail takes the normal admission path. With an unanswered root run and no mail, the new Turn records the stopped Turn it continues. Its Worker submits a native continue once with a stable request ID. Stop settles the original Turn. Parking and fault recovery still reuse a Turn.

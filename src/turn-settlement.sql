@@ -25,7 +25,7 @@ BEGIN
 
     UPDATE pma_platform.turns
     SET state = 'completed', finished_at = clock_timestamp(), lease_id = NULL, lease_until = NULL
-    WHERE session_id = target_session AND (state = 'running' OR (empty_only AND state = 'queued'));
+    WHERE session_id = target_session AND (state = 'running' OR (empty_only AND state = 'queued' AND continued_from IS NULL));
     settled := FOUND;
     IF pma_platform.open_next_turn(target_session) IS NOT NULL OR settled THEN
         PERFORM pg_notify('pma_turn_ready', 'session:' || target_session::text);

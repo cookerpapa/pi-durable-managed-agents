@@ -13,10 +13,13 @@ import {
     migratePostgres,
     PlatformMailbox,
     PlatformTurns,
+    SessionLeases,
     SessionWakeNotifier,
     startSessionWorker,
     startWakeScheduler,
     ToolReplies,
+    ToolExecutor,
+    type ToolRequest,
     type ReplyAddress,
 } from "../src/index.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
@@ -24,6 +27,7 @@ import { PartitionProjection, type ProjectionRecord } from "../src/postgres-proj
 import { decodeSessionRecord, encodeSessionRecord, type SessionRecord } from "../src/session-log.ts";
 import { chooseWaits } from "../src/worker-capacity.ts";
 import { startFencePublisher } from "../src/fence-publisher.ts";
+import { commandHash } from "../src/tool-executor.ts";
 
 const url = process.env.PMA_TEST_DATABASE_URL;
 const target = () => ({ sessionId: randomUUID(), conversationId: ROOT_CONVERSATION_ID });
@@ -77,6 +81,100 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         return mail.accept(address, user(content));
     }
 
+    async function claimJob() {
+        const a = target();
+        const workspace = { workspaceId: "original", cwd: "/workspace", sandboxType: "elastic" };
+        await turns.configure(a, { ...agent, workspace });
+        await mail.accept(a, user("append"));
+        const leases = new SessionLeases(pool, 30_000, wake, "delayed");
+        const claim = (await leases.claimNext())!;
+        const command = { name: "append", arguments: { text: "hello", path: "out" } };
+        const address: ReplyAddress = {
+            id: randomUUID(),
+            taskId: 12 as ReplyAddress["taskId"],
+            epoch: claim.epoch,
+            sessionId: a.sessionId,
+            deadline: Date.now() + 30_000,
+            commandHash: commandHash(command),
+        };
+        const request: ToolRequest = { address, command, epoch: claim.epoch, leaseId: claim.leaseId };
+        return { a, workspace, claim, leases, request, address };
+    }
+
+    it("admits once across replicas before projection, retains the Turn workspace and only signals real results", async () => {
+        const { a, workspace, request, address } = await claimJob();
+        await turns.configure(a, { ...agent, workspace: { ...workspace, workspaceId: "replacement" } });
+        const dispatched: unknown[] = [];
+        const replicas = [0, 1].map(
+            () =>
+                new ToolExecutor(pool, async (job) => {
+                    dispatched.push(job);
+                }),
+        );
+        expect(await replies.accept(address, "no admission")).toBe("unrecognized");
+        const answers = await Promise.all(Array.from({ length: 16 }, (_, i) => replicas[i % 2].submit(request)));
+        expect(answers.filter((v) => v === "accepted")).toHaveLength(1);
+        expect(answers.filter((v) => v === "duplicate")).toHaveLength(15);
+        expect(dispatched).toEqual([{ address, command: request.command, workspace }]);
+        expect((await pool.query("SELECT * FROM pi_durable.tasks")).rowCount).toBe(0);
+        expect((await mail.pendingWork([a.sessionId])).some((row) => row.conversation_id === null)).toBe(false);
+        const change = { name: "append", arguments: { path: "out", text: "changed" } };
+        expect(
+            await replicas[0].submit({
+                ...request,
+                command: change,
+                address: { ...address, commandHash: commandHash(change) },
+            }),
+        ).toBe("conflict");
+        expect(await replicas[0].submit({ ...request, address: { ...address, id: randomUUID() } })).toBe("conflict");
+        expect(
+            await replicas[0].submit({ ...request, address: { ...address, taskId: 13 as ReplyAddress["taskId"] } }),
+        ).toBe("conflict");
+        expect(await replies.accept({ ...address, deadline: null }, "wrong deadline")).toBe("unrecognized");
+        expect(await replies.accept(address, "saved early")).toBe("saved");
+        expect(await replicas[1].submit(request)).toBe("duplicate");
+        expect(dispatched).toHaveLength(1);
+    });
+
+    it.each(["stop", "lease", "reservation", "epoch", "deadline"] as const)(
+        "refuses the first dispatch after a change to %s",
+        async (reason) => {
+            const { a, claim, leases, request, address } = await claimJob();
+            const executor = new ToolExecutor(pool, async () => {
+                throw Error("unauthorized dispatch");
+            });
+            if (reason === "stop") await turns.requestStop(a.sessionId, claim.turn.id);
+            if (reason === "lease") await leases.expire(claim);
+            if (reason === "reservation")
+                await pool.query("UPDATE pma_platform.session_fencing SET epoch_reserved=true");
+            if (reason === "epoch") request.epoch = "2";
+            if (reason === "deadline") address.deadline = Date.now() - 1;
+            expect(await executor.submit(request)).toBe(
+                reason === "stop" ? "stopped" : reason === "deadline" ? "expired" : "fenced",
+            );
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+        },
+    );
+
+    it("keeps a committed admission across an uncertain dispatch and a new lease", async () => {
+        const { claim, request } = await claimJob();
+        let calls = 0;
+        const first = new ToolExecutor(pool, async () => {
+            calls++;
+            throw Error("lost reply");
+        });
+        await expect(first.submit(request)).rejects.toThrow("lost reply");
+        const other = new ToolExecutor(pool, async () => {
+            calls++;
+        });
+        expect(await other.submit(request)).toBe("duplicate");
+        const next = randomUUID();
+        await pool.query("UPDATE pma_platform.turns SET lease_id=$1 WHERE id=$2", [next, claim.turn.id]);
+        expect(await other.submit(request)).toBe("fenced");
+        expect(await other.submit({ ...request, leaseId: next })).toBe("duplicate");
+        expect(calls).toBe(1);
+    });
+
     async function lab(kafka = true, real = false, delayProjector = false) {
         const topic = randomUUID();
         const projection = new PartitionProjection(pool, topic, 0, 0n);
@@ -86,6 +184,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const hooks = {
             topic,
             beforePark: async (_r: SessionRecord) => {},
+            loseDispatchAck: false,
             pressure: false,
             timeout: 120_000 as number | null,
         };
@@ -168,8 +267,13 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             cleanup.push(() => publisher.close());
         }
         const addresses: ReplyAddress[] = [];
-        const addWorker = (maxSessions = 1) => {
-            const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+        const requests: ToolRequest[] = [];
+        const executor = new ToolExecutor(pool, async ({ address }) => {
+            addresses.push(address);
+            if (hooks.loseDispatchAck) throw Error("Dispatch confirmation lost");
+        });
+        const addWorker = (maxSessions = 1, tokensPerSecond = 1_000_000) => {
+            const faux = fauxProvider({ tokensPerSecond });
             const models = createModels();
             models.setProvider(faux.provider);
             const worker = startSessionWorker({
@@ -193,10 +297,17 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                                 description: "simulated operation",
                                 parameters: Type.Object({}),
                                 replay: "safe",
-                                execute: async (_, api, ctx) =>
-                                    jobs.wait(api, ctx, hooks.timeout, async (address) => {
-                                        addresses.push(address);
-                                    }),
+                                execute: async (args, api, ctx) =>
+                                    jobs.wait(
+                                        api,
+                                        ctx,
+                                        hooks.timeout,
+                                        { name: "job", arguments: { ...args } },
+                                        async (request) => {
+                                            requests.push(request);
+                                            return executor.submit(request);
+                                        },
+                                    ),
                             }),
                         ],
                     }),
@@ -205,7 +316,19 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             cleanup.push(() => worker.stop(1000));
             return { faux, worker };
         };
-        return { addWorker, errors, records, addresses, hooks, scheduler, closeScheduler, writer, launch };
+        return {
+            addWorker,
+            errors,
+            records,
+            addresses,
+            requests,
+            executor,
+            hooks,
+            scheduler,
+            closeScheduler,
+            writer,
+            launch,
+        };
     }
 
     it.each([false, true])(
@@ -231,7 +354,9 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             await delay(120);
             expect(worker.stats.parks).toBe(0);
             const other = await start(b, "do B");
-            await expect.poll(() => mail.status(b, other.id), { timeout: 5000 }).toMatchObject({ submissionStatus: "done" });
+            await expect
+                .poll(() => mail.status(b, other.id), { timeout: 5000 })
+                .toMatchObject({ submissionStatus: "done" });
             expect(await turns.active(a.sessionId)).toMatchObject({
                 id: original!.id,
                 state: "sleeping",
@@ -243,23 +368,78 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             await delay(100);
             expect((await turns.active(a.sessionId))?.state).toBe("sleeping");
             expect(await replies.accept(addresses[0], "completed once")).toBe("saved");
-            await expect.poll(() => mail.status(a, first.id), { timeout: 5000 }).toMatchObject({ submissionStatus: "done" });
+            await expect
+                .poll(() => mail.status(a, first.id), { timeout: 5000 })
+                .toMatchObject({ submissionStatus: "done" });
             expect(inputs[0]).toContain("completed once");
             expect(inputs[0]).toContain("steer after tool");
             expect(addresses).toHaveLength(1);
             expect(await replies.accept(addresses[0], "again")).toBe("closed");
             expect(
-                (await pool.query("SELECT id,state,lease_id FROM pma_platform.turns WHERE session_id=$1", [a.sessionId])).rows,
+                (
+                    await pool.query("SELECT id,state,lease_id FROM pma_platform.turns WHERE session_id=$1", [
+                        a.sessionId,
+                    ])
+                ).rows,
             ).toEqual([{ id: original!.id, state: "completed", lease_id: null }]);
             expect(
-                (await pool.query("SELECT epoch FROM pma_platform.session_fencing WHERE session_id=$1", [a.sessionId])).rows[0]
-                    .epoch,
+                (await pool.query("SELECT epoch FROM pma_platform.session_fencing WHERE session_id=$1", [a.sessionId]))
+                    .rows[0].epoch,
             ).toBe("1");
             expect(records.filter((r) => r.record.kind === "work_parked")).toHaveLength(kafka ? 1 : 0);
             expect(errors).toEqual([]);
         },
         10000,
     );
+
+    it("reports uncertain delivery to Pi and never resends the command", async () => {
+        const { addWorker, hooks, addresses, errors } = await lab();
+        hooks.loseDispatchAck = true;
+        const { faux } = addWorker();
+        const a = target();
+        let output = "";
+        faux.setResponses([
+            runJob(),
+            ({ messages }) => {
+                output = JSON.stringify(messages);
+                return msg("check the file");
+            },
+        ]);
+        const first = await start(a);
+        await expect.poll(() => mail.status(a, first.id)).toMatchObject({ submissionStatus: "done" });
+        expect(output).toContain("Outcome unknown");
+        expect(addresses).toHaveLength(1);
+        expect(await replies.accept(addresses[0], "late")).toBe("closed");
+        expect(errors).toEqual([]);
+    });
+
+    it("offers a native continue after stopping text generation, with only one actual user input", async () => {
+        const { addWorker, errors } = await lab(false);
+        const { faux } = addWorker(1, 30);
+        const a = target();
+        const began = latch();
+        let inputs: string[] = [];
+        faux.setResponses([
+            () => {
+                began.resolve();
+                return msg("working ".repeat(200));
+            },
+            ({ messages }) => {
+                inputs = messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content));
+                return msg("ok");
+            },
+        ]);
+        await start(a, "finish my work");
+        await began.promise;
+        await delay(150);
+        const turn = (await turns.active(a.sessionId))!;
+        await turns.requestStop(a.sessionId, turn.id);
+        await expect.poll(() => turns.continuationOffer(a.sessionId)).toMatchObject({ action: "continue" });
+        expect(await turns.continueAfterStop(a.sessionId, turn.id)).toBe("queued");
+        await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+        expect(inputs).toEqual([expect.stringContaining("finish my work")]);
+        expect(errors).toEqual([]);
+    }, 10000);
 
     it("keeps a resident job when another Worker offers a free slot", async () => {
         const { addWorker, errors, addresses, scheduler } = await lab();
@@ -313,11 +493,13 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             ack.resolve();
             await expect.poll(() => worker.stats.parks).toBe(1);
             await expect.poll(async () => (await turns.active(a.sessionId))?.state).toBe("running");
-            const before = (await pool.query("SELECT lease_id FROM pma_platform.turns WHERE session_id=$1", [a.sessionId]))
-                .rows[0];
+            const before = (
+                await pool.query("SELECT lease_id FROM pma_platform.turns WHERE session_id=$1", [a.sessionId])
+            ).rows[0];
             await writer.publish(marker);
             expect(
-                (await pool.query("SELECT lease_id FROM pma_platform.turns WHERE session_id=$1", [a.sessionId])).rows[0],
+                (await pool.query("SELECT lease_id FROM pma_platform.turns WHERE session_id=$1", [a.sessionId]))
+                    .rows[0],
             ).toEqual(before);
             finish.resolve();
             await expect.poll(() => mail.status(a, first.id)).toMatchObject({ submissionStatus: "done" });
@@ -353,7 +535,8 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                 await expect.poll(() => worker.reclaimableSlots).toBe(1);
                 const original = await turns.active(a.sessionId);
                 if (phase !== "resident") hooks.pressure = true;
-                if (phase === "parked") await expect.poll(() => turns.active(a.sessionId)).toMatchObject({ state: "sleeping" });
+                if (phase === "parked")
+                    await expect.poll(() => turns.active(a.sessionId)).toMatchObject({ state: "sleeping" });
                 if (phase === "during handoff") await entered.promise;
                 hooks.pressure = false;
                 const unplaced = await mail.accept(a, user("take this back"));
@@ -368,14 +551,72 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                 const schedule = await mail.accept(a, { ...user("schedule"), source: "schedule" });
                 await delay(120);
                 expect(await turns.active(a.sessionId)).toBeUndefined();
-                expect(await turns.resumeMail(a.sessionId)).toBe(true);
+                if (phase === "resident") {
+                    expect(await turns.resumeMail(a.sessionId)).toBe(true);
+                } else {
+                    expect(await turns.continuationOffer(a.sessionId)).toEqual({
+                        stoppedTurnId: original!.id,
+                        action: "mail",
+                    });
+                    expect(await turns.continueAfterStop(a.sessionId, original!.id)).toBe("queued");
+                }
                 await expect.poll(() => mail.status(a, schedule.id)).toMatchObject({ submissionStatus: "done" });
                 expect(await turns.requestStop(a.sessionId, original!.id)).toBe("already_requested");
                 expect(generated).toBe(1);
+                expect(
+                    (await pool.query("SELECT FROM pi_durable.submissions WHERE record::json->>'type'='continue'"))
+                        .rowCount,
+                ).toBe(0);
                 expect(errors).toEqual([]);
             } finally {
                 finish.resolve();
             }
+        },
+        10000,
+    );
+
+    it.each([false, true])(
+        "continues a stopped run once without adding mail or repeating the tool (Kafka %s)",
+        async (kafka) => {
+            const { addWorker, addresses, errors } = await lab(kafka);
+            const { worker, faux } = addWorker();
+            const a = target();
+            const seen: string[] = [];
+            faux.setResponses([
+                runJob(),
+                ({ messages }) => {
+                    seen.push(JSON.stringify(messages));
+                    return msg("continued");
+                },
+            ]);
+            const input = await start(a, "original instruction");
+            await expect.poll(() => worker.reclaimableSlots).toBe(1);
+            const old = (await turns.active(a.sessionId))!;
+            expect(await turns.requestStop(a.sessionId, old.id)).toBe("requested");
+            await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+            expect(await turns.continuationOffer(a.sessionId)).toEqual({ stoppedTurnId: old.id, action: "continue" });
+            expect(await turns.continueAfterStop(a.sessionId, randomUUID())).toBe("stale");
+            const clicks = await Promise.all([1, 2].map(() => turns.continueAfterStop(a.sessionId, old.id)));
+            expect(clicks.sort()).toEqual(["already_requested", "queued"]);
+            await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+            expect(await turns.continueAfterStop(a.sessionId, old.id)).toBe("already_requested");
+            expect(await turns.continuationOffer(a.sessionId)).toBeUndefined();
+            expect(seen).toEqual([expect.stringContaining("original instruction")]);
+            expect(addresses).toHaveLength(1);
+            expect(await mail.status(a, input.id)).toMatchObject({ submissionStatus: "unanswered" });
+            expect((await pool.query("SELECT * FROM pma_platform.user_or_agent_messages")).rowCount).toBe(1);
+            expect((await pool.query("SELECT * FROM pma_platform.turns WHERE state='completed'")).rowCount).toBe(2);
+            expect(
+                (
+                    await pool.query(
+                        "SELECT record::json->>'type' AS type,status FROM pi_durable.submissions ORDER BY id",
+                    )
+                ).rows,
+            ).toEqual([
+                { type: "input", status: "unanswered" },
+                { type: "continue", status: "done" },
+            ]);
+            expect(errors).toEqual([]);
         },
         10000,
     );
@@ -391,10 +632,51 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         faux.setResponses([msg("hello")]);
         await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
         expect(await mail.status(a, first.id)).toMatchObject({ state: "withdrawn" });
+        expect(await turns.continuationOffer(a.sessionId)).toBeUndefined();
+        expect(await turns.continueAfterStop(a.sessionId, old.id)).toBe("nothing_to_continue");
         const next = await mail.accept(a, user("start again"));
         await expect.poll(() => mail.status(a, next.id)).toMatchObject({ submissionStatus: "done" });
         expect(errors).toEqual([]);
     });
+
+    it.skipIf(!process.env.PMA_TEST_KAFKA_BROKERS)(
+        "recovers a continuation after losing its claimant and refuses the previous tool",
+        async () => {
+            const { addWorker, addresses, requests, executor, hooks, errors } = await lab(true, true);
+            const a = target();
+            const first = addWorker();
+            first.faux.setResponses([runJob()]);
+            await start(a, "first instruction");
+            await expect.poll(() => first.worker.reclaimableSlots, { timeout: 15000 }).toBe(1);
+            const stopped = (await turns.active(a.sessionId))!;
+            await turns.requestStop(a.sessionId, stopped.id);
+            await expect.poll(() => turns.active(a.sessionId), { timeout: 8000 }).toBeUndefined();
+            await first.worker.stop(3000);
+            expect(await turns.continueAfterStop(a.sessionId, stopped.id)).toBe("queued");
+            const leases = new SessionLeases(pool, 30000, wake, hooks.topic);
+            const lost = (await leases.claimNext())!;
+            expect(lost.turn.continuedFrom).toBe(stopped.id);
+            expect(await executor.submit(requests[0])).toBe("fenced");
+            expect(await executor.submit({ ...requests[0], leaseId: lost.leaseId })).toBe("closed");
+            expect(await leases.expire(lost)).toBe(true);
+            await expect
+                .poll(() => turns.active(a.sessionId), { timeout: 10000 })
+                .toMatchObject({ id: lost.turn.id, state: "queued" });
+            const next = addWorker();
+            next.faux.setResponses([msg("recovered")]);
+            await expect.poll(() => turns.active(a.sessionId), { timeout: 10000 }).toBeUndefined();
+            expect(
+                (
+                    await pool.query(
+                        "SELECT FROM pi_durable.submissions WHERE record::json->>'type'='continue' AND status='done'",
+                    )
+                ).rowCount,
+            ).toBe(1);
+            expect(addresses).toHaveLength(1);
+            expect(errors).toEqual([]);
+        },
+        45000,
+    );
 
     it.each([false, true])(
         "resumes a due timer once with or without pressure (pressure %s)",
@@ -416,7 +698,9 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             hooks.pressure = pressure;
             if (pressure) await expect.poll(() => turns.active(a.sessionId)).toMatchObject({ state: "sleeping" });
             hooks.pressure = false;
-            await expect.poll(() => mail.status(a, first.id), { timeout: 4500 }).toMatchObject({ submissionStatus: "done" });
+            await expect
+                .poll(() => mail.status(a, first.id), { timeout: 4500 })
+                .toMatchObject({ submissionStatus: "done" });
             expect(output).toContain("Timed out");
             expect(worker.stats.parks).toBe(Number(pressure));
             expect(addresses).toHaveLength(1);
@@ -448,13 +732,17 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
     it.skipIf(!process.env.PMA_TEST_KAFKA_BROKERS).each([false, true])(
         "recovers Kafka handoff with delayed projection %s",
         async (delayed) => {
-            const { addWorker, addresses, errors, launch } = await lab(true, true, delayed);
+            const { addWorker, addresses, errors, launch, executor, requests } = await lab(true, true, delayed);
             const a = target();
             const first = addWorker();
             first.faux.setResponses([runJob()]);
             const mailA = await start(a);
             await expect.poll(() => first.worker.reclaimableSlots, { timeout: 15000 }).toBe(1);
             const previous = await turns.active(a.sessionId);
+            if (delayed) {
+                expect((await pool.query("SELECT FROM pi_durable.tasks")).rowCount).toBe(0);
+                expect(await executor.submit(requests[0])).toBe("duplicate");
+            }
             expect(await first.worker.stop(3000)).toBe(true);
             expect(first.worker.stats.parks).toBe(1);
             if (delayed) {
@@ -466,6 +754,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                         { timeout: 6000 },
                     )
                     .toBe(true);
+                expect(await executor.submit(requests[0])).toBe("fenced");
                 launch.resolve();
             }
             await expect
@@ -483,7 +772,9 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                     return msg("done");
                 },
             ]);
-            await expect.poll(() => mail.status(a, mailA.id), { timeout: 10000 }).toMatchObject({ submissionStatus: "done" });
+            await expect
+                .poll(() => mail.status(a, mailA.id), { timeout: 10000 })
+                .toMatchObject({ submissionStatus: "done" });
             expect(output).toContain("after drain");
             expect(addresses).toHaveLength(1);
             expect(errors).toEqual([]);
@@ -519,7 +810,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         );
         expect(entries.rows).toHaveLength(1);
         expect(entries.rows[0].record).toContain("already done");
-        expect((await pool.query("SELECT * FROM pma_platform.pending_tool_results")).rowCount).toBe(0);
+        expect((await pool.query("SELECT * FROM pma_platform.tool_operations")).rowCount).toBe(0);
         expect(errors).toEqual([]);
     });
 
@@ -561,7 +852,9 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             expect(await replies.accept(addresses[0], "on time")).toBe("saved");
             await delay(Math.max(0, addresses[0].deadline! - Date.now() + 80));
             release.resolve();
-            await expect.poll(() => mail.status(a, first.id), { timeout: 4000 }).toMatchObject({ submissionStatus: "done" });
+            await expect
+                .poll(() => mail.status(a, first.id), { timeout: 4000 })
+                .toMatchObject({ submissionStatus: "done" });
             expect(output).toContain("on time");
             expect(addresses).toHaveLength(1);
             expect(errors).toEqual([]);
@@ -652,17 +945,27 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const other = await start(b, "use-slot");
         await expect.poll(() => mail.status(b, other.id)).toMatchObject({ submissionStatus: "done" });
         expect((await turns.active(a.sessionId))?.state).toBe("sleeping");
-        await expect.poll(() => mail.status(a, first.id), { timeout: 7000 }).toMatchObject({ submissionStatus: "done" });
+        await expect
+            .poll(() => mail.status(a, first.id), { timeout: 7000 })
+            .toMatchObject({ submissionStatus: "done" });
         expect(order).toEqual([expect.stringContaining("use-slot"), expect.stringContaining("retry-me")]);
         expect(errors).toEqual([]);
     }, 12000);
 
     it("decodes a park record and refuses malformed identities and times", async () => {
         const s = randomUUID();
-        const record = { kind: "work_parked", sessionId: s, epoch: "1", leaseId: randomUUID(), wakeAt: Date.now() } as const;
+        const record = {
+            kind: "work_parked",
+            sessionId: s,
+            epoch: "1",
+            leaseId: randomUUID(),
+            wakeAt: Date.now(),
+        } as const;
         expect(decodeSessionRecord(s, encodeSessionRecord(record))).toEqual({ version: 1, ...record });
         for (const changes of [{ leaseId: "bad" }, { wakeAt: -1 }, { wakeAt: 2.5 }, { wakeAt: null }]) {
-            expect(() => decodeSessionRecord(s, Buffer.from(JSON.stringify({ version: 1, ...record, ...changes })))).toThrow();
+            expect(() =>
+                decodeSessionRecord(s, Buffer.from(JSON.stringify({ version: 1, ...record, ...changes }))),
+            ).toThrow();
         }
     });
 });

@@ -71,6 +71,21 @@ export class PlatformTurns {
         });
     }
 
+    async continuationOffer(sessionId: string) {
+        const { rows: [offer] } = await this.pool.query<{ stopped_turn: string; action: "mail" | "continue" | null }>(
+            "SELECT * FROM pma_platform.continuation_offer($1)", [sessionId],
+        );
+        if (offer?.action) return { stoppedTurnId: offer.stopped_turn, action: offer.action };
+    }
+
+    async continueAfterStop(sessionId: string, stoppedTurnId: string) {
+        const { rows: [result] } = await this.pool.query<{
+            status: "queued" | "already_requested" | "stale" | "nothing_to_continue";
+        }>("SELECT pma_platform.continue_after_stop($1,$2) AS status", [sessionId, stoppedTurnId]);
+        if (result.status === "queued") this.wake?.markDirty();
+        return result.status;
+    }
+
     async resumeMail(sessionId: string) {
         const opened = await inTransaction(this.pool, "write", async client => {
             await lockSessionFencing(client, sessionId);

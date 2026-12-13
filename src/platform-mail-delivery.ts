@@ -138,6 +138,21 @@ export function createPlatformMailDelivery(
 
     return {
         observe, deliverIdle, deliverReserved,
+        async continueRun(turnId: string, context: Context) {
+            const root = await getHarness().root(context);
+            const change = await settings?.(root.id);
+            const requestId = "platform-continue:" + turnId;
+            signal?.throwIfAborted();
+            if (closed) return false;
+            return root.commit(async tx => {
+                if (closed || await tx.submissionByRequest(root.id, requestId)) return false;
+                if ((await tx.doc(LiveDoc, root.id)).runFailure?.reason !== "aborted") return false;
+                if (change) await configure(tx, root.id, change);
+                if (closed) return false;
+                await root.admit(tx, { type: "continue", requestId });
+                return true;
+            }, context);
+        },
         close() { closed = true; },
         get hasReservations() { return reserved.size > 0; },
         async deliverNotified(context: Context) {

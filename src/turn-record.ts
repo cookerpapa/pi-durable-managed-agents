@@ -11,6 +11,7 @@ export type TurnRow = {
     workspace_snapshot: WorkspaceChoice | null;
     state: TurnState;
     stop_requested: boolean;
+    continued_from: string | null;
     wake_at: Date | null;
 };
 
@@ -21,6 +22,7 @@ export function turnFromRow(row: TurnRow) {
         workspace: row.workspace_snapshot,
         state: row.state,
         ...(row.stop_requested ? { stopRequested: true } : {}),
+        ...(row.continued_from ? { continuedFrom: row.continued_from } : {}),
         ...(row.wake_at ? { wakeAt: row.wake_at } : {}),
     };
 }

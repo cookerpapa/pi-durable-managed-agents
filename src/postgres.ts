@@ -82,11 +82,13 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; parking: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            base: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.turns') IS NOT NULL AS base,
                 to_regprocedure('pma_platform.park_turn(uuid,bigint,uuid,timestamptz)') IS NOT NULL AS parking,
+                to_regclass('pma_platform.platform_turns_continuation') IS NOT NULL AS continuation,
+                to_regclass('pma_platform.tool_operations') IS NOT NULL AS operations,
                 to_regclass('pma_platform.agent_links') IS NOT NULL AS routes,
                 EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('pma_platform.turns')
                        AND attname='model_snapshot' AND NOT attisdropped) AS turn_model,
@@ -146,6 +148,22 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.session_turns) await client.query(await readFile(new URL("./session-turns.sql", import.meta.url), "utf8"));
         if (!schema.turn_leases) await client.query(await readFile(new URL("./turn-leases.sql", import.meta.url), "utf8"));
         if (!schema.parking) await client.query(await readFile(new URL("./turn-parking.sql", import.meta.url), "utf8"));
+        if (!schema.operations) {
+            if (schema.parking) await client.query(`
+                LOCK TABLE pma_platform.pending_tool_results IN ACCESS EXCLUSIVE MODE;
+                DO $$ BEGIN
+                    IF EXISTS (SELECT FROM pma_platform.pending_tool_results) OR EXISTS (
+                        SELECT FROM pi_durable.tasks WHERE status<>'terminal' AND kind='"pi.tool"'
+                        AND record::json #>> '{memos,pma.operation,id}' IS NOT NULL
+                    ) THEN RAISE EXCEPTION 'Drain outstanding remote jobs before upgrading'; END IF;
+                END $$;
+                DROP TRIGGER discard_unaccepted_replies ON pma_platform.session_fencing;
+                DROP FUNCTION pma_platform.discard_unaccepted_replies();
+                DROP TABLE pma_platform.pending_tool_results;
+            `);
+            await client.query(await readFile(new URL("./tool-operations.sql", import.meta.url), "utf8"));
+        }
+        if (!schema.continuation) await client.query(await readFile(new URL("./turn-continue.sql", import.meta.url), "utf8"));
         if (!schema.parking || !schema.session_turns || schema.turn_model) {
             await client.query(await readFile(new URL("./turn-admission.sql", import.meta.url), "utf8"));
         }
@@ -206,7 +224,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                   AND s.request_id=to_json('platform-mail:' || m.id::text)::text
             `);
         }
-        if (!schema.parking || !schema.sleeping || !schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
+        if (!schema.continuation || !schema.sleeping || !schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
             await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         }
         if (!schema.session_turns || schema.single_reservation) {

@@ -184,8 +184,8 @@ export class PlatformMailbox {
             SELECT session_id,NULL::bigint,id FROM pma_platform.turns
               WHERE session_id=ANY($1::uuid[]) AND state='running' AND stop_requested
             UNION ALL
-            SELECT DISTINCT session_id,NULL::bigint,NULL::uuid FROM pma_platform.pending_tool_results
-              WHERE session_id=ANY($1::uuid[])
+            SELECT DISTINCT session_id,NULL::bigint,NULL::uuid FROM pma_platform.tool_operations
+              WHERE result IS NOT NULL AND session_id=ANY($1::uuid[])
         `, [ids])).rows;
     }
 

@@ -16,10 +16,11 @@ import type { Pool } from "pg";
 import type { SessionLease } from "./session-leases.ts";
 import { inTransaction } from "./postgres.ts";
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
+import { commandHash, type Admission, type ToolCommand, type ToolRequest } from "./tool-executor.ts";
 
 const ready = defineSignal({ name: "pma.reply", version: 1, schema: Type.Boolean() });
 const memo = "pma.operation";
-type Operation = { id: string; deadline: number | null; epoch: string };
+type Operation = { id: string; deadline: number | null; epoch: string; commandHash: string };
 export type ReplyAddress = Operation & { sessionId: string; taskId: TaskId };
 type Accepted = "saved" | "late" | "duplicate" | "closed" | "unrecognized" | "conflict";
 
@@ -30,7 +31,9 @@ export function isReplyWait(record: {
 }) {
     const op = record.memos?.[memo] as Operation | undefined;
     const keys = record.state.signals;
-    return record.kind === "pi.tool" && op && keys?.length === 1 && keys[0].signal === ready.name && keys[0].key === op.id;
+    return (
+        record.kind === "pi.tool" && op && keys?.length === 1 && keys[0].signal === ready.name && keys[0].key === op.id
+    );
 }
 
 export class ToolReplies {
@@ -66,7 +69,7 @@ export async function deliverReplies(
     stopping: () => boolean,
 ) {
     const { rows } = await pool.query<{ task_id: string; operation_id: string }>(
-        "SELECT task_id,operation_id FROM pma_platform.pending_tool_results WHERE session_id=$1",
+        "SELECT task_id,operation_id FROM pma_platform.tool_operations WHERE result IS NOT NULL AND session_id=$1",
         [sessionId],
     );
     for (const row of rows) {
@@ -78,13 +81,14 @@ export async function deliverReplies(
     }
 }
 
-/** Adapter for trusted, idempotent jobs. The submitter must honor the operation identity on recovery. */
 export class SessionJobs {
     private readonly pool: Pool;
     private readonly lease: SessionLease;
-    constructor(pool: Pool, lease: SessionLease) {
+    private readonly onRefusal: (reason: "fenced" | "stopped") => void;
+    constructor(pool: Pool, lease: SessionLease, onRefusal: (reason: "fenced" | "stopped") => void) {
         this.pool = pool;
         this.lease = lease;
+        this.onRefusal = onRefusal;
     }
 
     private result(id: TaskId, op: Operation) {
@@ -96,13 +100,16 @@ export class SessionJobs {
                 rows: [row],
             } = await client.query<{ result: string | null; remaining: number }>(
                 `
-                SELECT (SELECT result FROM pma_platform.pending_tool_results
+                SELECT (SELECT result FROM pma_platform.tool_operations
                          WHERE session_id=$1 AND task_id=$2 AND operation_id=$3) AS result,
                        ceil(extract(epoch FROM ($4::timestamptz-clock_timestamp())) * 1000)::float8 AS remaining
             `,
                 [this.lease.sessionId, id, op.id, op.deadline === null ? null : new Date(op.deadline)],
             );
-            return { text: row.result === null ? undefined : (JSON.parse(row.result) as string), remaining: row.remaining };
+            return {
+                text: row.result === null ? undefined : (JSON.parse(row.result) as string),
+                remaining: row.remaining,
+            };
         });
     }
 
@@ -110,13 +117,22 @@ export class SessionJobs {
         api: ToolExecutionApi,
         context: Context,
         timeoutMs: number | null,
-        submit: (address: ReplyAddress) => Promise<void>,
+        command: ToolCommand,
+        submit: (request: ToolRequest) => Promise<Admission>,
     ): Promise<ToolExecutionResult | ToolPark> {
-        if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || api.now() + timeoutMs > 8.64e15))
+        if (
+            timeoutMs !== null &&
+            (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || api.now() + timeoutMs > 8.64e15)
+        )
             throw new Error("Invalid job timeout");
         const op = await api.memo(
             memo,
-            { id: randomUUID(), deadline: timeoutMs === null ? null : api.now() + timeoutMs, epoch: this.lease.epoch },
+            {
+                id: randomUUID(),
+                deadline: timeoutMs === null ? null : api.now() + timeoutMs,
+                epoch: this.lease.epoch,
+                commandHash: commandHash(command),
+            },
             context,
         );
         const received = await api.readSignal(ready, op.id, context);
@@ -131,7 +147,22 @@ export class SessionJobs {
                 isError: text === undefined,
             };
         }
-        await submit({ ...op, sessionId: this.lease.sessionId, taskId: api.taskId });
+        const { sessionId, epoch, leaseId } = this.lease;
+        let status: Admission;
+        try {
+            status = await submit({ address: { ...op, sessionId, taskId: api.taskId }, epoch, leaseId, command });
+        } catch {
+            const { text } = await this.result(api.taskId, op);
+            return {
+                output: [{ type: "text", text: text ?? "Tool delivery was not confirmed. Outcome unknown." }],
+                isError: text === undefined,
+            };
+        }
+        if (status === "fenced" || status === "stopped") {
+            this.onRefusal(status);
+        } else if (status !== "accepted" && status !== "duplicate") {
+            return { output: [{ type: "text", text: `Tool admission refused (${status}).` }], isError: true };
+        }
         return { kind: "sleep", signals: [ready.key(op.id)], ...(op.deadline === null ? {} : { until: op.deadline }) };
     }
 
