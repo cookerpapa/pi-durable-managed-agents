@@ -6,6 +6,8 @@ Across 16 runs on 2026-12-13, the highest tested concurrency that met both laten
 
 The 16 runs included 3,439,387 native batches and 103,822 dispatches including ramp, warmup and drain. Every run ended with as many projected tool results as dispatches, settled submissions and no pending operations. All requested Sessions issued calls inside each measurement window.
 
+For a breakdown by runtime version, mailbox, tool admission and signal delivery, see the [staged comparison](staged-loop-comparison.md).
+
 ## Load
 
 Eight Worker processes share a scheduler. Each has exactly one eighth of the requested slots and a PG pool of up to 24 connections. Every Session starts via the platform mailbox and opens a real Harness. The Worker renews 30-second leases. Each Kafka Worker has one idempotent producer. The test runs the normal fence publisher and two Projectors with six PG connections apiece.
