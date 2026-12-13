@@ -146,7 +146,10 @@ export class SessionLeases {
                     UPDATE pma_platform.session_fencing f SET epoch=CASE
                         WHEN f.epoch=0 THEN 1
                         WHEN f.session_id IN (SELECT session_id FROM pma_platform.turns
-                            WHERE session_id=ANY($1::uuid[]) AND state IN ('running','completed')) THEN f.epoch+1
+                            WHERE session_id=ANY($1::uuid[]) AND (state='running' OR
+                                (state='completed' AND NOT EXISTS (
+                                    SELECT FROM pi_durable.tasks task WHERE task.session_id=f.session_id AND status<>'terminal'
+                                )))) THEN f.epoch+1
                         ELSE f.epoch END
                     WHERE f.session_id=ANY($1::uuid[])
                 `, [sessions]);

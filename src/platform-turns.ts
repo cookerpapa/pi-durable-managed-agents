@@ -54,6 +54,46 @@ export class PlatformTurns {
         return { model, thinkingLevel, instructions: agentInstructions(instructions) };
     }
 
+    async active(sessionId: string) {
+        const result = await this.pool.query<TurnRow>(
+            "SELECT * FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running','sleeping')",
+            [sessionId],
+        );
+        if (result.rows[0]) return turnFromRow(result.rows[0]);
+    }
+
+    requestStop(sessionId: string, turnId: string) {
+        return inTransaction(this.pool, "write", async client => {
+            const { rows } = await client.query<{ status: "stale" | "requested" | "already_requested" }>(
+                "SELECT pma_platform.request_turn_stop($1,$2) AS status", [sessionId, turnId],
+            );
+            return rows[0].status;
+        });
+    }
+
+    async resumeMail(sessionId: string) {
+        const opened = await inTransaction(this.pool, "write", async client => {
+            await lockSessionFencing(client, sessionId);
+            const changed = await client.query(`
+                UPDATE pma_platform.conversation_settings SET auto_wake_paused=false
+                WHERE session_id=$1 AND conversation_id=1 AND auto_wake_paused AND NOT EXISTS
+                  (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running','sleeping'))
+            `, [sessionId]);
+            if (!changed.rowCount) return false;
+            return (await client.query("SELECT pma_platform.open_next_turn($1) AS id",[sessionId])).rows[0].id !== null;
+        });
+        if (opened) this.wake?.markDirty();
+        return opened;
+    }
+
+    async park(lease: SessionLease, at?: number) {
+        return inTransaction(this.pool, "write", async client => {
+            const { rows } = await client.query("SELECT pma_platform.park_turn($1,$2,$3,$4) AS parked",
+                [lease.sessionId, lease.epoch, lease.leaseId, at === undefined ? null : new Date(at)]);
+            return rows[0].parked as boolean;
+        });
+    }
+
     finishEmpty(lease: SessionLease, turnId: string) {
         return inTransaction(this.pool, "write", async (client) => {
             await assertSessionWrite(client, lease.sessionId, lease);

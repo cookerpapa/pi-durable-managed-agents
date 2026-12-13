@@ -176,12 +176,17 @@ export class PlatformMailbox {
         });
     }
 
-    async pendingMailTargets(sessionIds: readonly string[]): Promise<MailTarget[]> {
-        const { rows } = await this.pool.query<{ session_id: string; conversation_id: string }>(`
-            SELECT DISTINCT m.session_id,m.conversation_id FROM pma_platform.user_or_agent_messages m
-            WHERE m.session_id=ANY($1::uuid[]) AND m.state='pending'
-        `, [sessionIds]);
-        return rows.map((row) => ({ sessionId: row.session_id, conversationId: Number(row.conversation_id) as ConversationId }));
+    async pendingWork(ids: readonly string[]) {
+        return (await this.pool.query<{ session_id: string; conversation_id: string | null; stop_id: string | null }>(`
+            SELECT DISTINCT session_id,conversation_id,NULL::uuid AS stop_id
+            FROM pma_platform.user_or_agent_messages WHERE session_id=ANY($1::uuid[]) AND state='pending'
+            UNION ALL
+            SELECT session_id,NULL::bigint,id FROM pma_platform.turns
+              WHERE session_id=ANY($1::uuid[]) AND state='running' AND stop_requested
+            UNION ALL
+            SELECT DISTINCT session_id,NULL::bigint,NULL::uuid FROM pma_platform.pending_tool_results
+              WHERE session_id=ANY($1::uuid[])
+        `, [ids])).rows;
     }
 
     /** On takeover the projected prefix has already retired every adopted reservation. */
@@ -189,12 +194,14 @@ export class PlatformMailbox {
         return inTransaction(this.pool, "write", async (client) => {
             await assertSessionWrite(client, sessionId, lease);
             const { rows } = await client.query<MailRow & { conversation_id: string }>(`
-                WITH held AS MATERIALIZED (
+                WITH stopped AS (
+                    SELECT FROM pma_platform.turns WHERE session_id=$1 AND state='running' AND stop_requested
+                ), held AS MATERIALIZED (
                     SELECT * FROM pma_platform.user_or_agent_messages
-                    WHERE session_id=$1 AND state='sending'
+                    WHERE session_id=$1 AND state='sending' AND NOT EXISTS (SELECT FROM stopped)
                 ), first_mail AS (
                     UPDATE pma_platform.user_or_agent_messages SET state='sending'
-                    WHERE NOT $2 AND NOT EXISTS (SELECT FROM held) AND id=(
+                    WHERE NOT $2 AND NOT EXISTS (SELECT FROM stopped) AND NOT EXISTS (SELECT FROM held) AND id=(
                         SELECT id FROM pma_platform.user_or_agent_messages
                         WHERE session_id=$1 AND state='pending' ORDER BY position LIMIT 1
                     ) RETURNING *
@@ -212,6 +219,7 @@ export class PlatformMailbox {
                 WITH selected AS MATERIALIZED (
                     SELECT id FROM pma_platform.user_or_agent_messages
                     WHERE session_id=$1 AND conversation_id=$2 AND state='pending'
+                      AND NOT EXISTS (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state='running' AND stop_requested)
                       AND ($3='idle' OR mode='steer' OR ($3='yield' AND id=(
                           SELECT id FROM pma_platform.user_or_agent_messages
                           WHERE session_id=$1 AND conversation_id=$2 AND state='pending' AND mode='followUp'

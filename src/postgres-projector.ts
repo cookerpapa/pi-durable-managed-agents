@@ -114,6 +114,13 @@ export class PartitionProjection {
                 }
                 if (incoming !== applied) throw new Error("Kafka writer has no projected fence");
                 if (state.next_seq === null) throw new Error("Kafka Session has no native storage");
+                if (record.kind === "work_parked") {
+                    if (state.kafka_partition !== this.partition) throw new Error("Session handoff changed partition");
+                    await flush();
+                    await db.run("SELECT pma_platform.park_turn($1,$2,$3,$4)", record.epoch, record.leaseId,
+                        record.wakeAt === undefined ? null : new Date(record.wakeAt).toISOString());
+                    continue;
+                }
                 if (String(record.seq) !== state.next_seq) throw new Error("Kafka native commit sequence is out of order");
                 if (state.kafka_partition === null) await bindPartition(db, state, this.partition, record.epoch);
                 else if (state.kafka_partition !== this.partition) throw new Error("Kafka Session partition changed");

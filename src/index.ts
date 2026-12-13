@@ -12,3 +12,4 @@ export { SessionLeases, SessionLeaseLost, type SessionLease, type TurnClaim } fr
 export { SessionWakeNotifier } from "./session-wake-notifier.ts";
 export { startWakeScheduler } from "./wake-scheduler.ts";
 export { startSessionWorker } from "./session-worker.ts";
+export { ToolReplies, type ReplyAddress, type SessionJobs } from "./tool-replies.ts";

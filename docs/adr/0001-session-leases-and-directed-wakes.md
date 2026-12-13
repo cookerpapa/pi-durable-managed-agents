@@ -24,4 +24,11 @@ The fence publisher scans pending Sessions in key order with bounded concurrent 
 
 Loss of a lease starts a local cleanup deadline. A stuck Harness retains its slot. Once that deadline passes, the Worker stops claiming, lets healthy Sessions renew and finish within a bounded drain, then exits for replacement. Long-running work under a healthy lease has no cleanup deadline.
 
-Pi Durable 1.10.0 may group several ordered commits. Each accepted batch keeps its own sequence and Kafka record. The Worker acknowledges only the durable prefix. A validation refusal stops the group, and an uncertain write ends the writer. The PG path commits the accepted prefix together. Sleeping tasks keep their Turn and lease through retry. Pi owns in-process timers. Worker wake hints only reduce inspection work. Progress uses immediate persistence after the SDK throttle.
+Pi Durable 1.10.0 may group several ordered commits. Each accepted batch keeps its own sequence and Kafka record. The Worker acknowledges only the durable prefix. A validation refusal stops the group, and an uncertain write ends the writer. The PG path commits the accepted prefix together. Sleeping tasks keep their Turn. Worker-local timers resume resident waits. PostgreSQL owns the wake deadline of a released Turn. Progress uses immediate persistence after the SDK throttle.
+
+
+## Reclaimable capacity and ordered handoff
+
+Only free slots can accept claims. Workers also advertise how many resident Sessions can give up their slot. When free slots and pending claims cannot cover the queue, the scheduler can request reclamation. A Worker chooses locally, rechecks Pi's whole task graph and closes the Harness before publishing work_parked. The marker carries the Session, epoch, lease ID and optional earliest deadline. It consumes no Pi sequence. A successful Kafka acknowledgment releases local capacity. Projection alone can release the matching lease. Direct PostgreSQL storage performs the same transition after close.
+
+A sleeping Turn has no lease. Deferred triggers check for unprocessed work after the preceding native writes. A matching result, an eligible input, Stop or a due timer puts the original Turn back on the queue. A reserved fence wins over a late park. Normal wake preserves the epoch and obtains a new lease. The Worker checks cancellation before activating recovered tasks. Tool replies are durably admitted independently of the Worker and retained through projected task settlement.

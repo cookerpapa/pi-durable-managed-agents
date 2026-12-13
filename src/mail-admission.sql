@@ -26,6 +26,14 @@ BEGIN
         RETURN;
     END IF;
 
+    IF mail_source='user' THEN
+        IF EXISTS(SELECT FROM pma_platform.turns WHERE session_id=target_session
+                  AND state IN ('queued','running','sleeping') AND stop_requested) THEN
+            RAISE EXCEPTION 'Stop is still settling' USING ERRCODE='PMA03';
+        END IF;
+        UPDATE pma_platform.conversation_settings SET auto_wake_paused=false
+            WHERE session_id=target_session AND conversation_id=1 AND auto_wake_paused;
+    END IF;
     IF target_conversation <> 1 AND NOT EXISTS (
         SELECT 1 FROM pi_durable.conversations WHERE session_id = target_session AND id = target_conversation
     ) THEN
@@ -36,7 +44,7 @@ BEGIN
         (id, session_id, conversation_id, source, sender_id, request_key, mode, content)
     VALUES (proposed_id, target_session, target_conversation, mail_source, sender, client_key, mail_mode, mail_content)
     RETURNING * INTO accepted;
-    IF NOT EXISTS (SELECT 1 FROM pma_platform.turns WHERE session_id=target_session AND state IN ('queued','running')) THEN
+    IF NOT EXISTS (SELECT 1 FROM pma_platform.turns WHERE session_id=target_session AND state IN ('queued','running','sleeping')) THEN
         RETURN QUERY SELECT accepted, pma_platform.open_next_turn(target_session) IS NOT NULL;
     ELSE
         RETURN QUERY SELECT accepted, false;

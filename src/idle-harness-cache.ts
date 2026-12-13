@@ -67,6 +67,8 @@ export class IdleHarnessCache {
         this.closing.add(closed);
     }
 
+    get size() { return this.entries.size; }
+
     async close(): Promise<void> {
         for (const id of this.entries.keys()) this.evict(id);
         await Promise.all(this.closing);

@@ -7,3 +7,5 @@ Delegation and send_message return a submission acknowledgment. Only a successfu
 The management parent and the optional immutable branch cutoff live in agent_links. Branches share visible ancestor Entries through that cutoff. Each child's new objects start above the inherited range, while its native commits start at one. The child takes the source agent configuration at the cutoff and starts fresh execution and provider state. Fresh children have no inherited Entries. Protect referenced history for the lifetime of the branch.
 
 The existing deferred PostgreSQL triggers settle a Turn when all native Tasks and mail reservations are finished, or requeue the same Turn after a projected writer fence.
+
+A sleeping Turn retains its sole active position and frozen configuration without holding a lease. Stop is durable on its target Turn. It requeues a sleeping Turn for native cancellation and pauses automatic mail activation for this Session until explicit user continuation. Children remain independent.

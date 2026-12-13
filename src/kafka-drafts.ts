@@ -77,6 +77,7 @@ export async function restoreDrafts(
     for await (const { offset, record } of read(BigInt(first.offset))) {
         const incoming = BigInt(record.epoch);
         if (incoming < epoch) continue;
+        if (record.kind === "work_parked") continue;
         if (record.kind === "fence") {
             epoch = incoming;
             continue;

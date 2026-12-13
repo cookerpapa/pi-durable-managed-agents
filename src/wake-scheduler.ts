@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Client, Pool } from "pg";
 import { WebSocket, WebSocketServer } from "ws";
 import { HISTORY_TTL_MS } from "./entry-history-cache.ts";
+import { startTurnTimers } from "./turn-timers.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH } from "./session-leases.ts";
 import { SESSION_WAKE_CHANNEL, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
@@ -27,6 +28,8 @@ export async function startWakeScheduler(options: {
 }) {
     if (!options.secret) throw new Error("The Worker socket requires a management secret");
     const waiting = new Map<WebSocket, number>();
+    const reclaimable = new Map<WebSocket, number>();
+    const reclaiming = new Map<WebSocket, number>();
     const claiming = new Map<WebSocket, { capacity: number; timeout: NodeJS.Timeout }>();
     const awaitingPong = new Set<WebSocket>();
     const owners = new Map<string, Owner>();
@@ -92,6 +95,16 @@ export async function startWakeScheduler(options: {
             if (available <= 0) break;
             wake(socket);
         }
+        for (const count of reclaiming.values()) available -= count;
+        for (const [socket, capacity] of reclaimable) {
+            if (available <= 0) break;
+            if (claiming.has(socket) || reclaiming.has(socket) || socket.readyState !== WebSocket.OPEN) continue;
+            const count = Math.min(capacity, available);
+            reclaimable.delete(socket);
+            reclaiming.set(socket, count);
+            available -= count;
+            send(socket, "reclaim:" + count);
+        }
     }
 
     function send(socket: WebSocket, frame: string): void {
@@ -114,11 +127,11 @@ export async function startWakeScheduler(options: {
         for (const target of targets) {
             if (!Array.isArray(target) || target.length !== 2) continue;
             const [id, conversationId] = target;
-            if (typeof id !== "string" || !Number.isSafeInteger(conversationId) || conversationId <= 0) continue;
+            if (typeof id !== "string" || (conversationId !== "reply" && (!Number.isSafeInteger(conversationId) || conversationId <= 0))) continue;
             const owner = owners.get(id);
             if (!owner) continue;
             for (const socket of owner.sockets) {
-                if (socket.readyState === WebSocket.OPEN) send(socket, "mail:" + id + ":" + owner.epoch + ":" + conversationId);
+                if (socket.readyState === WebSocket.OPEN) send(socket, conversationId === "reply" ? "reply:" + id + ":" + owner.epoch : "mail:" + id + ":" + owner.epoch + ":" + conversationId);
             }
         }
     }
@@ -144,7 +157,7 @@ export async function startWakeScheduler(options: {
     async function poll(): Promise<void> {
         try {
             claimedDuringPoll.clear();
-            const due = await turns.pollSessions(pollPageSize, waiting.size > 0 || claiming.size > 0, options.kafkaTopic);
+            const due = await turns.pollSessions(pollPageSize, waiting.size > 0 || claiming.size > 0 || reclaimable.size > 0, options.kafkaTopic);
             moreClaimable = due.claimable.length === pollPageSize;
             readySessions = new Set(due.claimable.filter((id) => !claimedDuringPoll.has(id)));
             if (!abort.signal.aborted) wakeWorkers();
@@ -178,12 +191,25 @@ export async function startWakeScheduler(options: {
             if (frame.startsWith("ready:")) {
                 const capacity = Number(frame.slice("ready:".length));
                 if (Number.isInteger(capacity) && capacity > 0 && capacity <= MAX_SESSION_CLAIM_BATCH && !claiming.has(socket)) {
+                    reclaimable.delete(socket);
                     waiting.set(socket, capacity);
                     wakeWorkers();
                     if (readySessions.size === 0 && (!offered || moreClaimable)) requestCheck();
                     offered = true;
                 }
+            } else if (frame.startsWith("reclaimable:")) {
+                const count = Number(frame.slice("reclaimable:".length));
+                if (!Number.isInteger(count) || count < 0 || count > MAX_SESSION_CLAIM_BATCH) return;
+                if (count === 0) reclaimable.delete(socket);
+                else if (!waiting.has(socket) && !claiming.has(socket)) {
+                    reclaimable.set(socket, count);
+                    requestCheck();
+                }
+            } else if (frame === "reclaimed") {
+                if (reclaiming.delete(socket)) requestCheck();
             } else if (frame === "draining") {
+                reclaimable.delete(socket);
+                reclaiming.delete(socket);
                 waiting.delete(socket);
                 if (clearClaim(socket)) requestCheck();
             } else if (frame.startsWith("claimed:")) {
@@ -218,6 +244,8 @@ export async function startWakeScheduler(options: {
         });
         socket.on("close", () => {
             waiting.delete(socket);
+            reclaimable.delete(socket);
+            if (reclaiming.delete(socket)) requestCheck();
             awaitingPong.delete(socket);
             if (clearClaim(socket)) requestCheck();
             for (const id of owned) forget(id);
@@ -240,7 +268,10 @@ export async function startWakeScheduler(options: {
             abort.signal.addEventListener("abort", stop, { once: true });
             client.on("notification", ({ channel, payload }) => {
                 if (channel !== SESSION_WAKE_CHANNEL) return;
-                if (payload?.startsWith("session:")) {
+                if (payload?.startsWith("stop:")) {
+                    const owner = owners.get(payload.split(":")[1]);
+                    for (const socket of owner?.sockets ?? []) if (socket.readyState === WebSocket.OPEN) send(socket, payload);
+                } else if (payload?.startsWith("session:")) {
                     const owner = owners.get(payload.slice("session:".length));
                     for (const socket of owner?.sockets ?? []) {
                         if (socket.readyState === WebSocket.OPEN) send(socket, payload);
@@ -276,6 +307,7 @@ export async function startWakeScheduler(options: {
     });
     const port = (server.address() as { port: number }).port;
     const listener = listen();
+    const stopTimers = options.kafkaTopic ? undefined : startTurnTimers(pool, defaultPollMs, options.onError);
     requestCheck();
     const heartbeat = setInterval(() => {
         for (const socket of sockets.clients) {
@@ -305,6 +337,7 @@ export async function startWakeScheduler(options: {
             abort.abort();
             for (const socket of sockets.clients) socket.terminate();
             await Promise.all([listener, polling, new Promise<void>((resolve) => server.close(() => resolve()))]);
+            await stopTimers?.();
             await pool.end();
         },
     };

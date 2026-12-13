@@ -3,6 +3,7 @@ import type { Seq, StorageWrite } from "@earendil-works/pi-durable";
 type Writer = Readonly<{ sessionId: string; epoch: string }>;
 export type SessionRecord = Writer & (
     | { readonly kind: "fence" }
+    | { readonly kind: "work_parked"; readonly leaseId: string; readonly wakeAt?: number }
     | { readonly kind: "commit"; readonly seq: Seq; readonly nextId: number; readonly writes: readonly StorageWrite[] }
 );
 
@@ -25,6 +26,13 @@ export function decodeSessionRecord(key: Buffer | string | null | undefined, con
         throw new Error("Invalid Kafka Session record identity");
     }
     if (record.kind === "fence") return record;
+    if (record.kind === "work_parked") {
+        if (!sessionIdFormat.test(record.leaseId) || (record.wakeAt !== undefined &&
+            (!Number.isSafeInteger(record.wakeAt) || record.wakeAt < 0 || record.wakeAt > 8.64e15))) {
+            throw new Error("Invalid Session handoff");
+        }
+        return record;
+    }
     if (record.kind !== "commit" || !Number.isSafeInteger(record.seq) || record.seq < 1
         || !Number.isSafeInteger(record.nextId) || record.nextId < 2
         || !Array.isArray(record.writes) || record.writes.some((write) => !write || !writeKinds.has(write.type))) {

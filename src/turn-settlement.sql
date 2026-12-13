@@ -7,6 +7,15 @@ DECLARE
 BEGIN
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = target_session FOR UPDATE;
 
+    -- Only the owner, after draining its native writes, can return unadopted reservations.
+    IF empty_only AND EXISTS (SELECT FROM pma_platform.turns
+          WHERE session_id=target_session AND state='running' AND stop_requested)
+       AND NOT EXISTS (SELECT FROM pi_durable.tasks WHERE session_id=target_session AND status<>'terminal') THEN
+        UPDATE pma_platform.user_or_agent_messages
+        SET state=CASE WHEN source='user' THEN 'withdrawn' ELSE 'pending' END
+        WHERE session_id=target_session AND state='sending';
+        empty_only := false;
+    END IF;
     IF EXISTS (SELECT 1 FROM pi_durable.tasks
                WHERE session_id = target_session AND status IN ('pending','running','waiting','sleeping','completing'))
         OR EXISTS (SELECT 1 FROM pma_platform.user_or_agent_messages
@@ -32,7 +41,9 @@ AS $$
 BEGIN
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = NEW.session_id FOR UPDATE;
     UPDATE pma_platform.user_or_agent_messages
-    SET state = 'handed_off'
+    SET state = CASE WHEN NEW.status='unanswered' AND strpos(NEW.record,'"entry":')=0
+                    AND strpos(NEW.record,'"reason":"aborted"')>0 AND source='user'
+                    THEN 'withdrawn' ELSE 'handed_off' END
     WHERE id = split_part(NEW.request_id::jsonb #>> '{}', ':', 2)::uuid
       AND session_id = NEW.session_id AND conversation_id = NEW.conversation_id
       AND state IN ('pending','sending');

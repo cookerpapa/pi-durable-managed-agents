@@ -1,3 +1,4 @@
+import { startTurnTimers } from "./turn-timers.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Pool } from "pg";
 import type { KafkaWriter } from "./kafka-writer.ts";
@@ -68,11 +69,13 @@ export function startFencePublisher(options: {
         }
     }
 
+    const stopTimers = startTurnTimers(options.pool, options.refreshMs ?? 1000, options.onError);
     const publishing = run();
     return {
         async close() {
             abort.abort();
             slotAvailable?.();
+            await stopTimers();
             await publishing;
             await Promise.all(pending.values());
         },

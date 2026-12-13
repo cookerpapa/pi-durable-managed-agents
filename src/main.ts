@@ -1,3 +1,4 @@
+import { memoryPressure } from "./worker-capacity.ts";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -127,6 +128,8 @@ if (mode === "projector") {
             process.kill(process.pid, "SIGTERM");
         });
     }
+    const memoryLimit = process.env.PMA_WORKER_MEMORY_MIB
+        ? positiveInteger("PMA_WORKER_MEMORY_MIB", 1) * 1024 * 1024 : undefined;
     const worker = startSessionWorker({
         pool,
         models,
@@ -134,6 +137,7 @@ if (mode === "projector") {
         agent: { model: { provider: selected.provider, modelId } },
         schedulerUrl: required("PMA_SCHEDULER_URL"),
         secret: await workerSecret(),
+        underMemoryPressure: () => memoryPressure(memoryLimit),
         maxSessions: positiveInteger("PMA_WORKER_HARNESSES", 4),
         claimBatchSize: positiveInteger("PMA_WORKER_CLAIM_BATCH", 8),
         leaseMs: positiveInteger("PMA_LEASE_SECONDS", 30) * 1_000,

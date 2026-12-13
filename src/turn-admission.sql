@@ -5,12 +5,12 @@ AS $$
     INSERT INTO pma_platform.turns (session_id, id, workspace_snapshot)
     SELECT c.session_id, gen_random_uuid(), c.desired_workspace
     FROM pma_platform.conversation_settings c
-    WHERE c.session_id = target_session AND c.conversation_id = 1
+    WHERE c.session_id = target_session AND c.conversation_id = 1 AND NOT c.auto_wake_paused
       AND NOT EXISTS (SELECT 1 FROM pi_durable.tasks
                       WHERE session_id = target_session AND status <> 'terminal' AND kind = '"pi.generation"')
       AND EXISTS (SELECT 1 FROM pma_platform.user_or_agent_messages m
                   WHERE m.session_id = target_session AND m.state IN ('pending','sending'))
-    ON CONFLICT (session_id) WHERE state IN ('queued','running') DO NOTHING
+    ON CONFLICT (session_id) WHERE state IN ('queued','running','sleeping') DO NOTHING
     RETURNING id
 $$;
 

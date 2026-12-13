@@ -12,13 +12,15 @@ export class SessionWakeNotifier {
     private readonly pool: Pool;
     private readonly onError?: (error: unknown) => void;
     private dirty = false;
-    private readonly targets = new Map<string, [string, number]>();
+    private readonly targets = new Map<string, [string, number | "reply"]>();
+    private readonly windowMs: number;
     private mailOverflow = false;
     private timer?: ReturnType<typeof setTimeout>;
     private publishing?: Promise<void>;
     private closing?: Promise<void>;
 
-    constructor(connection: PoolConfig, onError?: (error: unknown) => void) {
+    constructor(connection: PoolConfig, onError?: (error: unknown) => void, windowMs = notificationWindowMs) {
+        this.windowMs = windowMs;
         this.onError = onError;
         this.pool = new Pool({
             ...connection, password: connection.password, max: 1, min: 0,
@@ -28,10 +30,18 @@ export class SessionWakeNotifier {
     }
 
     markDirty(target?: MailTarget): void {
+        this.mark(target && [target.sessionId, target.conversationId]);
+    }
+
+    markReply(sessionId: string): void {
+        this.mark([sessionId, "reply"]);
+    }
+
+    private mark(target?: [string, number | "reply"]): void {
         if (this.closing) return;
         this.dirty = true;
         if (target && !this.mailOverflow) {
-            this.targets.set(target.sessionId + ":" + target.conversationId, [target.sessionId, target.conversationId]);
+            this.targets.set(target.join(":"), target);
             if (this.targets.size > maxMailTargets) {
                 this.targets.clear();
                 this.mailOverflow = true;
@@ -53,7 +63,7 @@ export class SessionWakeNotifier {
                 this.publishing = undefined;
                 this.schedule();
             });
-        }, notificationWindowMs);
+        }, this.windowMs);
     }
 
     private async publish(payload: string): Promise<void> {

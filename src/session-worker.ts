@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
-import { createRegistry, type Harness, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
+import { createRegistry, type Harness, type Wake, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
@@ -15,6 +15,8 @@ import { PlatformMailbox } from "./platform-mailbox.ts";
 import { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH, SessionLeaseLost, SessionLeases, type TurnClaim } from "./session-leases.ts";
+import { chooseWaits, durableWait, memoryPressure, type PressureSlot } from "./worker-capacity.ts";
+import { deliverReplies, SessionJobs } from "./tool-replies.ts";
 import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
@@ -34,10 +36,17 @@ type WorkerOptions = {
     models: Models;
     agent: AgentChange;
     extensions?: readonly Extension[];
+    sessionExtensions?: (jobs: SessionJobs) => readonly Extension[];
+    underMemoryPressure?: () => boolean;
+    memoryCheckMs?: number;
     onError?: (error: unknown) => void;
 };
 
-type OwnedSession = {
+type OwnedSession = PressureSlot & {
+    turnId: string;
+    stop: boolean;
+    reply: boolean;
+    freezeMail?: () => void;
     epoch: string;
     mailHints: MailHints;
     abort: AbortController;
@@ -85,7 +94,7 @@ export function startSessionWorker(options: WorkerOptions) {
     const turns = new PlatformTurns(options.pool);
     const leases = new SessionLeases(options.pool, options.leaseMs, wake, options.kafka?.topic);
     const sessions = new Map<string, OwnedSession>();
-    const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0, storageRefreshes: 0 };
+    const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0, storageRefreshes: 0, parks: 0, trimmed: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
     let socket: WebSocket | undefined;
     function notifyWarm(id: string, ttl: number) {
@@ -99,6 +108,39 @@ export function startSessionWorker(options: WorkerOptions) {
     let stopped = false;
     let offered = false;
     let retiring = false;
+    const waiting = new Set<OwnedSession>();
+    let reported = 0;
+    let reclaiming = false;
+    function reportWaits() {
+        const count = !stopped && !retiring && !claiming && !reclaiming && sessions.size === options.maxSessions
+            ? Math.min(waiting.size, batchSize) : 0;
+        if (count !== reported && socket?.readyState === WebSocket.OPEN) {
+            reported = count;
+            socket.send("reclaimable:" + count);
+        }
+    }
+
+    function requestReclaim(count: number) {
+        return Promise.all(chooseWaits(waiting, count).map(owner => new Promise<void>(resolve => {
+            waiting.delete(owner);
+            owner.reclaim = resolve;
+            owner.events.emit("progress");
+        })));
+    }
+
+    function stopWork(owner: OwnedSession) {
+        waiting.delete(owner);
+        reportWaits();
+        owner.stop = true;
+        owner.freezeMail?.();
+        owner.events.emit("progress");
+    }
+
+    // A warm Harness can be rebound. Look up the owner at notification time.
+    function onWake(sessionId: string) {
+        return (_wake: Wake) => sessions.get(sessionId)?.events.emit("progress");
+    }
+
     let drainDeadline: NodeJS.Timeout | undefined;
     let finishRetirement!: () => void;
     const retired = new Promise<void>((resolve) => { finishRetirement = resolve; });
@@ -119,10 +161,12 @@ export function startSessionWorker(options: WorkerOptions) {
             for (const session of sessions.values()) session.abort.abort(new Error("Worker retirement deadline reached"));
             finishRetirement();
         }, options.retireDrainMs ?? 60_000);
+        void requestReclaim(sessions.size);
         checkDrain();
     }
 
     function offer(): void {
+        reportWaits();
         if (stopped || retiring || offered || claiming || sessions.size >= options.maxSessions || socket?.readyState !== WebSocket.OPEN) return;
         offered = true;
         const connection = socket;
@@ -130,34 +174,40 @@ export function startSessionWorker(options: WorkerOptions) {
         connection.send("ready:" + capacity, (error) => { if (error) connection.terminate(); });
     }
 
-    async function loadMailHints(destinations: ReadonlyMap<string, MailHints>): Promise<void> {
+    async function loadHints(destinations: ReadonlyMap<string, MailHints>): Promise<void> {
         if (destinations.size === 0) return;
-        for (const target of await mailbox.pendingMailTargets([...destinations.keys()])) {
-            const hints = destinations.get(target.sessionId);
-            hints?.mark(target.conversationId);
-            const current = sessions.get(target.sessionId);
-            if (current && current.mailHints === hints) current.events.emit("progress");
+        for (const item of await mailbox.pendingWork([...destinations.keys()])) {
+            const owner = sessions.get(item.session_id);
+            if (!owner || owner.mailHints !== destinations.get(item.session_id)) continue;
+            if (item.stop_id !== null) {
+                if (item.stop_id === owner.turnId) stopWork(owner);
+                continue;
+            }
+            if (item.conversation_id !== null) owner.mailHints.mark(Number(item.conversation_id) as ConversationId);
+            else owner.reply = true;
+            owner.events.emit("progress");
         }
     }
 
-    function repairMailHints(): void {
+    function repairHints(): void {
         if (stopped || repairing || sessions.size === 0) return;
         // The snapshot holds the hint objects from these exact lease instances.
         const held = new Map([...sessions].map(([id, owner]) => [id, owner.mailHints]));
-        repairing = loadMailHints(held).catch((error) => options.onError?.(error)).finally(() => {
+        repairing = loadHints(held).catch((error) => options.onError?.(error)).finally(() => {
             repairing = undefined;
         });
     }
 
     async function drive(
-        lease: TurnClaim, abort: AbortController, claimedAt: number, events: EventEmitter,
-        mailHints: MailHints, bootstrap: Promise<void>,
+        lease: TurnClaim, owner: OwnedSession, claimedAt: number, bootstrap: Promise<void>,
     ): Promise<void> {
+        const {abort,events,mailHints}=owner;
         const context = withAbortSignal(abort.signal, BACKGROUND_CONTEXT);
         let harness: Harness | undefined;
         let registry: ReturnType<typeof createRegistry> | undefined;
         let observation: ReturnType<Harness["observeCommits"]> | undefined;
         let settled = false;
+        let parked = false;
         let closingLease = false;
         let renewal: Promise<void> | undefined;
         let cleanupDeadline: NodeJS.Timeout | undefined;
@@ -217,22 +267,31 @@ export function startSessionWorker(options: WorkerOptions) {
                 if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
             };
             registry.install(createSubagentExtension(storage));
+            if (options.sessionExtensions) {
+                const jobs = new SessionJobs(options.pool, lease);
+                registry.install(jobs.extension());
+                for (const extension of options.sessionExtensions(jobs)) registry.install(extension);
+            }
             for (const extension of options.extensions ?? []) registry.install(extension);
             const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, mailHints,
                 abort.signal, deliveryFailed, kafkaStorage?.beginReservedDelivery.bind(kafkaStorage), async conversationId => ({
                     ...await turns.settings({ sessionId: lease.sessionId, conversationId }),
                     cwd: lease.turn.workspace?.cwd ?? null,
                 }));
+            owner.freezeMail = delivery.close;
+            if (owner.stop) delivery.close();
             registry.install(delivery.extension);
             if (!harness) {
-                harness = await openAgentHarness(storage, { models, registry, settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
+                harness = await openAgentHarness(storage, { models, registry, onWake: onWake(lease.sessionId), settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
                 stats.harnessOpens++;
             }
             const current = harness;
             let progress = 0;
+            let committed = 0;
             events.on("progress", () => { progress++; });
             observation = current.observeCommits({
                 advance(publication) {
+                    committed++;
                     delivery.observe(publication);
                     if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
                         // The publishing task still counts as active until its invocation unwinds.
@@ -240,7 +299,7 @@ export function startSessionWorker(options: WorkerOptions) {
                     }
                 },
                 end(reason) {
-                    if (abort.signal.aborted) return;
+                    if (owner.closing || abort.signal.aborted) return;
                     const error = "error" in reason ? reason.error : new Error("Session observer ended");
                     abort.abort(error);
                     options.onError?.(error);
@@ -250,13 +309,12 @@ export function startSessionWorker(options: WorkerOptions) {
                 await current.root(context, { agent: options.agent });
             };
 
-            if ((await current.inspect(context)).tasks.length > 0) {
+            if (!owner.stop && (await current.inspect(context)).tasks.length > 0) {
                 await delivery.start(context, true);
             } else {
-                while (!abort.signal.aborted) {
+                while (!abort.signal.aborted && !owner.stop) {
                     if (await delivery.start(context, false, prepare)) break;
                     if ((await current.inspect(context)).tasks.length > 0) break;
-                    // Empty startup has no native Task transition to settle the Turn.
                     await kafkaStorage?.waitUntilProjected(abort.signal);
                     if (await turns.finishEmpty(lease, lease.turn.id)) {
                         settled = true;
@@ -265,23 +323,93 @@ export function startSessionWorker(options: WorkerOptions) {
                 }
             }
 
-            if (!settled) harness.resume();
+            if (!settled && !owner.stop && !owner.reply) current.resume();
+            let deadlineAt: number | undefined;
             while (!settled && !abort.signal.aborted) {
                 const observed = progress;
+                if (owner.stop) {
+                    owner.wait = undefined;
+                    delivery.close();
+                    watchCleanup();
+                    const pending = await current.inspect(context);
+                    const ids = new Set([...pending.tasks.map(t=>t.record.conversationId), ...pending.submissions.map(s=>s.conversationId)]);
+                    for (const t of pending.tasks) {
+                        if (t.record.owner === undefined) await current.abortTask(t.record.id,context);
+                    }
+                    for (const id of ids) await (await current.conversation(id,context))?.abort(context,{background:true});
+                    await kafkaStorage?.waitUntilProjected(abort.signal);
+                    if (await turns.leaseState(lease,lease.turn.id)==="running") {
+                        await turns.finishEmpty(lease,lease.turn.id);
+                    }
+                    break;
+                }
+                if (owner.reply) {
+                    owner.reply = false;
+                    await deliverReplies(options.pool,lease.sessionId,current,context,()=>owner.stop);
+                    if (!owner.stop) current.resume();
+                }
+                if (owner.stop) continue;
+                if (deadlineAt !== undefined && deadlineAt <= Date.now()) current.resume();
                 await delivery.deliverReserved(context);
                 await delivery.deliverNotified(context);
-                if (!harness.wake().active && (await harness.inspect(context)).tasks.length === 0) {
-                    const state = await turns.leaseState(lease, lease.turn.id);
-                    if (state !== "running") {
-                        settled = state === "completed";
-                        break;
+                if (owner.stop) continue;
+                const wakeState=current.wake();
+                deadlineAt=wakeState.at;
+                if (!wakeState.active) {
+                    const view=await current.inspect(context);
+                    const wakeNow=current.wake();
+                    if (owner.stop || owner.reply || observed !== progress || wakeNow.active) continue;
+                    if (view.tasks.length===0) {
+                        owner.wait=undefined;
+                        const state = await turns.leaseState(lease, lease.turn.id);
+                        if (state !== "running") {
+                            settled = state === "completed";
+                            break;
+                        }
+                    } else {
+                        owner.wait=delivery.hasReservations ? undefined :
+                            durableWait(view,wakeNow.at,owner.wait?.since ?? Date.now());
+                        if (owner.wait && (owner.reclaim || stopped || retiring)) {
+                            owner.closing=true;
+                            delivery.close();
+                            const before=committed;
+                            watchCleanup();
+                            await current.close(BACKGROUND_CONTEXT);
+                            harness=undefined;
+                            abort.signal.throwIfAborted();
+                            if (committed !== before) break;
+                            if (options.kafka) {
+                                await options.kafka.publish({kind:"work_parked",sessionId:lease.sessionId,
+                                    epoch:lease.epoch,leaseId:lease.leaseId,wakeAt:wakeNow.at});
+                                parked=true;
+                            } else {
+                                parked=await turns.park(lease,wakeNow.at);
+                            }
+                            if (parked) stats.parks++;
+                            break;
+                        }
                     }
+                } else {
+                    owner.wait=undefined;
+                    current.resume();
                 }
-                if (observed === progress) await waitForProgress(events, abort.signal, cadenceMs);
+                if (owner.reclaim) {
+                    owner.reclaim();
+                    owner.reclaim=undefined;
+                }
+                if (owner.wait) waiting.add(owner);
+                else waiting.delete(owner);
+                reportWaits();
+                const ms=deadlineAt===undefined ? cadenceMs : Math.min(cadenceMs, Math.max(0, deadlineAt-Date.now()));
+                if (observed === progress) await waitForProgress(events, abort.signal, ms);
             }
         } catch (error) {
             if (!abort.signal.aborted && !(error instanceof SessionLeaseLost)) options.onError?.(error);
         } finally {
+            owner.closing=true;
+            waiting.delete(owner);
+            owner.wait=undefined;
+            reportWaits();
             const completed = settled && !abort.signal.aborted;
             closingLease = true;
             clearInterval(heartbeat);
@@ -311,7 +439,7 @@ export function startSessionWorker(options: WorkerOptions) {
                         if (!kafkaStorage) history.keep(lease.sessionId);
                     } else {
                         history.discard(lease.sessionId);
-                        await leases.expire(lease);
+                        if (!parked) await leases.expire(lease);
                     }
                 } finally {
                     clearTimeout(cleanupDeadline);
@@ -332,19 +460,24 @@ export function startSessionWorker(options: WorkerOptions) {
             return [];
         }
         const hints = new Map(claimed.map((lease) => [lease.sessionId, new MailHints()]));
-        const bootstrap = loadMailHints(hints);
+        const bootstrap = loadHints(hints);
         for (const lease of claimed) {
             history.begin(lease.sessionId);
             const abort = new AbortController();
             const events = new EventEmitter();
             const mailHints = hints.get(lease.sessionId)!;
-            const finished = drive(lease, abort, began, events, mailHints, bootstrap).catch((error) => options.onError?.(error)).finally(() => {
+            const owner: OwnedSession = {
+                epoch:lease.epoch,turnId:lease.turn.id,stop:!!lease.turn.stopRequested,reply:false,
+                mailHints,abort,events,finished:Promise.resolve(),
+            };
+            sessions.set(lease.sessionId, owner);
+            owner.finished = drive(lease, owner, began, bootstrap).catch((error) => options.onError?.(error)).finally(() => {
                 sessions.delete(lease.sessionId);
+                owner.reclaim?.();
                 checkDrain();
                 if (socket?.readyState === WebSocket.OPEN) socket.send("released:" + lease.sessionId);
                 offer();
             });
-            sessions.set(lease.sessionId, { epoch: lease.epoch, mailHints, abort, finished, events });
         }
         return claimed.map((lease) => lease.sessionId + "@" + lease.epoch);
     }
@@ -357,19 +490,44 @@ export function startSessionWorker(options: WorkerOptions) {
             for (const [id, owner] of sessions) connection.send("owned:" + id + "@" + owner.epoch);
             history.advertise();
             idleHarnesses.advertise();
-            repairMailHints();
+            repairHints();
             offer();
         });
         connection.on("error", (error) => { if (!stopped) options.onError?.(error); });
         connection.on("message", (payload) => {
             const kind = payload.toString();
             if (stopped || connection !== socket) return;
+            if (kind.startsWith("stop:")) {
+                const [,id,turn] = kind.split(":");
+                const owner=sessions.get(id);
+                if (owner?.turnId===turn) stopWork(owner);
+                return;
+            }
+            if (kind.startsWith("reply:")) {
+                const [,id,epoch]=kind.split(":");
+                const owner=sessions.get(id);
+                if(owner?.epoch===epoch) {owner.reply=true;owner.events.emit("progress");}
+                return;
+            }
+            if (kind.startsWith("reclaim:")) {
+                const count=Number(kind.slice(8));
+                if (!Number.isSafeInteger(count)||count<1||count>MAX_SESSION_CLAIM_BATCH||reclaiming) return;
+                reported=0;
+                reclaiming=true;
+                const needed=Math.max(0,count-(options.maxSessions-sessions.size));
+                void requestReclaim(needed).finally(()=>{
+                    reclaiming=false;
+                    if (connection.readyState===WebSocket.OPEN) connection.send("reclaimed");
+                    offer();
+                });
+                return;
+            }
             if (kind.startsWith("session:")) {
                 sessions.get(kind.slice("session:".length))?.events.emit("progress");
                 return;
             }
             if (kind === MAIL_REFRESH_FRAME) {
-                repairMailHints();
+                repairHints();
                 return;
             }
             if (kind.startsWith("mail:")) {
@@ -398,22 +556,36 @@ export function startSessionWorker(options: WorkerOptions) {
         connection.on("close", () => {
             if (socket !== connection) return;
             socket = undefined;
+            reported = 0;
             offered = false;
             if (!stopped) reconnect = setTimeout(connect, 500);
         });
     }
 
-    const repairTimer = setInterval(repairMailHints, cadenceMs);
+    let trimming=false;
+    const checkMemory=setInterval(()=>{
+        if (trimming || stopped || retiring || !(options.underMemoryPressure ?? memoryPressure)()) return;
+        const discarded=history.trimIdle()+idleHarnesses.size;
+        trimming=true;
+        stats.trimmed+=discarded;
+        const release=discarded ? idleHarnesses.close() : requestReclaim(1);
+        reportWaits();
+        void release.finally(()=>{ trimming=false; });
+    },options.memoryCheckMs ?? 1000);
+    const repairTimer = setInterval(repairHints, cadenceMs);
     connect();
     return {
         stats,
         retired,
         get retiring() { return retiring; },
+        get reclaimableSlots() { return waiting.size; },
         get activeSessions() { return sessions.size; },
         async stop(graceMs = 30_000): Promise<boolean> {
             stopped = true;
             clearTimeout(reconnect);
+            clearInterval(checkMemory);
             clearInterval(repairTimer);
+            for (const owner of sessions.values()) owner.events.emit("progress");
             socket?.terminate();
             const drained = Promise.all([idleHarnesses.close(), claiming, repairing,
                 ...[...sessions.values()].map((session) => session.finished)]);

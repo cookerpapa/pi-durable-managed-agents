@@ -3,11 +3,11 @@ import {
     configure, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, UserEntry,
     type AgentChange, type CommitPublication, type Conversation, type ConversationId, type Harness, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
-import { platformMailRequestId, type MailDraft, type PlatformMailbox } from "./platform-mailbox.ts";
+import { platformMailRequestId, type MailDraft, type MailSource, type PlatformMailbox } from "./platform-mailbox.ts";
 import type { SessionLease } from "./session-leases.ts";
 import type { MailHints } from "./mail-hints.ts";
 
-type Reservation = { id: string } & Pick<MailDraft, "mode" | "content">;
+type Reservation = { id: string; source: MailSource } & Pick<MailDraft, "mode" | "content">;
 type Selected = Reservation & { requestId: string };
 
 async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[], steer: boolean, change?: AgentChange) {
@@ -18,7 +18,7 @@ async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[],
     if (change) await configure(tx, id, change);
     if (selected.length === 1 && !inbox.items.length) {
         const { content, requestId } = selected[0];
-        return recipient.admit(tx, { type: "input", content, requestId, whenBusy: steer ? "steer" : "reject" });
+        return recipient.admit(tx, { type: "input", content, requestId, onAbort: selected[0].source === "user" ? "withdraw" : "keep", whenBusy: steer ? "steer" : "reject" });
     }
 
     // Pi allows one admit per transaction. Stage the whole selection with its public Tx primitives.
@@ -34,7 +34,7 @@ async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[],
         if (steer) {
             if (existing) continue;
             const receipt = await tx.createSubmission({ type: "input", conversationId: id, requestId, status: "queued" });
-            inbox.items.push({ id: receipt.id, mode: "steer", content });
+            inbox.items.push({ id: receipt.id, mode: "steer", content, ...(mail.source === "user" ? {} : { onAbort: "keep" as const }) });
             continue;
         }
         const entry = await tx.appendEntry(UserEntry, id, {
@@ -73,6 +73,7 @@ export function createPlatformMailDelivery(
     beginDelivery?: (lease: SessionLease, id: ConversationId, requestId: string) => () => void,
     settings?: (id: ConversationId) => Promise<AgentChange>,
 ) {
+    let closed = false;
     const reserved = new Map<ConversationId, Reservation[]>();
 
     function remember(id: ConversationId, mail: Reservation) {
@@ -107,7 +108,7 @@ export function createPlatformMailDelivery(
     }
 
     async function submit(id: ConversationId, batch: readonly Reservation[], context: Context, steer = false) {
-        if (!batch.length) return;
+        if (closed || !batch.length) return;
         signal?.throwIfAborted();
         const harness = getHarness();
         if (!steer && (await harness.snapshot(LiveDoc, id, context))?.run) return;
@@ -119,7 +120,8 @@ export function createPlatformMailDelivery(
         try {
             signal?.throwIfAborted();
             if (lease && beginDelivery) for (const mail of selected) end.push(beginDelivery(lease, id, mail.requestId));
-            return await recipient.commit(tx => admitBatch(tx, recipient, selected, steer, change), context);
+            if (closed) return;
+            return await recipient.commit(tx => closed ? Promise.resolve(undefined) : admitBatch(tx, recipient, selected, steer, change), context);
         } finally {
             for (const finish of end) finish();
         }
@@ -136,6 +138,8 @@ export function createPlatformMailDelivery(
 
     return {
         observe, deliverIdle, deliverReserved,
+        close() { closed = true; },
+        get hasReservations() { return reserved.size > 0; },
         async deliverNotified(context: Context) {
             if (!hints) return;
             for (const id of hints.takeIdleChecks()) {
@@ -149,6 +153,7 @@ export function createPlatformMailDelivery(
             name: "platform-mail",
             hooks: [hook(GenerationTask, {
                 async afterTools(_assistant, _results, api, context): Promise<undefined> {
+                    if (closed) return;
                     const id = api.conversationId;
                     const hint = hints?.get(id);
                     const held = reserved.get(id);
@@ -161,6 +166,7 @@ export function createPlatformMailDelivery(
                     if (hint) hints?.clear(id, hint);
                 },
                 async onYield(_answer, api): Promise<undefined> {
+                    if (closed) return;
                     const id = api.conversationId;
                     if (reserved.has(id)) return;
                     const hint = hints?.get(id);

@@ -53,6 +53,14 @@ export class EntryHistoryCache {
         }
     }
 
+    trimIdle(): number {
+        let count = 0;
+        for (const [id, entry] of this.sessions) {
+            if (entry.warmUntil) { this.discard(id); count++; }
+        }
+        return count;
+    }
+
     discard(sessionId: string): void {
         const history = this.sessions.get(sessionId);
         if (!history) return;
