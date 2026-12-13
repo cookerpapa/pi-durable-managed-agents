@@ -183,6 +183,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const errors: unknown[] = [];
         const hooks = {
             topic,
+            defer: false,
             beforePark: async (_r: SessionRecord) => {},
             beforeAck: async (_address: ReplyAddress) => {},
             beforeSleep: async () => {},
@@ -202,6 +203,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                 const offset = BigInt(records.length);
                 const r = { offset, record: decodeSessionRecord(record.sessionId, encodeSessionRecord(record)) };
                 records.push(r);
+                if (hooks.defer) return { partition: 0, offset };
                 const step = queue.then(async () => {
                     if (record.kind === "work_parked") await hooks.beforePark(record);
                     await projection.apply([r]);
@@ -326,7 +328,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             return { faux, worker };
         };
         return {
-            addWorker,
+            addWorker, projection,
             errors,
             records,
             addresses,
@@ -345,6 +347,35 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             ? record.writes.flatMap(write => write.type === "task" && write.value.kind === "pi.tool" ? [write.value] : [])
             : []);
     }
+
+    it.each(["branch", "fresh"])("projects %s before a park in the same batch, also after rollback", async mode => {
+        const { hooks, records, projection, addWorker, errors } = await lab();
+        hooks.defer = true;
+        const workspace = { workspaceId: "one", cwd: "/workspace/src", sandboxType: "cube" };
+        const a = target();
+        await turns.configure(a, { ...agent, workspace });
+        const { worker, faux } = addWorker();
+        faux.setResponses([msg(call("subagent", { task: "help", context: mode }), { stopReason: "toolUse" }), runJob()]);
+        await mail.accept(a, user("start"));
+        await expect.poll(() => worker.reclaimableSlots).toBe(1);
+        expect(await worker.stop(2_000)).toBe(true);
+        expect(records.at(-1)?.record.kind).toBe("work_parked");
+        await turns.configure(a, { ...agent, workspace: { ...workspace, workspaceId: "two" } });
+        await pool.query(`CREATE FUNCTION reject_park() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'test rollback'; END $$;
+            CREATE TRIGGER reject_park BEFORE UPDATE ON pma_platform.turns
+            FOR EACH ROW WHEN (NEW.state='sleeping') EXECUTE FUNCTION reject_park()`);
+        await expect(projection.apply(records)).rejects.toThrow("test rollback");
+        expect((await pool.query("SELECT FROM pma_platform.agent_links")).rowCount).toBe(0);
+        expect((await pool.query("SELECT FROM pi_durable.projection_offsets")).rowCount).toBe(0);
+        await pool.query("DROP TRIGGER reject_park ON pma_platform.turns");
+        await projection.apply(records);
+        const rows = await pool.query(`SELECT workspace_snapshot, state FROM pma_platform.turns
+            WHERE session_id <> $1`, [a.sessionId]);
+        expect(rows.rows).toEqual([{ state: "queued", workspace_snapshot: workspace }]);
+        expect((await turns.active(a.sessionId))?.state).toBe("sleeping");
+        expect(errors).toEqual([]);
+    });
 
     it.each(["safe", "unsafe"] as const)("handles a reply before admission returns for a %s tool", async replay => {
         const { addWorker, hooks, records, addresses, requests, errors } = await lab();
@@ -798,13 +829,35 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         10000,
     );
 
+    it.each([false, true])("does not continue an older interrupted run after stopping unclaimed mail (Kafka %s)", async kafka => {
+        const { addWorker, errors } = await lab(kafka);
+        const a = target();
+        const { worker, faux } = addWorker();
+        faux.setResponses([runJob()]);
+        await start(a, "A");
+        await expect.poll(() => worker.reclaimableSlots).toBe(1);
+        const first = (await turns.active(a.sessionId))!;
+        expect(await turns.requestStop(a.sessionId, first.id)).toBe("requested");
+        await expect.poll(() => turns.continuationOffer(a.sessionId)).toMatchObject({ action: "continue" });
+        await worker.stop();
+        const letter = await mail.accept(a, user("B"));
+        const second = (await turns.active(a.sessionId))!;
+        expect(await turns.requestStop(a.sessionId, second.id)).toBe("requested");
+        expect(await turns.active(a.sessionId)).toBeUndefined();
+        expect((await mail.status(a, letter.id))?.state).toBe("withdrawn");
+        expect(await turns.continuationOffer(a.sessionId)).toBeUndefined();
+        expect(await turns.continueAfterStop(a.sessionId, second.id)).toBe("nothing_to_continue");
+        expect(await turns.continueAfterStop(a.sessionId, first.id)).toBe("stale");
+        expect(errors).toEqual([]);
+    });
+
     it("stops a job before the first claim, returns unplaced mail and accepts an explicit new input", async () => {
         const { addWorker, errors } = await lab();
         const a = target();
         const first = await start(a);
         const old = (await turns.active(a.sessionId))!;
         expect(await turns.requestStop(a.sessionId, old.id)).toBe("requested");
-        await expect(mail.accept(a, user("too soon"))).rejects.toThrow("Stop is still settling");
+        expect(await turns.active(a.sessionId)).toBeUndefined();
         const { faux } = addWorker();
         faux.setResponses([msg("hello")]);
         await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
@@ -1065,6 +1118,9 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             expect(worker.reclaimableSlots).toBe(0);
             expect(worker.stats.parks).toBe(0);
             release.resolve();
+            await expect.poll(() => worker.activeSessions).toBe(0);
+            expect((await turns.active(b.sessionId))?.state).toBe("queued");
+            hooks.pressure = false;
             await expect.poll(() => mail.status(b, other.id)).toMatchObject({ submissionStatus: "done" });
             expect(errors).toEqual([]);
         } finally {

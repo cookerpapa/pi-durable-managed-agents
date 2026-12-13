@@ -26,7 +26,7 @@ export async function openAgentHarness(
         try {
             await setup.root(context, {
                 async init(tx, id) {
-                    Object.assign(await tx.doc(AgentDoc, id), seed, { instructions: agentInstructions(seed.instructions) });
+                    Object.assign(await tx.doc(AgentDoc, id), seed);
                 },
             });
         } finally {

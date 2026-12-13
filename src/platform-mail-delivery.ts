@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import {
-    configure, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, UserEntry,
+    ROOT_CONVERSATION_ID, configure, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, UserEntry,
     type AgentChange, type CommitPublication, type Conversation, type ConversationId, type Harness, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import { platformMailRequestId, type MailDraft, type MailSource, type PlatformMailbox } from "./platform-mailbox.ts";
@@ -159,7 +159,7 @@ export function createPlatformMailDelivery(
             if (!hints) return;
             for (const id of hints.takeIdleChecks()) {
                 const h = getHarness();
-                if (reserved.has(id) || (await h.snapshot(LiveDoc, id, context))?.run) continue;
+                if (id !== ROOT_CONVERSATION_ID || reserved.has(id) || (await h.snapshot(LiveDoc, id, context))?.run) continue;
                 if (!(await h.inspect(context)).tasks.length) return;
                 await submit(id, await reserve(id, "idle"), context);
             }
@@ -168,7 +168,7 @@ export function createPlatformMailDelivery(
             name: "platform-mail",
             hooks: [hook(GenerationTask, {
                 async afterTools(_assistant, _results, api, context): Promise<undefined> {
-                    if (closed) return;
+                    if (closed || api.conversationId !== ROOT_CONVERSATION_ID) return;
                     const id = api.conversationId;
                     const hint = hints?.get(id);
                     const held = reserved.get(id);
@@ -181,7 +181,7 @@ export function createPlatformMailDelivery(
                     if (hint) hints?.clear(id, hint);
                 },
                 async onYield(_answer, api): Promise<undefined> {
-                    if (closed) return;
+                    if (closed || api.conversationId !== ROOT_CONVERSATION_ID) return;
                     const id = api.conversationId;
                     if (reserved.has(id)) return;
                     const hint = hints?.get(id);

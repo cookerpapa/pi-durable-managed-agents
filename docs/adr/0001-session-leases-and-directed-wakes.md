@@ -38,3 +38,7 @@ A sleeping Turn has no lease. Deferred triggers check for unprocessed work after
 After Pi commits its operation memo, the trusted execution entry point serializes first admission with Stop, expiry and lease changes on the Session row. One synchronous transaction checks the live claimant and reserves the operation identity. The original memo survives handoff. The executing lease can change. Only a newly committed reservation permits a single dispatch. A duplicate can wait for the original reply. An uncertain external effect stays unknown.
 
 The existing reply store also holds reservations. Only actual results wake Pi. Projected terminal Tasks replace reservations as durable evidence that a call is closed. Admission can precede projection of the issuing Task. It never waits for a partition cursor. Pi owns execution progress and result consumption.
+
+## Recovery and retention
+
+The Worker can stop adding to a large local view until projection catches up, with lease renewal and cancellation remaining independent. The recoverable Kafka prefix is bounded by both projected progress and every referenced live draft. Only a synchronous WAL-backed confirmation of that boundary may authorize Kafka prefix deletion. Use the existing Kafka Admin DeleteRecords operation and PostgreSQL transactions. No independent progress log is needed.

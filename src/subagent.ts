@@ -7,12 +7,13 @@ import {
     defineTool,
     GenerationTask,
     hook,
+    ROOT_CONVERSATION_ID,
     type EntryId,
     type Storage,
     type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
-import { sendMessageTool } from "./send-message.ts";
+import { createSendMessageTool, originalCall } from "./send-message.ts";
 
 export const childInstructions = [
     "You are a subagent. Your assignment is in your latest user message.",
@@ -31,21 +32,15 @@ function branchMemo(message: AssistantMessage, callId: string): string {
     return JSON.stringify(["subagent-branch", message.responseId, message.timestamp, callId]);
 }
 
-async function forkPoint(storage: Storage, api: ToolExecutionApi, context: Context): Promise<EntryId> {
-    const tool = await api.getTask(api.taskId, context);
-    const assistant = object(tool?.input)?.assistant;
-    if (tool?.owner === undefined || typeof assistant !== "number") {
-        throw new Error("The subagent call has no parent model response");
-    }
-    const source = await storage.entry(api.conversationId, assistant as EntryId, context);
-    const response = source?.entry.model?.find((message): message is AssistantMessage => message.role === "assistant");
-    if (!response) throw new Error("The parent model response is missing");
-    const generation = await api.getTask(tool.owner, context);
+async function delegation(storage: Storage, api: ToolExecutionApi, context: Context, branch: boolean) {
+    const { owner, response, args } = await originalCall(storage, api, context);
+    if (!branch) return { original: args.task };
+    const generation = await api.getTask(owner, context);
     const cutoff = generation?.memos?.[branchMemo(response, api.callId)];
     if (typeof cutoff !== "number" || !Number.isSafeInteger(cutoff)) {
         throw new Error("The parent model request has no saved fork point");
     }
-    return cutoff as EntryId;
+    return { original: args.task, at: cutoff as EntryId };
 }
 
 export function createSubagentExtension(storage: Storage) {
@@ -54,7 +49,7 @@ export function createSubagentExtension(storage: Storage) {
         hooks: [
             hook(GenerationTask, {
                 async afterResponse(message, api, context) {
-                    if (message.stopReason !== "toolUse") return;
+                    if (api.conversationId !== ROOT_CONVERSATION_ID || message.stopReason !== "toolUse") return;
                     const calls = message.content.filter(
                         (part): part is ToolCall =>
                             part.type === "toolCall" && part.name === "subagent" && part.arguments.context === "branch",
@@ -98,9 +93,10 @@ export function createSubagentExtension(storage: Storage) {
                 }),
                 replay: "safe",
                 async execute(args, api, context) {
+                    if (api.conversationId !== ROOT_CONVERSATION_ID) throw new Error("Delegation requires the Session root");
                     const task = args.task.trim();
                     if (!task) throw new Error("A subagent needs a task");
-                    const at = args.context === "branch" ? await forkPoint(storage, api, context) : undefined;
+                    const { at, original } = await delegation(storage, api, context, args.context === "branch");
                     const name = args.name?.trim();
                     if (
                         name !== undefined &&
@@ -131,12 +127,16 @@ export function createSubagentExtension(storage: Storage) {
                             },
                         ],
                         details: {
-                            agentChild: { sessionId, messageId, name: label, ...(at === undefined ? {} : { cut: at }) },
+                            agentChild: {
+                                sessionId, messageId, name: label,
+                                ...(original === args.task ? {} : { task: args.task }),
+                                ...(at === undefined ? {} : { cut: at }),
+                            },
                         },
                     };
                 },
             }),
-            sendMessageTool,
+            createSendMessageTool(storage),
         ],
     });
 }

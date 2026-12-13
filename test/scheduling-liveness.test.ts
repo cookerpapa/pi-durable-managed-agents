@@ -120,13 +120,13 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
     });
 
     it("scans past 128 reservations while the first ACK is delayed and retries the same epoch", async () => {
-        await pool.query(`INSERT INTO pma_platform.session_fencing(session_id, epoch, epoch_reserved)
-            SELECT gen_random_uuid(),7,true FROM generate_series(1,140)`);
+        await pool.query(`INSERT INTO pma_platform.session_fencing(session_id, epoch, epoch_reserved, storage_binding)
+            SELECT gen_random_uuid(),7,true,'kafka:test' FROM generate_series(1,140)`);
         let unblock!: () => void;
         const blocked = new Promise<void>((resolve) => { unblock = resolve; });
         let active = 0, peak = 0;
         const attempts = new Map<string, string[]>();
-        const publisher = startFencePublisher({ pool, refreshMs: 40, kafka: {
+        const publisher = startFencePublisher({ pool, refreshMs: 40, kafka: { topic: "test",
             async publish(record) {
                 const first = attempts.size === 0;
                 const epochs = attempts.get(record.sessionId) ?? [];
@@ -153,16 +153,16 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
 
     it("retires a hung publisher and leaves the same fence available after restart", async () => {
         const sessionId = randomUUID();
-        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch_reserved) VALUES ($1,true)", [sessionId]);
+        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch_reserved,storage_binding) VALUES ($1,true,'kafka:test')", [sessionId]);
         const onTimeout = vi.fn();
         const send = vi.fn(async () => new Promise<never>(() => {}));
-        const hung = startFencePublisher({ pool, kafka: { publish: send }, refreshMs: 10, ackTimeoutMs: 60, onTimeout });
+        const hung = startFencePublisher({ pool, kafka: { topic: "test", publish: send }, refreshMs: 10, ackTimeoutMs: 60, onTimeout });
         try {
             await expect.poll(() => onTimeout.mock.calls.length).toBe(1);
             expect(send).toHaveBeenCalledTimes(1);
         } finally { await hung.close(); }
         const retry = vi.fn(async () => ({ partition: 0, offset: 1n }));
-        const next = startFencePublisher({ pool, kafka: { publish: retry } });
+        const next = startFencePublisher({ pool, kafka: { topic: "test", publish: retry } });
         try {
             await expect.poll(() => retry.mock.calls.length).toBe(1);
             expect(retry).toHaveBeenCalledWith({ kind: "fence", sessionId, epoch: "2" });

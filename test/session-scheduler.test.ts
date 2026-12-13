@@ -731,91 +731,68 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect((await mailbox.reserveBatch(address, "idle", successor))[0]).toMatchObject({ id: next.id });
     });
 
-    it("resumes a reserved child message under the same Session Turn before taking root mail", async () => {
+    it("keeps SDK Conversations usable but refuses non-root mail, settings and platform tools", async () => {
         const address = target();
-        const boot = await openHarness(await PostgresStorage.open(pool, address.sessionId));
-        const child = await boot.harness.createConversation({ ownership: { kind: "ownerless" } }, context);
-        const childAddress = { ...address, conversationId: child.id };
+        const boot = await openHarness(await PostgresStorage.open(pool, address.sessionId), { subagents: true });
         const model = boot.faux.getModel();
         const agent = { model: { provider: model.provider, modelId: model.id } };
-        await child.configure(agent, context);
-        await boot.harness.close(context);
-
-        await turns.configure(address, agent);
-        const first = await mailbox.accept(childAddress, { ...input, content: "CHILD_MAIL" });
-        const leases = new SessionLeases(pool, 30_000);
-        const previous = (await leases.claimNext())!;
-        expect((await mailbox.reserveBatch(childAddress, "idle", previous))[0]).toMatchObject({ id: first.id, state: "sending" });
-        const next = await mailbox.accept(address, { ...input, content: "ROOT_MAIL" });
-        expect((await pool.query("SELECT id FROM pma_platform.turns WHERE state IN ('queued','running')")).rows)
-            .toEqual([{ id: previous.turn.id }]);
-        await pool.query("UPDATE pma_platform.turns SET lease_until=clock_timestamp() WHERE session_id=$1 AND lease_id IS NOT NULL", [address.sessionId]);
-
-        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test" });
-        const models = createModels();
-        models.setProvider(boot.faux.provider);
-        boot.faux.setResponses([fauxAssistantMessage("Child answered"), fauxAssistantMessage("Root answered")]);
-        const worker = startSessionWorker({ pool, models, agent, secret: "test", maxSessions: 1, leaseMs: 3_000,
-            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker` });
+        const child = await boot.harness.createConversation({ ownership: { kind: "ownerless" }, agent }, context);
+        const other = { ...address, conversationId: child.id };
         try {
-            await expect.poll(async () => (await mailbox.status(address, next.id))?.submissionStatus).toBe("done");
-            expect(await mailbox.status(childAddress, first.id)).toMatchObject({ state: "handed_off", submissionStatus: "done" });
-            expect((await pool.query(`
-                SELECT conversation_id,request_id FROM pi_durable.submissions
-                WHERE session_id=$1 AND request_id IS NOT NULL ORDER BY id
-            `, [address.sessionId])).rows).toEqual([
-                { conversation_id: String(child.id), request_id: JSON.stringify(platformMailRequestId(first.id)) },
-                { conversation_id: String(address.conversationId), request_id: JSON.stringify(platformMailRequestId(next.id)) },
+            await expect(turns.configure(other, agent)).rejects.toThrow("Session root");
+            await expect(mailbox.accept(other, input)).rejects.toThrow("Session root");
+            await expect(mailbox.status(other, randomUUID())).rejects.toThrow("Session root");
+            const results: boolean[] = [];
+            boot.faux.setResponses([
+                fauxAssistantMessage([
+                    fauxToolCall("subagent", { task: "test", context: "fresh" }),
+                    fauxToolCall("send_message", { target: "main", mode: "steer", message: "x" }),
+                ], { stopReason: "toolUse" }),
+                ({ messages }) => {
+                    for (const m of messages) if (m.role === "toolResult") results.push(m.isError);
+                    return fauxAssistantMessage("done");
+                },
             ]);
-            const { rows } = await pool.query("SELECT id,state FROM pma_platform.turns ORDER BY created_at");
-            expect(rows).toEqual([{ id: previous.turn.id, state: "completed" }]);
+            const submitted = await child.submit({ type: "input", content: "native only" }, context);
+            expect((await submitted.wait(context)).status).toBe("done");
+            expect(results).toEqual([true, true]);
+            expect((await pool.query("SELECT FROM pma_platform.user_or_agent_messages")).rowCount).toBe(0);
         } finally {
-            await worker.stop(1_000);
-            await scheduler.close();
+            await boot.harness.close(context);
         }
     });
 
-    it("recovers reservations for two idle Conversations even when the other one is now busy", async () => {
-        const address = target();
-        const seed = await openHarness(await PostgresStorage.open(pool, address.sessionId));
-        const child = await seed.harness.createConversation({ ownership: { kind: "ownerless" } }, context);
-        const childAddress = { ...address, conversationId: child.id };
-        const model = seed.faux.getModel();
-        const agent = { model: { provider: model.provider, modelId: model.id } };
-        await child.configure(agent, context);
-        await seed.harness.close(context);
-        await turns.configure(address, agent);
-        const first = await mailbox.accept(address, { ...input, content: "ROOT" });
-        const second = await mailbox.accept(childAddress, { ...input, content: "CHILD" });
+    it("isolates a reserved child assignment from its parent even across takeover", async () => {
+        const parent = target(), child = target();
+        const first = await admit(child);
         const leases = new SessionLeases(pool, 30_000);
-        const a = (await leases.claimNext())!;
-        await mailbox.reserveBatch(address, "idle", a);
-        await mailbox.reserveBatch(childAddress, "idle", a);
-        await leases.expire(a);
+        const prior = (await leases.claimNext())!;
+        await mailbox.reserveSession(child.sessionId, prior, false);
+        const next = await admit(parent);
+        expect(await leases.expire(prior)).toBe(true);
+        const claims = await leases.claimBatch(2, [], parent.sessionId);
+        expect(claims.map(c => c.sessionId)).toEqual([parent.sessionId, child.sessionId]);
+        expect(claims[1].turn.id).toBe(prior.turn.id);
+        expect((await mailbox.reserveSession(child.sessionId, claims[1], false)).map(m => m.id)).toEqual([first.id]);
+        expect((await mailbox.reserveSession(parent.sessionId, claims[0], false)).map(m => m.id)).toEqual([next.id]);
+    });
 
-        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test" });
-        const models = createModels();
-        models.setProvider(seed.faux.provider);
-        let release!: (answer: AssistantMessage) => void;
-        const hold = new Promise<AssistantMessage>((resolve) => { release = resolve; });
-        const respond: FauxResponseFactory = ({ messages }) =>
-            messages.some((m) => m.content === "ROOT") ? hold : fauxAssistantMessage("Child answered");
-        seed.faux.setResponses([respond, respond]);
-        const worker = startSessionWorker({ pool, models, agent, secret: "test", maxSessions: 1, leaseMs: 3_000,
-            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker` });
-        try {
-            await expect.poll(async () => (await mailbox.status(childAddress, second.id))?.submissionStatus).toBe("done");
-            expect(await mailbox.status(address, first.id)).toMatchObject({ submissionStatus: "placed" });
-            expect(await activeTurnId(address.sessionId)).toBe(a.turn.id);
-            release(fauxAssistantMessage("Root answered"));
-            await expect.poll(() => worker.activeSessions).toBe(0);
-            expect((await pool.query("SELECT id,state FROM pma_platform.turns")).rows)
-                .toEqual([{ id: a.turn.id, state: "completed" }]);
-        } finally {
-            release(fauxAssistantMessage("Released"));
-            await worker.stop(1_000);
-            await scheduler.close();
-        }
+    it("excludes direct and wrong-topic claimants before the first projection", async () => {
+        const a = target();
+        await admit(a);
+        const kafka = new SessionLeases(pool, 30_000, wake, "primary");
+        const first = (await kafka.claimNext())!;
+        await expect(PostgresStorage.open(pool, a.sessionId, {
+            sessionId: a.sessionId, epoch: first.epoch, leaseId: first.leaseId,
+        })).rejects.toThrow("Kafka Projector");
+        await kafka.expire(first);
+        expect(await new SessionLeases(pool, 30_000).claimNext()).toBeUndefined();
+        await pool.query("SELECT pma_platform.expire_turn_leases(128)");
+        await new PartitionProjection(pool, "primary", 0, 0n).apply([
+            { offset: 0n, record: { kind: "fence", sessionId: a.sessionId, epoch: "2" } },
+        ]);
+        expect(await new SessionLeases(pool, 30_000, wake, "other").claimNext()).toBeUndefined();
+        expect(await kafka.claimNext()).toMatchObject({ epoch: "2", turn: { id: first.turn.id } });
     });
 
     it("places an orphaned queued input after upgrade without requiring another letter", async () => {
@@ -841,7 +818,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         await pool.query(`
             UPDATE pma_platform.user_or_agent_messages SET state='handed_off';
             CREATE UNIQUE INDEX platform_messages_one_sending
-            ON pma_platform.user_or_agent_messages (session_id, conversation_id) WHERE state='sending'
+            ON pma_platform.user_or_agent_messages (session_id) WHERE state='sending'
         `);
         await turns.configure(address, agent);
         expect(await activeTurnId(address.sessionId)).toBeUndefined();
@@ -867,6 +844,63 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             await scheduler.close();
         }
     });
+
+    it.each(["catch up", "stop"])("pauses before a model request on unprojected growth and can %s", async action => {
+        const address = target();
+        const mail = await admit(address);
+        const topic = randomUUID();
+        const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", pollMs: 50, kafkaTopic: topic });
+        const projection = new PartitionProjection(pool, topic, 0, 0n);
+        const models = createModels();
+        const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
+        const respond = vi.fn(() => fauxAssistantMessage("answer"));
+        faux.setResponses([respond]);
+        models.setProvider(faux.provider);
+        const records: import("../src/postgres-projector.ts").ProjectionRecord[] = [];
+        let projected = false, chain = Promise.resolve();
+        const errors: unknown[] = [];
+        const worker = startSessionWorker({
+            pool, models, agent: defaultConfiguration, secret: "test", maxSessions: 1, leaseMs: 1500,
+            viewGrowthLimitBytes: 8 * 1024 * 1024,
+            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: e => errors.push(e),
+            kafka: {
+                topic, async disconnect() {},
+                async *readSession(_id, start, before) { yield* records.slice(Number(start), Number(before.offset)); },
+                async publish(record) {
+                    const offset = BigInt(records.length);
+                    const r = {record, offset};
+                    records.push(r);
+                    if (projected) await (chain = chain.then(() => projection.apply([r])));
+                    return { offset, partition: 0, bytes: 3 * 1024 * 1024 };
+                },
+            },
+        });
+        try {
+            await expect.poll(() => worker.stats.storageWaiting).toBe(1);
+            const identity = async () => (await pool.query("SELECT id,lease_id FROM pma_platform.turns WHERE state='running'")).rows[0];
+            const original = await identity();
+            await expect.poll(() => worker.stats.refreshSkips, {timeout:4000}).toBeGreaterThan(0);
+            expect(respond).not.toHaveBeenCalled();
+            expect(await identity()).toEqual(original);
+            if (action === "stop") {
+                expect(await turns.requestStop(address.sessionId,original.id)).toBe("requested");
+                await expect.poll(() => worker.stats.storageWaiting).toBe(0);
+            }
+            const prefix = records.slice();
+            chain = chain.then(() => projection.apply(prefix));
+            projected = true;
+            await chain;
+            await expect.poll(() => worker.activeSessions, {timeout: 5500}).toBe(0);
+            expect(respond).toHaveBeenCalledTimes(action === "stop" ? 0 : 1);
+            expect(worker.stats.storageWaiting).toBe(0);
+            if (action !== "stop") expect(worker.stats.storageRefreshes).toBeGreaterThan(0);
+            expect((await mailbox.status(address, mail.id))?.submissionStatus).toBe(action === "stop" ? "unanswered" : "done");
+            expect(errors).toEqual([]);
+        } finally {
+            await worker.stop(500);
+            await scheduler.close();
+        }
+    }, 12_000);
 
     it("keeps renewing the same Turn through a failed refresh and switches views on the next renewal", async () => {
         const address = target();
@@ -898,6 +932,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         });
         const worker = startSessionWorker({
             pool, models, agent: defaultConfiguration, secret: "test", maxSessions: 1, leaseMs: 1_500,
+            viewGrowthLimitBytes: 128 * 1024 * 1024,
             schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: error => errors.push(error),
             kafka: {
                 topic, async disconnect() {}, async *readSession() { throw new Error("Unexpected draft"); },
@@ -1101,8 +1136,8 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         await mailbox.accept(address, input);
         const id = await activeTurnId(address.sessionId);
         await pool.query(`
-            ALTER TABLE pma_platform.conversation_settings RENAME COLUMN desired_agent TO desired_model;
-            UPDATE pma_platform.conversation_settings SET desired_model=desired_model->'model';
+            ALTER TABLE pma_platform.session_settings RENAME COLUMN desired_agent TO desired_model;
+            UPDATE pma_platform.session_settings SET desired_model=desired_model->'model';
             ALTER TABLE pma_platform.turns ADD COLUMN model_snapshot jsonb;
             UPDATE pma_platform.turns SET model_snapshot='{"provider":"old","modelId":"previous"}';
         `);

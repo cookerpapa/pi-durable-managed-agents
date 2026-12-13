@@ -1,4 +1,4 @@
-import { agentMetadata, type AgentMetadata, branchSegments, type Segment } from "./branch-history.ts";
+import { agentMetadata, initialAgent, type AgentMetadata, branchSegments, type Segment } from "./branch-history.ts";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { MemoryStorage, type DocumentContent, type DocumentRecord, type Seq, type StorageWrite } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
@@ -62,7 +62,7 @@ export class KafkaStorageView {
                 `SELECT f.epoch,t.lease_id,f.kafka_partition,p.next_offset
                  FROM pma_platform.session_fencing f JOIN pma_platform.turns t USING (session_id)
                  LEFT JOIN pi_durable.projection_offsets p ON p.topic=$2 AND p.partition=f.kafka_partition
-                 WHERE f.session_id=$1 AND NOT f.epoch_reserved AND t.lease_until>clock_timestamp() AND t.lease_id IS NOT NULL`,
+                 WHERE f.session_id=$1 AND f.storage_binding='kafka:'||$2 AND NOT f.epoch_reserved AND t.lease_until>clock_timestamp() AND t.lease_id IS NOT NULL`,
                 writer.topic,
             );
             if (!state || grant?.epoch !== lease.epoch || grant.lease_id !== lease.leaseId) {
@@ -77,7 +77,7 @@ export class KafkaStorageView {
             if (expected && (expected.nextId !== nextId || expected.nextSeq !== nextSeq)) return;
             const before = grant.kafka_partition === null || grant.next_offset === null
                 ? undefined : { partition: grant.kafka_partition, offset: BigInt(grant.next_offset) };
-            return { nextId, nextSeq, seed: state.seed, branch: state.fork_entry_id ? await branchSegments(db) : undefined, snapshot: await KafkaStorageView.readSnapshot(db, nextSeq - 1, signal), before };
+            return { nextId, nextSeq, seed: initialAgent(state), branch: state.fork_entry_id ? await branchSegments(db) : undefined, snapshot: await KafkaStorageView.readSnapshot(db, nextSeq - 1, signal), before };
         });
         if (!loaded) return;
         const { nextId, nextSeq, snapshot, before } = loaded;

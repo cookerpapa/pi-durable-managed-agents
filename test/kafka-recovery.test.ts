@@ -11,6 +11,7 @@ import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type ConversationId,
 import { Pool } from "pg";
 import { expect, it, vi } from "vitest";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
+import { retainSessionLog } from "../src/kafka-retention.ts";
 import { IdleHarnessCache, type IdleHarness } from "../src/idle-harness-cache.ts";
 import { connectKafkaWriter, waitForProjection } from "../src/kafka-writer.ts";
 import { PartitionProjection, projectionOffset } from "../src/postgres-projector.ts";
@@ -85,7 +86,9 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
     await admin.connect();
     await admin.createTopics({
         topics: [{ topic, numPartitions: 3, replicationFactor: 3,
-            configEntries: [{ name: "min.insync.replicas", value: "2" }] }],
+                configEntries: [{ name: "min.insync.replicas", value: "2" },
+                    { name: "cleanup.policy", value: "delete" }, { name: "retention.ms", value: "-1" },
+                    { name: "retention.bytes", value: "-1" }] }],
     });
     const writer = await connectKafkaWriter(brokers!, topic);
     const deadline = AbortSignal.timeout(65_000);
@@ -201,7 +204,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
                     await promisify(execFile)(crashPostgres, []);
                     expect(await snapshot()).toEqual(fenced);
                     expect((await replacement.entry(checkpoint.id, context))?.entry.data).toBe("before refresh");
-                    expect(await pendingKafkaFences(pool, 128)).toContainEqual(fence);
+                    expect(await pendingKafkaFences(pool, 128, topic)).toContainEqual(fence);
                     expect(await projectionOffset(pool, topic, boundary.partition)).toBe(tailStart);
                 } finally {
                     child.kill("SIGCONT");
@@ -238,7 +241,7 @@ it.skipIf(!databaseUrl || !brokers)("replays a Kafka partition after loss of Pro
             }
             await reopened.harness.close(context);
             expect(executions).toBe(1);
-            await runDraftHandoff(pool, writer, topic, deadline);
+            await runDraftHandoff(pool, writer, topic, deadline, admin);
             await runManagedTurn(pool, writer, deadline, stopProjector, startProjector);
         } finally {
             if (!deadline.aborted) await first.harness.close(context);
@@ -279,7 +282,8 @@ async function takeOverTestSession(pool: Pool, writer: Awaited<ReturnType<typeof
     return lease;
 }
 
-async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, applicationName: string, signal: AbortSignal) {
+async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof connectKafkaWriter>>, applicationName: string,
+    signal: AbortSignal, admin: KafkaJS.Admin) {
     const sessionId = randomUUID();
     async function open(epoch: string) {
         await reserveTestFence(pool, sessionId);
@@ -291,7 +295,7 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
     const docId = await first.mintId<DocumentId>();
     const textPath = ["generation", "message", "content", 0, "text"] as const;
     const base = { kind: "base", version: 1, value: {} } as const;
-    const readDraft = async () => (await pool.query<{ start: { seq: number } | null; count: number }>(
+    const readDraft = async () => (await pool.query<{ start: { seq: number; offset: string } | null; count: number }>(
         `SELECT d.kafka_draft_start AS start,
                 (SELECT count(*)::int FROM pi_durable.document_revisions r
                  WHERE (r.session_id,r.document_id)=(d.session_id,d.id)) AS count
@@ -320,6 +324,21 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
         await first.waitUntilProjected(signal);
         const anchor = await readDraft();
         expect(anchor).toMatchObject({ start: { seq: draftSeq }, count: 1 });
+        const preview = await retainSessionLog(pool, admin, writer.topic);
+        const boundary = preview.find(r => r.keepFrom < r.next)!;
+        expect(boundary.keepFrom).toBe(Number(anchor.start!.offset));
+        expect(boundary.earliest).toBe(0);
+        expect(await retainSessionLog(pool, admin, writer.topic, true)).toEqual(preview);
+        if (crashPostgres) {
+            await promisify(execFile)(crashPostgres, []);
+            expect(await readDraft()).toEqual(anchor);
+            expect(await projectionOffset(pool, writer.topic, boundary.partition)).toBe(BigInt(boundary.next));
+            await expect.poll(async () => (await pool.query(
+                "SELECT FROM pg_stat_activity WHERE application_name=$1 AND datname=current_database()", [applicationName],
+            )).rowCount, { timeout: 12_000 }).toBeGreaterThan(0);
+        }
+        const after = await retainSessionLog(pool, admin, writer.topic);
+        expect(after.find(r => r.partition === boundary.partition)?.earliest).toBe(boundary.keepFrom);
         const leases = new SessionLeases(pool, 60_000, undefined, writer.topic);
         const renewed = await leases.renewWithProjection(firstLease);
         expect(renewed?.nextSeq).toBe(String(draftSeq + 1));
@@ -377,6 +396,9 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
                 await commitWrites(third, [{ type: "document.change", id: docId, content: base }], context);
                 await third.waitUntilProjected(signal);
                 expect(await readDraft()).toEqual({ start: null, count: 1 });
+                const final = await retainSessionLog(pool, admin, writer.topic, true);
+                expect(final.every(row => row.keepFrom === row.next)).toBe(true);
+                expect((await retainSessionLog(pool, admin, writer.topic)).every(row => row.earliest === row.next)).toBe(true);
             } finally { await third.close(context); }
         } finally { await second.close(context); }
     } finally { await first.close(context); }
@@ -542,7 +564,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         }
         await expect.poll(() => worker.activeSessions).toBe(0);
         const agentMail = async () => (await pool.query(
-            "SELECT conversation_id,state FROM pma_platform.user_or_agent_messages WHERE sender_id=$1 AND source='agent' ORDER BY position",
+            "SELECT session_id,state FROM pma_platform.user_or_agent_messages WHERE sender_id=$1 AND source='agent' ORDER BY position",
             [sessionId],
         )).rows;
         const parentInputs: string[] = [];
@@ -602,7 +624,7 @@ it.skipIf(!databaseUrl)("recovers the committed position after losing the COMMIT
     const sessionId = randomUUID();
     try {
         await migratePostgres(pool);
-        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch) VALUES($1,1)", [sessionId]);
+        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch,storage_binding) VALUES($1,1,$2)", [sessionId, "kafka:"+topic]);
         await pool.query("INSERT INTO pi_durable.sessions(session_id) VALUES($1)", [sessionId]);
         const a = { sessionId, epoch: "1" };
         const connect = pool.connect.bind(pool);
@@ -662,7 +684,7 @@ it.skipIf(!databaseUrl)("batches native revisions without changing history or ac
     });
     try {
         await migratePostgres(pool);
-        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch) VALUES($1,1)", [sessionId]);
+        await pool.query("INSERT INTO pma_platform.session_fencing(session_id,epoch,storage_binding) VALUES($1,1,$2)", [sessionId, "kafka:"+topic]);
         await pool.query("INSERT INTO pi_durable.sessions(session_id) VALUES($1)", [sessionId]);
         const projector = new PartitionProjection(pool, topic, 0, 0n);
         await projector.apply([commit(1,
@@ -722,12 +744,12 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         const turnId = (await pool.query<{ id: string }>("SELECT id FROM pma_platform.turns WHERE session_id=$1", [sessionId])).rows[0].id;
         const turnState = async () => (await pool.query("SELECT state FROM pma_platform.turns WHERE id=$1", [turnId])).rows[0].state;
         const reserve = async (epoch: string) => {
-            const fences = await pendingKafkaFences(pool, 128);
+            const fences = await pendingKafkaFences(pool, 128, topic);
             expect(fences).toContainEqual({ kind: "fence", sessionId, epoch });
             return { kind: "fence", sessionId, epoch } as const;
         };
         const projector = new PartitionProjection(pool, topic, 0, 0n);
-        expect(await pendingKafkaFences(pool, 128)).not.toContainEqual({ kind: "fence", sessionId, epoch: "1" });
+        expect(await pendingKafkaFences(pool, 128, topic)).not.toContainEqual({ kind: "fence", sessionId, epoch: "1" });
         expect(await pool.query("SELECT epoch,kafka_partition FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]))
             .toMatchObject({ rows: [{ epoch: "1", kafka_partition: null }] });
         expect(await new PlatformTurns(pool).pollSessions(128, true, topic)).toMatchObject({ claimable: expect.arrayContaining([sessionId]) });
@@ -771,7 +793,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         const failedPublish = vi.fn(async () => { throw unavailable; });
         const onError = vi.fn();
         const firstPublisher = startFencePublisher({
-            pool, kafka: { publish: failedPublish }, onError,
+            pool, kafka: { topic, publish: failedPublish }, onError,
         });
         try {
             await expect.poll(() => onError.mock.calls).toContainEqual([unavailable]);
@@ -786,7 +808,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         }
 
         const publish = vi.fn(async () => ({ partition: 0, offset: 0n }));
-        const replacementPublisher = startFencePublisher({ pool, kafka: { publish } });
+        const replacementPublisher = startFencePublisher({ pool, kafka: { topic, publish } });
         try {
             await expect.poll(() => publish.mock.calls).toContainEqual([recovery]);
         } finally {
@@ -840,7 +862,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         try {
             await pool.query("DELETE FROM pma_platform.turns WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.user_or_agent_messages WHERE session_id=$1", [sessionId]);
-            await pool.query("DELETE FROM pma_platform.conversation_settings WHERE session_id=$1", [sessionId]);
+            await pool.query("DELETE FROM pma_platform.session_settings WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.tasks WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.record_ids WHERE session_id=$1", [sessionId]);

@@ -12,7 +12,7 @@ import type { SessionLease, TurnClaim, RenewedProjection } from "./session-lease
 import { nativeNextId } from "./storage.ts";
 import type { LogPosition } from "./session-log.ts";
 
-const REFRESH_GROWTH_BYTES = 8 * 1024 * 1024;
+export const REFRESH_GROWTH_BYTES = 8 * 1024 * 1024;
 const ESTIMATED_HEAP_FACTOR = 3;
 
 type Owner = { lease: SessionLease; signal: AbortSignal; deliveries?: Map<string, number> };
@@ -172,7 +172,15 @@ export class KafkaSessionStorage implements Storage {
     }
 
     get refreshDue(): boolean {
-        return !this.refreshing && this.view.appendedBytes * ESTIMATED_HEAP_FACTOR >= REFRESH_GROWTH_BYTES;
+        return !this.refreshing && this.growthBytes >= REFRESH_GROWTH_BYTES;
+    }
+
+    get growthBytes(): number {
+        return this.view.appendedBytes * ESTIMATED_HEAP_FACTOR;
+    }
+
+    get pendingAllocation(): boolean {
+        return this.committedNextId !== this.nextObjectId;
     }
 
     async refresh(proof: RenewedProjection): Promise<boolean> {

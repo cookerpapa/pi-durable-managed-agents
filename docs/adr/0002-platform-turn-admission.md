@@ -11,3 +11,7 @@ The existing deferred PostgreSQL triggers settle a Turn when all native Tasks an
 A sleeping Turn retains its sole active position and frozen configuration without holding a lease. Stop is durable on its target Turn. It requeues a sleeping Turn for native cancellation and pauses automatic mail activation for this Session until explicit user continuation. Children remain independent.
 
 Explicit continuation targets the most recent settled Stop. Under the Session lock, pending mail takes the normal admission path. With an unanswered root run and no mail, the new Turn records the stopped Turn it continues. Its Worker submits a native continue once with a stable request ID. Stop settles the original Turn. Parking and fault recovery still reuse a Turn.
+
+## Session and history boundaries
+
+A managed address selects the Session root. Native Conversations still belong to the SDK. Before a park changes the Turn, the same projection transaction runs earlier deferred agent deliveries. A tool that rewrites text must carry the effective value with its receipt. A continuation requires an abort of an adopted root submission in the targeted Turn, or waiting mail. Session claims bind their storage path before any native writes. A branch retains a read-only source prefix independently of management membership. A user fork starts a separate family.

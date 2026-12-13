@@ -30,7 +30,7 @@ export class SessionWakeNotifier {
     }
 
     markDirty(target?: MailTarget): void {
-        this.mark(target && [target.sessionId, target.conversationId]);
+        this.mark(target && [target.sessionId, target.conversationId ?? 1]);
     }
 
     markReply(sessionId: string): void {

@@ -1,9 +1,8 @@
 import { agentInstructions } from "./agent-harness.ts";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
-import type { MailTarget } from "./platform-mailbox.ts";
+import { requireRoot, type MailTarget } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
-import { assertSessionWrite, claimableTurns, lockSessionFencing, type SessionLease } from "./session-leases.ts";
+import { assertSessionWrite, claimableTurns, storageBinding, lockSessionFencing, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { turnFromRow, type AgentSettings, type TurnConfiguration, type TurnRow } from "./turn-record.ts";
 
@@ -17,22 +16,18 @@ export class PlatformTurns {
     }
 
     async configure(target: MailTarget, desired: TurnConfiguration): Promise<void> {
-        const root = target.conversationId === ROOT_CONVERSATION_ID;
-        if (!root && desired.workspace !== undefined) throw new Error("Workspace settings belong to the physical Session");
+        requireRoot(target);
         if (!desired.model.provider?.trim() || !desired.model.modelId?.trim()) throw new Error("A model choice is required");
         const opened = await inTransaction(this.pool, "write", async (client) => {
             await lockSessionFencing(client, target.sessionId, 1);
-            if (!root && !(await client.query(
-                "SELECT 1 FROM pi_durable.conversations WHERE session_id=$1 AND id=$2", [target.sessionId, target.conversationId],
-            )).rowCount) throw new Error("Unknown Conversation");
             const { model, instructions, thinkingLevel, workspace } = desired;
             await client.query(`
-                INSERT INTO pma_platform.conversation_settings AS c (session_id,conversation_id,desired_agent,desired_workspace)
-                VALUES ($1,$2,$3::jsonb,$4::jsonb)
-                ON CONFLICT (session_id,conversation_id) DO UPDATE
+                INSERT INTO pma_platform.session_settings AS c (session_id,desired_agent,desired_workspace)
+                VALUES ($1,$2::jsonb,$3::jsonb)
+                ON CONFLICT (session_id) DO UPDATE
                 SET desired_agent=c.desired_agent || excluded.desired_agent,
-                    desired_workspace=CASE WHEN $5 THEN excluded.desired_workspace ELSE c.desired_workspace END
-            `, [target.sessionId, target.conversationId, JSON.stringify({ model, instructions, thinkingLevel }),
+                    desired_workspace=CASE WHEN $4 THEN excluded.desired_workspace ELSE c.desired_workspace END
+            `, [target.sessionId, JSON.stringify({ model, instructions, thinkingLevel }),
                 workspace == null ? null : JSON.stringify(workspace), workspace !== undefined]);
             const { rows: [result] } = await client.query<{ id: string | null }>(
                 "SELECT pma_platform.open_next_turn($1) AS id", [target.sessionId],
@@ -43,10 +38,11 @@ export class PlatformTurns {
     }
 
     async settings(target: MailTarget): Promise<AgentSettings | undefined> {
+        requireRoot(target);
         const result = await this.pool.query<{ desired_agent: AgentSettings; child: boolean }>(
             `SELECT desired_agent, EXISTS(SELECT 1 FROM pma_platform.agent_links WHERE child_session_id=$1) AS child
-             FROM pma_platform.conversation_settings WHERE session_id=$1 AND conversation_id=$2`,
-            [target.sessionId, target.conversationId],
+             FROM pma_platform.session_settings WHERE session_id=$1`,
+            [target.sessionId],
         );
         const row = result.rows[0];
         if (!row?.child) return row?.desired_agent;
@@ -90,8 +86,8 @@ export class PlatformTurns {
         const opened = await inTransaction(this.pool, "write", async client => {
             await lockSessionFencing(client, sessionId);
             const changed = await client.query(`
-                UPDATE pma_platform.conversation_settings SET auto_wake_paused=false
-                WHERE session_id=$1 AND conversation_id=1 AND auto_wake_paused AND NOT EXISTS
+                UPDATE pma_platform.session_settings SET auto_wake_paused=false
+                WHERE session_id=$1 AND auto_wake_paused AND NOT EXISTS
                   (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running','sleeping'))
             `, [sessionId]);
             if (!changed.rowCount) return false;
@@ -143,7 +139,7 @@ export class PlatformTurns {
         const { rows } = await this.pool.query<{ session_id: string }>(`
             ${claimableTurns(kafkaTopic !== undefined, "poll")}
             ORDER BY t.created_at,t.session_id LIMIT $1
-        `, [limit]);
+        `, [limit, storageBinding(kafkaTopic)]);
         return { claimable: rows.map((row) => row.session_id) };
     }
 }

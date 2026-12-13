@@ -18,7 +18,7 @@ import { MailHints } from "../src/mail-hints.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
 
-function target(): MailTarget {
+function target(): Required<MailTarget> {
     return { sessionId: randomUUID(), conversationId: ROOT_CONVERSATION_ID };
 }
 
@@ -46,6 +46,27 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
         harness.observeCommits({ advance: delivery.observe, end() {} });
         return { ...opened, storage, delivery };
     }
+
+    it("binds request keys to the input, independent of later edits and withdrawal", async () => {
+        const address = target();
+        const draft = user("same", "original");
+        const saved = await mailbox.accept(address, draft);
+        await mailbox.changeUserMode(address, "alice", saved.id, "steer");
+        expect(await mailbox.accept(address, draft)).toMatchObject({ id: saved.id, mode: "steer" });
+        await expect(mailbox.accept(address, { ...draft, content: "replacement" })).rejects.toMatchObject({ code: "PMA04" });
+        await mailbox.withdrawUser(address, "alice", saved.id);
+        expect(await mailbox.accept(address, draft)).toMatchObject({ id: saved.id, state: "withdrawn" });
+        await expect(mailbox.accept(address, { ...draft, content: "replacement" })).rejects.toMatchObject({ code: "PMA04" });
+        expect(await mailbox.pendingUser(address, "alice")).toEqual([]);
+    });
+
+    it("serializes conflicting retries on the Session even before a Worker exists", async () => {
+        const session = { sessionId: randomUUID() };
+        const results = await Promise.allSettled(["one", "two"].map(text => mailbox.accept(session, user("key", text))));
+        expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+        expect(results.find(r => r.status === "rejected")).toMatchObject({ reason: { code: "PMA04" } });
+        expect(await mailbox.pendingUser(session, "alice")).toHaveLength(1);
+    });
 
     it("accepts, edits and dispatches mail even if no Pi Session existed when it arrived", async () => {
         const address = target();

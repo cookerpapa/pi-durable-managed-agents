@@ -40,15 +40,15 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
         publish: KafkaWriter["publish"] = async () => ({ offset: 0n, partition: 0 }),
         expectedFailure?: Error,
     ) {
-        const sessionId = randomUUID(), leaseId = randomUUID();
+        const sessionId = randomUUID(), leaseId = randomUUID(), topic = randomUUID();
         await pool.query(`
-            WITH f AS (INSERT INTO pma_platform.session_fencing (session_id) VALUES ($1)),
+            WITH f AS (INSERT INTO pma_platform.session_fencing (session_id,storage_binding) VALUES ($1,$3)),
                  s AS (INSERT INTO pi_durable.sessions (session_id) VALUES ($1))
             INSERT INTO pma_platform.turns (id,session_id,state,lease_id,lease_until)
             VALUES (gen_random_uuid(),$1,'running',$2,clock_timestamp()+interval '5 minutes')
-        `, [sessionId, leaseId]);
+        `, [sessionId, leaseId,"kafka:"+topic]);
         const lease = { sessionId, leaseId, epoch: "1" };
-        const writer = { topic: randomUUID(), publish, async disconnect() {}, async *readSession() {} };
+        const writer = { topic, publish, async disconnect() {}, async *readSession() {} };
         const storage = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
         try {
             await use(storage, lease, writer);

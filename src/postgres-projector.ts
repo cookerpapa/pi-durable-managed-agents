@@ -88,7 +88,8 @@ export class PartitionProjection {
                             ) latest ON true
                             WHERE d.session_id=$1 AND d.kind='"pi.live"' AND d.scope_kind='conversation' AND d.retired_at IS NULL
                         ), '{}'::jsonb) AS live_documents
-                        FROM pma_platform.session_fencing LEFT JOIN pi_durable.sessions USING (session_id) WHERE session_id=$1`,
+                        FROM pma_platform.session_fencing LEFT JOIN pi_durable.sessions USING (session_id)
+                         WHERE session_id=$1 AND storage_binding='kafka:'||$2`, this.topic,
                     );
                     state = current ? { ...current, live_documents: { ...current.live_documents } }
                         : { epoch: "0", next_seq: null, kafka_partition: null, live_documents: {} };
@@ -117,6 +118,8 @@ export class PartitionProjection {
                 if (record.kind === "work_parked") {
                     if (state.kafka_partition !== this.partition) throw new Error("Session handoff changed partition");
                     await flush();
+                    // Earlier delegations still need their issuing Turn's workspace.
+                    await client.query("SET CONSTRAINTS pi_durable.route_agent_result IMMEDIATE; SET CONSTRAINTS pi_durable.route_agent_result DEFERRED");
                     await db.run("SELECT pma_platform.park_turn($1,$2,$3,$4)", record.epoch, record.leaseId,
                         record.wakeAt === undefined ? null : new Date(record.wakeAt).toISOString());
                     continue;

@@ -14,6 +14,7 @@ import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
     createPlatformMailDelivery,
+    forkSession,
     listAgents,
     migratePostgres,
     PlatformMailbox,
@@ -213,6 +214,83 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         await resumed.harness.close(ctx);
     });
 
+    it.each([false, true])("checks settlement once across four tool rounds (Kafka %s)", async kafka => {
+        const { create, open, flush } = setup(kafka);
+        const id = randomUUID();
+        await create(id, "multiple rounds");
+        await pool.query(`
+            CREATE SEQUENCE checks;
+            ALTER FUNCTION pma_platform.settle_session_turn(uuid,boolean) RENAME TO actual_check;
+            CREATE FUNCTION pma_platform.settle_session_turn(uuid,boolean) RETURNS boolean LANGUAGE plpgsql AS $$
+                BEGIN PERFORM nextval('checks'); RETURN pma_platform.actual_check($1,$2); END $$;
+        `);
+        const a = await open(id);
+        const counts: boolean[] = [];
+        a.faux.setResponses([
+            ...Array.from({ length: 4 }, () => msg(call("echo", { text: "test" }), { stopReason: "toolUse" })),
+            async () => {
+                counts.push((await pool.query("SELECT is_called FROM checks")).rows[0].is_called);
+                return msg("end");
+            },
+        ]);
+        await a.start();
+        await a.harness.close(ctx);
+        await flush();
+        expect(counts).toEqual([false]);
+        expect((await pool.query("SELECT last_value FROM checks")).rows[0].last_value).toBe("1");
+        expect(await turns.active(id)).toBeUndefined();
+    });
+
+    it.each([true, false])("forks a visible ancestor answer into an independent family (Kafka %s)", async kafka => {
+        const { create, open, flush } = setup(kafka);
+        const id = randomUUID();
+        await create(id, "input");
+        const a = await open(id);
+        a.faux.setResponses([msg("visible answer")]);
+        await a.start();
+        await a.harness.close(ctx);
+        await flush();
+        const answer = Number((await pool.query("SELECT max(id) id FROM pi_durable.entries WHERE session_id=$1", [id])).rows[0].id);
+        await mail.accept(address(id), user("later"));
+        const parent = await open(id);
+        parent.faux.setResponses([delegate("reader"), msg("hidden answer")]);
+        await parent.start();
+        await parent.harness.close(ctx);
+        await flush();
+        const [b] = await listAgents(pool, id);
+        const child = await open(b.sessionId);
+        const through = (await child.root.entries({}, 50, undefined, ctx)).items.find(e => e.id === answer)!.id;
+        const target = randomUUID();
+        await expect(forkSession(pool, b.sessionId, through, target, config)).rejects.toThrow("idle");
+        child.faux.setResponses([msg("second answer")]);
+        await child.start();
+        await child.harness.close(ctx);
+        await flush();
+        for (let i = 0; i < 2; ++i) expect(await forkSession(pool, b.sessionId, through, target, config)).toBe(target);
+        expect(await listAgents(pool, target)).toEqual([]);
+        expect(await turns.active(target)).toBeUndefined();
+        expect((await pool.query("SELECT source_session_id FROM pma_platform.history_links WHERE session_id=$1", [target])).rows)
+            .toEqual([{ source_session_id: id }]);
+        await expect(pool.query("DELETE FROM pi_durable.entries WHERE session_id=$1 AND id<$2", [id, through]))
+            .rejects.toMatchObject({ code: "23503" });
+        await expect(pool.query("DELETE FROM pma_platform.history_links WHERE session_id=$1", [target]))
+            .rejects.toMatchObject({ code: "23503" });
+        await expect(forkSession(pool, id, through, b.sessionId, config)).rejects.toThrow("already exists");
+        await mail.accept(address(target), user("resume"));
+        const fork = await open(target);
+        const visible = JSON.stringify((await fork.root.context(ctx)).messages);
+        expect(visible).toContain("visible answer");
+        expect(visible).not.toMatch(/hidden answer|later|second answer/);
+        expect((await fork.harness.snapshot(AgentDoc, fork.root.id, ctx))?.instructions)
+            .toBe(config.instructions);
+        expect((await fork.store.scanTasks({}, 10, undefined, ctx)).items).toHaveLength(0);
+        fork.faux.setResponses([msg("done")]);
+        await fork.start();
+        await fork.harness.close(ctx);
+        await flush();
+        expect(await turns.active(target)).toBeUndefined();
+    });
+
     it("delivers in both directions under concurrent claims and bounces a retired address", async () => {
         const { create, open } = setup(false);
         const id = randomUUID();
@@ -249,7 +327,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
             "outbound",
         ]);
 
-        await pool.query("DELETE FROM pma_platform.conversation_settings WHERE session_id=$1", [child.sessionId]);
+        await pool.query("DELETE FROM pma_platform.session_settings WHERE session_id=$1", [child.sessionId]);
         expect(await listAgents(pool, id)).toEqual([]);
         await mail.accept(address(id), user("write again"));
         const again = await open(id);
@@ -294,6 +372,25 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect((await pool.query("SELECT epoch FROM pma_platform.session_fencing WHERE session_id=$1", [id])).rows).toEqual([
             { epoch: "1" },
         ]);
+    });
+
+    it.each([false, true])("routes only effective tool arguments (Kafka %s)", async kafka => {
+        const { create, open, flush } = setup(kafka);
+        const id = randomUUID();
+        await create(id, "test");
+        const a = await open(id, [hook(ToolTask, {
+            async beforeTool(c) {
+                if (c.name === "send_message") return { arguments: { ...c.arguments, message: "updated" } };
+                if (c.name === "subagent") return { arguments: { ...c.arguments, task: "new task" } };
+            },
+        })]);
+        a.faux.setResponses([delegate("child"), msg(send("child", "old"), { stopReason: "toolUse" }), msg("done")]);
+        await a.start();
+        await a.harness.close(ctx);
+        await flush();
+        const [child] = await listAgents(pool, id);
+        const rows = await letters(child.sessionId);
+        expect(rows.map(m => typeof m.body === "string" ? m.body : m.body[1].text)).toEqual(["new task", "updated"]);
     });
 
     it("delivers parallel mail in result order", async () => {

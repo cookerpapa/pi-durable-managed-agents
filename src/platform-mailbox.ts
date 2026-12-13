@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type { ConversationId, SubmissionRecord, UserInput } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type ConversationId, type SubmissionRecord, type UserInput } from "@earendil-works/pi-durable";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
 import { assertSessionWrite, lockSessionFencing, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { UserMailMode } from "./user-mailbox.ts";
 
-export type MailTarget = { sessionId: string; conversationId: ConversationId };
+export type MailTarget = { sessionId: string; conversationId?: ConversationId };
 export type MailSource = "user" | "agent" | "schedule" | "system";
 export type MailDraft = {
     source: "user" | "schedule";
@@ -34,11 +34,10 @@ const nativePrefix = "platform-mail:";
 export const platformMailRequestId = (id: string): string => nativePrefix + id;
 
 const matchNativeSubmission = `s.session_id = m.session_id
-    AND s.conversation_id = m.conversation_id
+    AND s.conversation_id = 1
     AND s.request_id = to_json('${nativePrefix}' || m.id::text)::text`;
-export async function lockPlatformMailbox(client: PoolClient, target: MailTarget): Promise<void> {
-    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text || ':' || $2::bigint::text, 0))",
-        [target.sessionId, target.conversationId]);
+export function requireRoot(target: MailTarget): void {
+    if (target.conversationId !== undefined && target.conversationId !== ROOT_CONVERSATION_ID) throw new Error("Platform mail and settings require the Session root");
 }
 
 function message(row: MailRow) {
@@ -74,13 +73,14 @@ export class PlatformMailbox {
     }
 
     async accept(target: MailTarget, draft: MailDraft) {
+        requireRoot(target);
         checkMode(draft.mode);
         if (!["user", "schedule"].includes(draft.source)) throw new Error("Invalid mail source");
         if (!draft.senderId.trim() || !draft.requestKey.trim()) throw new Error("Mail requires a sender and request key");
         const id = randomUUID();
         const { rows: [saved] } = await this.pool.query<MailRow & { opened: boolean }>(
-            "SELECT (a.mail).*,a.opened FROM pma_platform.accept_mail($1,$2,$3,$4,$5,$6,$7,$8) a",
-            [target.sessionId, target.conversationId, draft.source, draft.senderId, draft.requestKey,
+            "SELECT (a.mail).*,a.opened FROM pma_platform.accept_mail($1,$2,$3,$4,$5,$6,$7) a",
+            [target.sessionId, draft.source, draft.senderId, draft.requestKey,
                 draft.mode, JSON.stringify(draft.content), id],
         );
         if (saved.id === id) this.wake?.markDirty(saved.opened ? undefined : target);
@@ -89,24 +89,26 @@ export class PlatformMailbox {
 
     /** Look up delivery and the committed native Entry receipt in one PostgreSQL snapshot. */
     async status(target: MailTarget, id: string) {
+        requireRoot(target);
         const { rows } = await this.pool.query<MailReceiptRow>(`
             SELECT m.*, s.record AS native_record FROM pma_platform.user_or_agent_messages m
             LEFT JOIN pi_durable.submissions s ON ${matchNativeSubmission}
-            WHERE m.session_id=$1 AND m.conversation_id=$2 AND m.id=$3
-        `, [target.sessionId, target.conversationId, id]);
+            WHERE m.session_id=$1 AND m.id=$2
+        `, [target.sessionId, id]);
         return rows[0] && receipt(rows[0]);
     }
 
     /** Compose this with the history loader on the same PG snapshot when refreshing a page. */
     async pendingUser(target: MailTarget, userId: string, snapshot: Pool | PoolClient = this.pool) {
+        requireRoot(target);
         const { rows } = await snapshot.query<MailReceiptRow>(`
             SELECT m.*, s.record AS native_record FROM pma_platform.user_or_agent_messages m
             LEFT JOIN pi_durable.submissions s ON ${matchNativeSubmission}
-            WHERE m.session_id=$1 AND m.conversation_id=$2 AND m.source='user' AND m.sender_id=$3
+            WHERE m.session_id=$1 AND m.source='user' AND m.sender_id=$2
               AND m.state IN ('pending', 'sending', 'handed_off')
               AND (s.status IS NULL OR s.status='queued')
             ORDER BY m.position
-        `, [target.sessionId, target.conversationId, userId]);
+        `, [target.sessionId, userId]);
         return rows.map(receipt);
     }
 
@@ -124,10 +126,10 @@ export class PlatformMailbox {
             if (source.id === anchor.id) return "unchanged";
             const { rows } = await client.query<{ id: string; position: string }>(`
                 SELECT id,position FROM pma_platform.user_or_agent_messages m
-                WHERE session_id=$1 AND conversation_id=$2 AND sender_id=$3 AND source='user' AND state='pending'
-                  AND position BETWEEN LEAST($4::bigint,$5::bigint) AND GREATEST($4::bigint,$5::bigint)
+                WHERE session_id=$1 AND sender_id=$2 AND source='user' AND state='pending'
+                  AND position BETWEEN LEAST($3::bigint,$4::bigint) AND GREATEST($3::bigint,$4::bigint)
                 ORDER BY position
-            `, [target.sessionId, target.conversationId, userId, source.position, anchor.position]);
+            `, [target.sessionId, userId, source.position, anchor.position]);
             const ids = rows.map((row) => row.id);
             const from = ids.indexOf(source.id);
             const insertion = ids.indexOf(anchor.id) + (input.position === "after" ? 1 : 0);
@@ -137,9 +139,9 @@ export class PlatformMailbox {
             ids.splice(to, 0, source.id);
             await client.query(`
                 UPDATE pma_platform.user_or_agent_messages m SET position=v.position
-                FROM unnest($3::uuid[], $4::bigint[]) AS v(id,position)
-                WHERE m.session_id=$1 AND m.conversation_id=$2 AND m.id=v.id AND m.position<>v.position
-            `, [target.sessionId, target.conversationId, ids, rows.map((row) => row.position)]);
+                FROM unnest($2::uuid[], $3::bigint[]) AS v(id,position)
+                WHERE m.session_id=$1 AND m.id=v.id AND m.position<>v.position
+            `, [target.sessionId, ids, rows.map((row) => row.position)]);
             return "updated";
         });
     }
@@ -178,7 +180,7 @@ export class PlatformMailbox {
 
     async pendingWork(ids: readonly string[]) {
         return (await this.pool.query<{ session_id: string; conversation_id: string | null; stop_id: string | null }>(`
-            SELECT DISTINCT session_id,conversation_id,NULL::uuid AS stop_id
+            SELECT DISTINCT session_id,1::bigint AS conversation_id,NULL::uuid AS stop_id
             FROM pma_platform.user_or_agent_messages WHERE session_id=ANY($1::uuid[]) AND state='pending'
             UNION ALL
             SELECT session_id,NULL::bigint,id FROM pma_platform.turns
@@ -193,7 +195,7 @@ export class PlatformMailbox {
     reserveSession(sessionId: string, lease: SessionLease | undefined, busy: boolean) {
         return inTransaction(this.pool, "write", async (client) => {
             await assertSessionWrite(client, sessionId, lease);
-            const { rows } = await client.query<MailRow & { conversation_id: string }>(`
+            const { rows } = await client.query<MailRow>(`
                 WITH stopped AS (
                     SELECT FROM pma_platform.turns WHERE session_id=$1 AND state='running' AND stop_requested
                 ), held AS MATERIALIZED (
@@ -208,7 +210,7 @@ export class PlatformMailbox {
                 )
                 SELECT * FROM held UNION ALL SELECT * FROM first_mail ORDER BY position
             `, [sessionId, busy]);
-            return rows.map((row) => ({ ...message(row), conversationId: Number(row.conversation_id) as ConversationId }));
+            return rows.map((row) => ({ ...message(row), conversationId: ROOT_CONVERSATION_ID }));
         });
     }
 
@@ -218,18 +220,18 @@ export class PlatformMailbox {
             const { rows } = await client.query<MailRow>(`
                 WITH selected AS MATERIALIZED (
                     SELECT id FROM pma_platform.user_or_agent_messages
-                    WHERE session_id=$1 AND conversation_id=$2 AND state='pending'
+                    WHERE session_id=$1 AND state='pending'
                       AND NOT EXISTS (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state='running' AND stop_requested)
-                      AND ($3='idle' OR mode='steer' OR ($3='yield' AND id=(
+                      AND ($2='idle' OR mode='steer' OR ($2='yield' AND id=(
                           SELECT id FROM pma_platform.user_or_agent_messages
-                          WHERE session_id=$1 AND conversation_id=$2 AND state='pending' AND mode='followUp'
+                          WHERE session_id=$1 AND state='pending' AND mode='followUp'
                           ORDER BY position LIMIT 1)))
-                    ORDER BY position LIMIT CASE WHEN $3='idle' THEN 1 END
+                    ORDER BY position LIMIT CASE WHEN $2='idle' THEN 1 END
                 ), held AS (
                     UPDATE pma_platform.user_or_agent_messages SET state='sending'
                     WHERE session_id=$1 AND id IN (SELECT id FROM selected) RETURNING *
                 ) SELECT * FROM held ORDER BY position
-            `, [target.sessionId, target.conversationId, boundary]);
+            `, [target.sessionId, boundary]);
             return rows.map(message);
         }, { lease });
     }
@@ -237,17 +239,17 @@ export class PlatformMailbox {
     private async findUser(client: PoolClient, target: MailTarget, userId: string, id: string) {
         return (await client.query<MailRow>(`
             SELECT m.* FROM pma_platform.user_or_agent_messages m
-            WHERE session_id=$1 AND conversation_id=$2 AND id=$3 AND source='user' AND sender_id=$4
-        `, [target.sessionId, target.conversationId, id, userId])).rows[0];
+            WHERE session_id=$1 AND id=$2 AND source='user' AND sender_id=$3
+        `, [target.sessionId, id, userId])).rows[0];
     }
 
     private write<T>(
         target: MailTarget, change: (client: PoolClient) => Promise<T>, worker?: { lease?: SessionLease },
     ): Promise<T> {
+        requireRoot(target);
         return inTransaction(this.pool, "write", async (client) => {
             if (worker) await assertSessionWrite(client, target.sessionId, worker.lease);
             else await lockSessionFencing(client, target.sessionId);
-            await lockPlatformMailbox(client, target);
             return change(client);
         });
     }

@@ -1,12 +1,12 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
-import { createRegistry, type Harness, type Wake, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, hook, GenerationTask, type Harness, type Wake, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
-import type { KafkaSessionStorage } from "./kafka-storage.ts";
+import { KafkaSessionStorage, REFRESH_GROWTH_BYTES } from "./kafka-storage.ts";
 import { openAgentHarness } from "./agent-harness.ts";
 import { withCompleteToolCalls } from "./complete-tool-calls.ts";
 import { EntryHistoryCache } from "./entry-history-cache.ts";
@@ -39,6 +39,7 @@ type WorkerOptions = {
     sessionExtensions?: (jobs: SessionJobs) => readonly Extension[];
     underMemoryPressure?: () => boolean;
     memoryCheckMs?: number;
+    viewGrowthLimitBytes?: number;
     onError?: (error: unknown) => void;
 };
 
@@ -89,13 +90,16 @@ export function startSessionWorker(options: WorkerOptions) {
         throw new Error("Invalid Worker claim batch size");
     }
     if (!options.secret) throw new Error("The Worker socket requires a management secret");
+    const growthLimit = options.viewGrowthLimitBytes ?? 32 * 1024 * 1024;
+    if (!Number.isSafeInteger(growthLimit) || growthLimit < REFRESH_GROWTH_BYTES) throw new Error("View growth limit must be at least 8 MiB");
     const models = withCompleteToolCalls(options.models);
     const wake = new SessionWakeNotifier(options.pool.options, options.onError);
     const mailbox = new PlatformMailbox(options.pool, wake);
     const turns = new PlatformTurns(options.pool);
     const leases = new SessionLeases(options.pool, options.leaseMs, wake, options.kafka?.topic);
     const sessions = new Map<string, OwnedSession>();
-    const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0, storageRefreshes: 0, parks: 0, trimmed: 0 };
+    const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0, storageRefreshes: 0, parks: 0, trimmed: 0,
+        storagePauses: 0, storageWaiting: 0, refreshSkips: 0, refreshFailures: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
     let socket: WebSocket | undefined;
     function notifyWarm(id: string, ttl: number) {
@@ -109,6 +113,8 @@ export function startSessionWorker(options: WorkerOptions) {
     let stopped = false;
     let offered = false;
     let retiring = false;
+    const underPressure = options.underMemoryPressure ?? memoryPressure;
+    let memoryLimited = underPressure();
     const waiting = new Set<OwnedSession>();
     const interruptible = new Set<OwnedSession>();
     let reported = 0;
@@ -177,7 +183,7 @@ export function startSessionWorker(options: WorkerOptions) {
 
     function offer(): void {
         reportWaits();
-        if (stopped || retiring || offered || claiming || sessions.size >= options.maxSessions || socket?.readyState !== WebSocket.OPEN) return;
+        if (stopped || retiring || memoryLimited || offered || claiming || sessions.size >= options.maxSessions || socket?.readyState !== WebSocket.OPEN) return;
         offered = true;
         const connection = socket;
         const capacity = Math.min(batchSize, options.maxSessions - sessions.size);
@@ -238,17 +244,22 @@ export function startSessionWorker(options: WorkerOptions) {
         const heartbeat = setInterval(() => {
             if (closingLease || abort.signal.aborted || renewal) return;
             const began = performance.now();
-            const storage = kafkaStorage?.refreshDue && !stopped && !retiring ? kafkaStorage : undefined;
+            const storage = kafkaStorage?.refreshDue ? kafkaStorage : undefined;
             const result = storage ? leases.renewWithProjection(lease) : leases.renew(lease);
             renewal = result.then((renewed) => {
                 if (closingLease || abort.signal.aborted) return;
                 if (!renewed) { loseLease(); return; }
                 clearTimeout(deadlineTimer);
                 deadlineTimer = setTimeout(loseLease, Math.max(0, began + options.leaseMs - performance.now()));
-                if (storage && typeof renewed === "object" && !stopped && !retiring) {
+                if (storage && typeof renewed === "object") {
                     void storage.refresh(renewed).then(changed => {
                         if (changed) stats.storageRefreshes++;
-                    }).catch(error => options.onError?.(error));
+                        else stats.refreshSkips++;
+                        if (changed || storage.pendingAllocation) events.emit("view");
+                    }).catch(error => {
+                        stats.refreshFailures++;
+                        options.onError?.(error);
+                    });
                 }
             }).catch((error) => {
                 options.onError?.(error);
@@ -265,7 +276,6 @@ export function startSessionWorker(options: WorkerOptions) {
                     stats.warmHarnessHits++;
                 } else {
                     if (cached) idleHarnesses.dispose(cached);
-                    const { KafkaSessionStorage } = await import("./kafka-storage.ts");
                     kafkaStorage = await KafkaSessionStorage.open(options.pool, options.kafka, lease, abort.signal);
                 }
             }
@@ -277,6 +287,25 @@ export function startSessionWorker(options: WorkerOptions) {
                 if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
             };
             registry.install(createSubagentExtension(storage));
+            if (kafkaStorage) {
+                const live = kafkaStorage;
+                registry.install(defineExtension({
+                    name: "pma-view-capacity",
+                    hooks: [hook(GenerationTask, {
+                        async beforeRequest(_request, _api, ctx): Promise<undefined> {
+                            if (live.growthBytes < growthLimit || live.pendingAllocation) return;
+                            const signal = ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, abort.signal]) : abort.signal;
+                            stats.storagePauses++;
+                            stats.storageWaiting++;
+                            try {
+                                await once(events, "view", { signal });
+                            } finally {
+                                stats.storageWaiting--;
+                            }
+                        },
+                    })],
+                }));
+            }
             if (options.sessionExtensions) {
                 owner.short = new ShortToolWaits(active => {
                     if (active) {
@@ -591,7 +620,17 @@ export function startSessionWorker(options: WorkerOptions) {
 
     let trimming=false;
     const checkMemory=setInterval(()=>{
-        if (trimming || stopped || retiring || !(options.underMemoryPressure ?? memoryPressure)()) return;
+        if (trimming || stopped || retiring) return;
+        const high = underPressure();
+        if (high !== memoryLimited) {
+            memoryLimited = high;
+            if (!high) offer();
+            else if (offered) {
+                offered = false;
+                if (socket?.readyState === WebSocket.OPEN) socket.send("draining");
+            }
+        }
+        if (!high) return;
         const discarded=history.trimIdle()+idleHarnesses.size;
         trimming=true;
         stats.trimmed+=discarded;

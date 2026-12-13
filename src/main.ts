@@ -50,7 +50,20 @@ if (process.env.PMA_LIVENESS_PORT) {
         .listen(positiveInteger("PMA_LIVENESS_PORT", 8319), "127.0.0.1").unref();
 }
 
-if (mode === "projector") {
+if (mode === "retention") {
+    const { KafkaJS } = await import("@confluentinc/kafka-javascript");
+    const { retainSessionLog } = await import("./kafka-retention.ts");
+    const topic = required("PMA_KAFKA_TOPIC");
+    const brokers = required("PMA_KAFKA_BROKERS").split(",").map(b => b.trim());
+    const admin = new KafkaJS.Kafka({ kafkaJS: { brokers } }).admin();
+    const apply = process.argv[3] === "--apply";
+    await admin.connect();
+    try {
+        console.log(JSON.stringify({ topic, apply, partitions: await retainSessionLog(pool, admin, topic, apply) }));
+    } finally {
+        await Promise.all([admin.disconnect(), pool.end()]);
+    }
+} else if (mode === "projector") {
     await migratePostgres(pool);
     const controller = new AbortController();
     const { runKafkaProjector } = await import("./kafka-projector.ts");
@@ -139,6 +152,7 @@ if (mode === "projector") {
         secret: await workerSecret(),
         underMemoryPressure: () => memoryPressure(memoryLimit),
         maxSessions: positiveInteger("PMA_WORKER_HARNESSES", 4),
+        viewGrowthLimitBytes: positiveInteger("PMA_VIEW_GROWTH_MIB", 32) * 1024 * 1024,
         claimBatchSize: positiveInteger("PMA_WORKER_CLAIM_BATCH", 8),
         leaseMs: positiveInteger("PMA_LEASE_SECONDS", 30) * 1_000,
         cleanupTimeoutMs: positiveInteger("PMA_CLEANUP_SECONDS", 30) * 1_000,
@@ -156,5 +170,5 @@ if (mode === "projector") {
         clearTimeout(deadline);
     });
 } else {
-    throw new Error("Expected worker, scheduler, fences, or projector");
+    throw new Error("Expected worker, scheduler, fences, projector or retention");
 }

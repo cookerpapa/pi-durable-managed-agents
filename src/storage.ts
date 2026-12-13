@@ -36,7 +36,7 @@ import type {
 	TaskRecord,
 } from "@earendil-works/pi-durable";
 import { inTransaction, SessionQueries, type SqlValue } from "./postgres.ts";
-import { agentMetadata, type AgentMetadata, branchSegments, readBranch, type Segment } from "./branch-history.ts";
+import { agentMetadata, initialAgent, type AgentMetadata, branchSegments, readBranch, type Segment } from "./branch-history.ts";
 import { lockAgentRoutes } from "./agent-locks.ts";
 import type { CachedEntry, EntryHistoryCache } from "./entry-history-cache.ts";
 import { assertSessionWrite, ensureSessionFencing, type SessionLease } from "./session-leases.ts";
@@ -494,7 +494,7 @@ export class PostgresStorage implements Storage {
 		this.pool = pool;
 		this.sessionId = sessionId;
 		this.db = new SessionQueries(pool, sessionId);
-		this.initialAgent = metadata.seed ?? undefined;
+		this.initialAgent = initialAgent(metadata) ?? undefined;
 		this.entries = new PostgresEntries(this.db, sessionId, { history, branch: metadata.branch });
 		this.work = new PostgresWork(this.db);
 		this.lease = lease;
@@ -505,15 +505,13 @@ export class PostgresStorage implements Storage {
 
 	static async open(pool: Pool, sessionId: string, lease?: SessionLease, history?: EntryHistoryCache): Promise<PostgresStorage> {
 		const metadata = await inTransaction(pool, "write", async (client) => {
-			if (lease && "projectedNextSeq" in lease && lease.projectedNextSeq !== undefined) {
-				throw new Error("Session writes belong to the Kafka Projector");
-			}
 			if (!lease) await ensureSessionFencing(client, sessionId);
 			await assertSessionWrite(client, sessionId, lease);
 			const db = new SessionQueries(client, sessionId);
 			await db.run("INSERT INTO pi_durable.sessions (session_id) VALUES ($1) ON CONFLICT (session_id) DO NOTHING");
 			const row = await db.get<AgentMetadata>(agentMetadata);
 			if (!row) throw new Error("Durable Session metadata is missing");
+			if (row.storage_binding?.startsWith("kafka:")) throw new Error("Session writes belong to the Kafka Projector");
 			return row.fork_entry_id ? { ...row, branch: await branchSegments(db) } : row;
 		});
 		return new PostgresStorage(pool, sessionId, metadata, lease, history);

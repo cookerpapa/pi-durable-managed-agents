@@ -11,9 +11,10 @@ export type AgentIdentity = {
 export async function listAgents(pool: Pool, sessionId: string): Promise<AgentIdentity[]> {
     const { rows } = await pool.query(
         `
-        SELECT a.child_session_id, a.parent_session_id, a.creation_task_id, a.fork_entry_id, a.name
+        SELECT a.child_session_id, a.parent_session_id, a.creation_task_id, h.through_entry_id AS fork_entry_id, a.name
         FROM pma_platform.agent_links a
-        JOIN pma_platform.conversation_settings c ON c.session_id=a.child_session_id AND c.conversation_id=1
+        JOIN pma_platform.session_settings c ON c.session_id=a.child_session_id
+        LEFT JOIN pma_platform.history_links h ON h.session_id=a.child_session_id
         WHERE a.root_session_id=coalesce(
           (SELECT root_session_id FROM pma_platform.agent_links WHERE child_session_id=$1), $1::uuid)
         ORDER BY a.name

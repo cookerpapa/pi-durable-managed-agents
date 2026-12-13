@@ -2,19 +2,6 @@ ALTER TABLE pma_platform.user_or_agent_messages DROP CONSTRAINT IF EXISTS user_o
 ALTER TABLE pma_platform.user_or_agent_messages ADD CONSTRAINT user_or_agent_messages_source_check
     CHECK (source IN ('user','agent','schedule','system'));
 
-CREATE TABLE IF NOT EXISTS pma_platform.agent_links (
-    child_session_id uuid PRIMARY KEY,
-    root_session_id uuid NOT NULL,
-    parent_session_id uuid NOT NULL,
-    creation_task_id bigint NOT NULL,
-    name text NOT NULL,
-    fork_entry_id bigint,
-    UNIQUE (parent_session_id,creation_task_id),
-    UNIQUE (root_session_id,name),
-    FOREIGN KEY (parent_session_id,fork_entry_id) REFERENCES pi_durable.entries(session_id,id),
-    CHECK (child_session_id <> parent_session_id AND child_session_id <> root_session_id)
-);
-
 CREATE OR REPLACE FUNCTION pma_platform.agent_target(sender uuid, address text)
 RETURNS uuid LANGUAGE sql STABLE AS $$
     WITH origin AS (
@@ -57,7 +44,7 @@ BEGIN
     THEN RETURN NULL; END IF;
     meta := result->'details'->(CASE tool WHEN 'subagent' THEN 'agentChild' WHEN 'send_message' THEN 'agentMail' END);
     IF meta IS NULL OR NOT EXISTS (
-        SELECT 1 FROM pma_platform.conversation_settings WHERE session_id=sender AND conversation_id=1
+        SELECT 1 FROM pma_platform.session_settings WHERE session_id=sender
     ) THEN RETURN NULL; END IF;
 
     -- A committed, successful model tool and its own call must both agree with the receipt.
@@ -71,7 +58,7 @@ BEGIN
       AND t.record::json#>>'{state,outcome,result,entryId}'=NEW.id::text
       AND t.record::json#>>'{input,callId}'=result->>'toolCallId'
       AND part->>'type'='toolCall' AND part->>'name'=tool AND part->>'id'=result->>'toolCallId';
-    IF proposal IS NULL THEN RETURN NULL; END IF;
+    IF NOT FOUND THEN RETURN NULL; END IF;
 
     SELECT coalesce((SELECT root_session_id FROM pma_platform.agent_links WHERE child_session_id=sender),sender)
         INTO family;
@@ -79,9 +66,8 @@ BEGIN
         target := (meta->>'sessionId')::uuid;
         label := meta->>'name';
         cut := (meta->>'cut')::bigint;
-        IF (proposal->>'context'='branch') IS DISTINCT FROM (cut IS NOT NULL) THEN RETURN NULL; END IF;
         mode := 'followUp';
-        body := (proposal->'task')::text;
+        body := coalesce(meta->'task',proposal->'task')::text;
         message_id := (meta->>'messageId')::uuid;
 
         SELECT r.content::jsonb INTO config FROM pi_durable.documents d
@@ -92,16 +78,20 @@ BEGIN
                WHERE session_id=sender AND conversation_id=1 AND id=cut AND id<NEW.id) END
         ORDER BY r.seq DESC LIMIT 1;
         IF config->'model' IS NULL THEN RAISE EXCEPTION 'Missing delegation configuration'; END IF;
-        SELECT workspace_snapshot INTO workspace FROM pma_platform.turns
+        SELECT workspace_snapshot INTO STRICT workspace FROM pma_platform.turns
         WHERE session_id=sender AND state='running';
 
-        INSERT INTO pma_platform.agent_links(child_session_id,root_session_id,parent_session_id,creation_task_id,name,fork_entry_id)
-        VALUES(target,family,sender,task_id,label,cut) ON CONFLICT DO NOTHING;
+        INSERT INTO pma_platform.agent_links(child_session_id,root_session_id,parent_session_id,creation_task_id,name)
+        VALUES(target,family,sender,task_id,label) ON CONFLICT DO NOTHING;
         IF FOUND THEN
             INSERT INTO pi_durable.sessions(session_id,next_id) VALUES(target,coalesce(cut+1,2));
             INSERT INTO pma_platform.session_fencing(session_id) VALUES(target);
-            INSERT INTO pma_platform.conversation_settings(session_id,conversation_id,desired_agent,desired_workspace)
-            VALUES(target,1,config,workspace);
+            INSERT INTO pma_platform.session_settings(session_id,desired_agent,desired_workspace)
+            VALUES(target,config - 'cwd',workspace);
+            IF cut IS NOT NULL THEN
+                INSERT INTO pma_platform.history_links(session_id,source_session_id,through_entry_id)
+                VALUES(target,sender,cut);
+            END IF;
         ELSIF EXISTS (SELECT 1 FROM pma_platform.agent_links WHERE parent_session_id=sender AND creation_task_id=task_id) THEN
             RETURN NULL;
         ELSE
@@ -112,10 +102,10 @@ BEGIN
         target := pma_platform.agent_target(sender,label);
         message_id := (meta->>'messageId')::uuid;
         mode := meta->>'mode';
-        body := (proposal->'message')::text;
+        body := coalesce(meta->'message',proposal->'message')::text;
         IF target IS NULL OR NOT EXISTS (
-            SELECT 1 FROM pma_platform.conversation_settings JOIN pma_platform.session_fencing USING (session_id)
-            WHERE session_id=target AND conversation_id=1
+            SELECT 1 FROM pma_platform.session_settings JOIN pma_platform.session_fencing USING (session_id)
+            WHERE session_id=target
         ) THEN
             failure := 'Delivery failed. The recipient is unavailable.';
         END IF;
@@ -133,8 +123,8 @@ BEGIN
 
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id=target FOR UPDATE;
     IF NOT FOUND THEN RAISE EXCEPTION 'Missing recipient Session'; END IF;
-    INSERT INTO pma_platform.user_or_agent_messages(id,session_id,conversation_id,source,sender_id,request_key,mode,content)
-    VALUES(message_id,target,1,origin,CASE WHEN origin='system' THEN 'platform' ELSE sender::text END,key,mode,body)
+    INSERT INTO pma_platform.user_or_agent_messages(id,session_id,source,sender_id,request_key,mode,content)
+    VALUES(message_id,target,origin,CASE WHEN origin='system' THEN 'platform' ELSE sender::text END,key,mode,body)
     ON CONFLICT DO NOTHING;
     IF FOUND THEN
         PERFORM pma_platform.open_next_turn(target);

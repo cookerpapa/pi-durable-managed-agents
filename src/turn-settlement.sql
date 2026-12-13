@@ -34,20 +34,40 @@ BEGIN
 END
 $$;
 
+CREATE OR REPLACE FUNCTION pma_platform.record_interruption()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE pma_platform.turns
+    SET interrupted_submission_id=greatest(interrupted_submission_id,NEW.id)
+    WHERE session_id=NEW.session_id AND state='running' AND stop_requested;
+    RETURN NULL;
+END
+$$;
+DROP TRIGGER IF EXISTS record_interruption ON pi_durable.submissions;
+-- Pi serializes these flags canonically. Decoding the entire receipt can fail on a NUL in model error detail.
+CREATE TRIGGER record_interruption AFTER INSERT OR UPDATE OF status ON pi_durable.submissions
+FOR EACH ROW WHEN (NEW.conversation_id=1 AND NEW.status='unanswered'
+    AND strpos(NEW.record,'"reason":"aborted"')>0 AND
+    (strpos(NEW.record,'"type":"continue"')>0 OR
+     (strpos(NEW.record,'"type":"input"')>0 AND strpos(NEW.record,'"entry":')>0)))
+EXECUTE FUNCTION pma_platform.record_interruption();
+
 CREATE OR REPLACE FUNCTION pma_platform.observe_mail_submission()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = NEW.session_id FOR UPDATE;
-    UPDATE pma_platform.user_or_agent_messages
-    SET state = CASE WHEN NEW.status='unanswered' AND strpos(NEW.record,'"entry":')=0
+    IF NEW.request_id LIKE '"platform-mail:%' THEN
+        UPDATE pma_platform.user_or_agent_messages
+        SET state = CASE WHEN NEW.status='unanswered' AND strpos(NEW.record,'"entry":')=0
                     AND strpos(NEW.record,'"reason":"aborted"')>0 AND source='user'
                     THEN 'withdrawn' ELSE 'handed_off' END
-    WHERE id = split_part(NEW.request_id::jsonb #>> '{}', ':', 2)::uuid
-      AND session_id = NEW.session_id AND conversation_id = NEW.conversation_id
-      AND state IN ('pending','sending');
-    IF NEW.status IN ('done','unanswered') THEN
+        WHERE id = split_part(NEW.request_id::jsonb #>> '{}', ':', 2)::uuid
+          AND session_id = NEW.session_id AND state IN ('pending','sending');
+    END IF;
+    IF NEW.status IN ('done','unanswered')
+       AND EXISTS (SELECT FROM pma_platform.turns WHERE session_id=NEW.session_id AND state='running') THEN
         PERFORM pma_platform.settle_session_turn(NEW.session_id, false);
     END IF;
     RETURN NULL;
@@ -60,7 +80,7 @@ CREATE CONSTRAINT TRIGGER observe_mail_submission
 AFTER INSERT OR UPDATE OF status ON pi_durable.submissions
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
-WHEN (NEW.status <> 'queued' AND NEW.request_id ~ '^"platform-mail:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"$')
+WHEN (NEW.conversation_id=1 AND NEW.status <> 'queued' AND NEW.request_id ~ '^"platform-(mail|continue):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"$')
 EXECUTE FUNCTION pma_platform.observe_mail_submission();
 
 CREATE OR REPLACE FUNCTION pma_platform.settle_on_terminal_task()
@@ -68,7 +88,9 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    PERFORM pma_platform.settle_session_turn(NEW.session_id, false);
+    IF EXISTS (SELECT FROM pma_platform.turns WHERE session_id=NEW.session_id AND state='running') THEN
+        PERFORM pma_platform.settle_session_turn(NEW.session_id, false);
+    END IF;
     RETURN NULL;
 END
 $$;
@@ -76,12 +98,23 @@ $$;
 DROP TRIGGER IF EXISTS settle_on_terminal_generation ON pi_durable.tasks;
 DROP FUNCTION IF EXISTS pma_platform.settle_on_terminal_generation();
 DROP TRIGGER IF EXISTS settle_on_terminal_task ON pi_durable.tasks;
--- The owning generation settles after its tools.
+-- The final receipt drives settlement while an adopted platform input is outstanding.
+-- Later after-run work and background Tasks still get their own terminal check.
+CREATE OR REPLACE FUNCTION pma_platform.awaiting_run_receipt(s uuid) RETURNS boolean
+LANGUAGE sql VOLATILE AS $$
+    SELECT EXISTS (
+        SELECT FROM pma_platform.user_or_agent_messages WHERE session_id=s AND state='sending'
+    ) OR EXISTS (
+        SELECT FROM pi_durable.submissions WHERE session_id=s AND conversation_id=1 AND status='placed'
+          AND request_id ~ '^"platform-(mail|continue):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"$'
+    )
+$$;
 CREATE CONSTRAINT TRIGGER settle_on_terminal_task
 AFTER INSERT OR UPDATE OF status ON pi_durable.tasks
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
-WHEN (NEW.status = 'terminal' AND NEW.kind <> '"pi.tool"')
+WHEN (NEW.status = 'terminal' AND NEW.kind <> '"pi.tool"' AND
+      (NEW.kind <> '"pi.generation"' OR NEW.conversation_id<>1 OR NOT pma_platform.awaiting_run_receipt(NEW.session_id)))
 EXECUTE FUNCTION pma_platform.settle_on_terminal_task();
 
 DROP FUNCTION IF EXISTS pma_platform.settle_on_terminal_input();

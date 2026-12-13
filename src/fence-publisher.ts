@@ -7,7 +7,7 @@ import { MAX_SESSION_CLAIM_BATCH, pendingKafkaFences } from "./session-leases.ts
 
 export function startFencePublisher(options: {
     pool: Pool;
-    kafka: Pick<KafkaWriter, "publish">;
+    kafka: Pick<KafkaWriter, "topic" | "publish">;
     refreshMs?: number;
     ackTimeoutMs?: number;
     onError?: (error: unknown) => void;
@@ -49,7 +49,7 @@ export function startFencePublisher(options: {
                             [MAX_SESSION_CLAIM_BATCH]);
                         expiring = rows[0].count === MAX_SESSION_CLAIM_BATCH;
                     }
-                    const records = await pendingKafkaFences(options.pool, MAX_SESSION_CLAIM_BATCH, after);
+                    const records = await pendingKafkaFences(options.pool, MAX_SESSION_CLAIM_BATCH, options.kafka.topic, after);
                     for (const record of records) {
                         if (abort.signal.aborted) return;
                         if (pending.size >= MAX_SESSION_CLAIM_BATCH) {
