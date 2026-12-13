@@ -33,6 +33,8 @@ All rows except the last used 2 ms linger. Batches/call divides the drained nati
 - The five additional records in the sleep/signal trial were the park, signal receipt, wake into the parked phase, execute checkpoint on wake, and another live slot change. In that measurement window 211 tools parked and 212 woke. The additional execute phase consumed the reply without starting another external operation.
 - The inline and signal paths both averaged about 14 calls/s. Their measured publication volumes were about 18.1 and 22.0 kB/call. P95 from initiating submission through the post-tool hook rose from 65.76 to 90.63 ms, including the 50 ms delay. This isolates cost after admission that a tool-start metric misses. Zero linger brought this interval to 77.47 ms.
 
+The [short-wait study](short-tool-wait.md) tests how to avoid these five extra commits for fast replies while preserving recovery.
+
 ## Worker-only control
 
 The original 4,608-loop experiment had 576 Sessions per Worker. We repeated that per-process density with one Worker, native in-memory storage, record preparation, JSON encoding and a requested 2 ms timer in place of Kafka. Timer callbacks can run late under load. No network, PG, projection or remote authorization is included. We used a 14-second window after 10 seconds of warmup, ran the SDKs in both orders and divided process CPU time by measured tool starts.
