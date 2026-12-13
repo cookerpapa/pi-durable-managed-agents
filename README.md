@@ -196,7 +196,7 @@ This lower-level interface is available for inputs that already belong to an ope
 
 ## Verification
 
-The [remote admission experiment](docs/performance/tool-admission.md) measures Kafka ACK through dispatch with projection stopped. The [tool reply experiment](docs/performance/tool-reply-recovery.md) exercises delayed delivery, Kafka fencing and PostgreSQL rollback in an isolated database.
+The [continuous loop benchmark](docs/performance/loop-capacity.md) compares direct PG and Kafka with independent tool admission, durable replies and active projection. The [remote admission experiment](docs/performance/tool-admission.md) measures Kafka ACK through dispatch with projection stopped. The [tool reply experiment](docs/performance/tool-reply-recovery.md) exercises delayed delivery, Kafka fencing and PostgreSQL rollback in an isolated database.
 
 ```sh
 npm ci
