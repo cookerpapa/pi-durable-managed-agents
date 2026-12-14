@@ -699,7 +699,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         const second = await mailbox.accept(address, { ...input, requestKey: "second" });
         const leases = new SessionLeases(pool, 30_000);
         expect(await leases.claimNext()).toBeUndefined();
-        const workspace = { workspaceId: "workspace-a", cwd: "/workspace/a", sandboxType: "boxlite" };
+        const workspace = { workspaceId: "workspace-a", cwd: "/workspace/a" };
         await turns.configure(address, { ...defaultConfiguration, workspace });
         expect(await mailbox.status(address, second.id)).toMatchObject({ state: "pending" });
         expect(await mailbox.changeUserMode(address, input.senderId, second.id, "followUp")).toBe("updated");
@@ -1131,7 +1131,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
 
     it("migrates desired models and keeps an already queued Turn's workspace", async () => {
         const address = target();
-        const workspace = { workspaceId: "w", cwd: "/workspace/src", sandboxType: "cube" };
+        const workspace = { workspaceId: "w", cwd: "/workspace/src" };
         await turns.configure(address, { ...defaultConfiguration, workspace });
         await mailbox.accept(address, input);
         const id = await activeTurnId(address.sessionId);
@@ -1151,7 +1151,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
 
     it.each(["branch", "fresh"])("runs A, its %s child and A again using only one Worker slot", async mode => {
         const a = target();
-        const workspace = { workspaceId: "w", cwd: "/workspace/test", sandboxType: "cube" };
+        const workspace = { workspaceId: "w", cwd: "/workspace/test" };
         const faux = fauxProvider({ tokensPerSecond: 1_000_000 });
         const models = createModels();
         models.setProvider(faux.provider);
@@ -1214,8 +1214,8 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
 
     it("applies the model per run and keeps the workspace until the next Turn", async () => {
         const address = target();
-        const workspaceA = { workspaceId: "workspace-a", cwd: "/workspace/a", sandboxType: "cube" };
-        const workspaceB = { workspaceId: "workspace-b", cwd: "/workspace/b", sandboxType: "boxlite" };
+        const workspaceA = { workspaceId: "workspace-a", cwd: "/workspace/a" };
+        const workspaceB = { workspaceId: "workspace-b", cwd: "/workspace/b" };
         const modelA = { provider: "faux", modelId: "model-a" };
         const modelB = { provider: "faux", modelId: "model-b" };
         const faux = fauxProvider({ models: [{ id: modelA.modelId }, { id: modelB.modelId }], tokensPerSecond: 1_000_000 });

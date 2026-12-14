@@ -14,7 +14,6 @@ The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/doc
 | `PMA_MODEL_ID` | An OpenAI model present in the configured Worker's catalog |
 | `PMA_API_HOST`, `PMA_API_PORT` | HTTP listener, default `127.0.0.1:8320`. Terminate TLS at the trusted ingress |
 | `PMA_ALLOW_REGISTRATION` | Only the exact value `true` opens self-registration. Defaults to closed |
-| `PMA_SANDBOX_TYPE` | Initial workspace selection, `cube` (default) or `boxlite` |
 
 Run `node src/main.ts accounts`. The service exposes JSON. Each POST requires a matching Origin and Content-Type application/json. Use the same origin for the client and API. The authentication rate limiter uses the direct peer address. Configure per-client protection at the ingress if a reverse proxy shares one peer address.
 
@@ -41,7 +40,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | POST `/sessions/{id}/workspace` | Select workspaceId and cwd while idle. Omitting them selects Default and /workspace |
 | POST `/sessions/{id}/stop` or `/sessions/{id}/continue` | Supply the original turnId |
 
-First delivery commits the Session, ownership, inbox entry and queued Turn together. Retry the original request with both IDs. The service gets sender identity from the login. A child or manual fork inherits assignment. The chosen workspace must belong to the same tenant and user. The working directory is a starting directory inside the volume. This service does not provision a VM or check that the directory exists.
+First delivery commits the Session, ownership, inbox entry and queued Turn together. Retry the original request with both IDs. The service gets sender identity from the login. A child or manual fork inherits assignment. The chosen workspace must belong to the same tenant and user. Sessions sharing a workspace use the same files. The working directory is a starting directory inside the volume. The runtime contract allows at most one writable sandbox at a time per workspace. The resource manager selects the provider and environment version at allocation time. This service does not provision a VM or check that the directory exists.
 
 Disabling a membership pauses that member's Sessions in this tenant and requests Stop on unfinished Turns. Cleanup and the projection of native facts can finish. Re-enabling restores access and preserves the pause until an explicit input or resume. Worker admission checks the live assignment and Turn at each managed model request. Tool admission checks the frozen workspace and membership in the existing transaction. Previously admitted remote effects may still complete.
 
@@ -140,7 +139,7 @@ const mail = new PlatformMailbox(pool, wake);
 const target = { sessionId };
 await new PlatformTurns(pool, wake).configure(target, {
     model: { provider, modelId },
-    workspace: { workspaceId, sandboxType, cwd },
+    workspace: { workspaceId, cwd },
 });
 const accepted = await mail.accept(target, {
     source: "user", senderId: userId, requestKey, mode: "followUp", content: "Check the new result",
@@ -149,7 +148,7 @@ const accepted = await mail.accept(target, {
 
 Platform ingress accepts user and schedule mail. Agent mail and system notices come from projected tool receipts. The mailbox stores the original `steer` or `followUp` mode.
 
-External admission uses one PostgreSQL function call with synchronous commit. Projected mail shares the sender’s transaction and recovery boundary. A Session with pending mail can have one queued or running Turn, with its workspace, sandbox type and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for the root. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending user mail remains editable until reserved.
+External admission uses one PostgreSQL function call with synchronous commit. Projected mail shares the sender’s transaction and recovery boundary. A Session with pending mail can have one queued or running Turn, with its workspace and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for the root. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending user mail remains editable until reserved.
 
 The Session lock serializes user edits, receipt retirement and admission. A request key binds the original serialized input for a Session, source and sender. A different payload returns PostgreSQL error `PMA04`. Retries preserve later edits to mode and order and never reopen withdrawn mail. The original payload remains available for retries, status and returns to the composer until history removal. Do not time-expire those records independently of the Session.
 
@@ -270,6 +269,8 @@ Use the same image and PG, broker and topic configuration for a one-shot retenti
 For each projected partition the first retained offset is the lesser of its PG next offset and every live draft start on that topic and partition. A single PG snapshot selects all boundaries. In apply mode a synchronous logged update to an existing cursor flushes the preceding WAL before the admin call. An uncertain commit prevents deletion. [PostgreSQL commit ordering](https://www.postgresql.org/docs/17/wal-async-commit.html) protects the observed prefix. [Kafka DeleteRecords](https://kafka.apache.org/41/javadoc/org/apache/kafka/clients/admin/Admin.html) removes only earlier records. Running the job again recomputes the boundary after a partial failure. DeleteRecords cannot be undone. A backup restore needs matching Kafka history. The job never deletes PG history.
 
 ### Matched upgrade
+
+Drain writers, pending fences and edits before migrating the workspace contract. Upgrade all roles together. Migration removes the old backend field from Session defaults and saved Turn snapshots in one transaction, preserving workspace IDs and directories. Physical sandbox allocation remains outside this library.
 
 History ranges require PostgreSQL 14 or newer. Drain writers and pending fences before migrating. The migration expands existing inheritance chains and checks their endpoints in one transaction. Upgrade readers and writers together. Rolling back after editing requires a matching backup taken before cutover.
 

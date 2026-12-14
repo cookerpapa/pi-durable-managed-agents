@@ -22,15 +22,14 @@ export class PlatformTurns {
             await lockSessionFencing(client, target.sessionId, 1);
             const { model, instructions, thinkingLevel, workspace } = desired;
             await client.query(`
-                INSERT INTO pma_platform.sessions AS c (session_id,desired_agent,workspace_id,cwd,sandbox_type)
-                VALUES ($1,$2::jsonb,$3::jsonb->>'workspaceId',$3::jsonb->>'cwd',$3::jsonb->>'sandboxType')
+                INSERT INTO pma_platform.sessions AS c (session_id,desired_agent,workspace_id,cwd)
+                VALUES ($1,$2::jsonb,$3,$4)
                 ON CONFLICT (session_id) DO UPDATE
                 SET desired_agent=c.desired_agent || excluded.desired_agent,
-                    workspace_id=CASE WHEN $4 THEN excluded.workspace_id ELSE c.workspace_id END,
-                    cwd=CASE WHEN $4 THEN excluded.cwd ELSE c.cwd END,
-                    sandbox_type=CASE WHEN $4 THEN excluded.sandbox_type ELSE c.sandbox_type END
+                    workspace_id=CASE WHEN $5 THEN excluded.workspace_id ELSE c.workspace_id END,
+                    cwd=CASE WHEN $5 THEN excluded.cwd ELSE c.cwd END
             `, [target.sessionId, JSON.stringify({ model, instructions, thinkingLevel }),
-                workspace == null ? null : JSON.stringify(workspace), workspace !== undefined]);
+                workspace?.workspaceId, workspace?.cwd, workspace !== undefined]);
             const { rows: [result] } = await client.query<{ id: string | null }>(
                 "SELECT pma_platform.open_next_turn($1) AS id", [target.sessionId],
             );

@@ -43,7 +43,7 @@ export async function createOrganization(pool: Pool, owner: string, label: strin
 
 type Body = Record<string, unknown>;
 type Actor = { tenantId: string; userId: string };
-export type SessionDefaults = { agent: AgentSettings; sandboxType: "cube" | "boxlite" };
+export type SessionDefaults = { agent: AgentSettings };
 
 async function workspace(db: PoolClient, actor: Actor, input: Body) {
     const id = input.workspaceId === undefined ? null : uuid(input.workspaceId);
@@ -103,9 +103,9 @@ async function send(db: PoolClient, actor: Actor, sessionId: string, body: Body,
         const w = await workspace(db, actor, body);
         await db.query(
             `INSERT INTO pma_platform.sessions
-            (session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd,sandbox_type)
-            VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-            [sessionId, tenantId, userId, initial.agent, w.id, w.cwd, initial.sandboxType],
+            (session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd)
+            VALUES ($1,$2,$3,$4,$5,$6)`,
+            [sessionId, tenantId, userId, initial.agent, w.id, w.cwd],
         );
     } else {
         await ownSession(db, actor, sessionId);

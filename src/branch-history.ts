@@ -108,11 +108,10 @@ export async function forkSession(
         ]);
         await client.query("SELECT pma_platform.inherit_history($1,$2,$3)", [source, sessionId, through]);
         await client.query(
-            `INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd,sandbox_type)
-            SELECT $1,tenant_id,assigned_user_id,$2,coalesce($3::jsonb->>'workspaceId',workspace_id),
-                   coalesce($3::jsonb->>'cwd',cwd),coalesce($3::jsonb->>'sandboxType',sandbox_type)
-            FROM pma_platform.sessions WHERE session_id=$4`,
-            [sessionId, { model, thinkingLevel, instructions }, workspace ?? null, source],
+            `INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd)
+            SELECT $1,tenant_id,assigned_user_id,$2,coalesce($3,workspace_id),coalesce($4,cwd)
+            FROM pma_platform.sessions WHERE session_id=$5`,
+            [sessionId, { model, thinkingLevel, instructions }, workspace?.workspaceId, workspace?.cwd, source],
         );
         return sessionId;
     });

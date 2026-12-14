@@ -87,8 +87,8 @@ BEGIN
             INSERT INTO pi_durable.sessions(session_id,next_id) VALUES(target,coalesce(cut+1,2));
             INSERT INTO pma_platform.session_fencing(session_id) VALUES(target);
             IF cut IS NOT NULL THEN PERFORM pma_platform.inherit_history(sender,target,cut); END IF;
-            INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd,sandbox_type)
-            SELECT target,tenant_id,assigned_user_id,config - 'cwd',workspace->>'workspaceId',workspace->>'cwd',workspace->>'sandboxType'
+            INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd)
+            SELECT target,tenant_id,assigned_user_id,config - 'cwd',workspace->>'workspaceId',workspace->>'cwd'
             FROM pma_platform.sessions WHERE session_id=sender;
         ELSIF EXISTS (SELECT 1 FROM pma_platform.agent_links WHERE parent_session_id=sender AND creation_task_id=task_id) THEN
             RETURN NULL;

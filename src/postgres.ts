@@ -82,12 +82,14 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            base: boolean; history: boolean; tenants: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.turns') IS NOT NULL AS base,
                 to_regclass('pma_platform.history_edits') IS NOT NULL AS history,
                 to_regclass('pma_platform.sessions') IS NOT NULL AS tenants,
+                EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('pma_platform.sessions')
+                    AND attname='sandbox_type' AND NOT attisdropped) AS legacy_sandbox_type,
                 coalesce(to_regclass('pma_platform.sessions'),to_regclass('pma_platform.session_settings')) IS NOT NULL AS session_settings,
                 to_regprocedure('pma_platform.park_turn(uuid,bigint,uuid,timestamptz)') IS NOT NULL AS parking,
                 to_regclass('pma_platform.platform_turns_continuation') IS NOT NULL AS continuation,
@@ -162,6 +164,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             await install("turn-stop");
             await install("history-edits");
         }
+        if (!schema.tenants || schema.legacy_sandbox_type) await install("workspace-choice");
         if (!schema.operations) {
             if (schema.parking) await client.query(`
                 LOCK TABLE pma_platform.pending_tool_results IN ACCESS EXCLUSIVE MODE;
@@ -246,7 +249,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             await client.query(`SELECT pma_platform.open_next_turn(session_id)
                 FROM (SELECT DISTINCT session_id FROM pma_platform.user_or_agent_messages WHERE state IN ('pending','sending')) waiting`);
         }
-        if (!schema.tenants || !schema.routes) await client.query(await readFile(new URL("./agent-routing.sql", import.meta.url), "utf8"));
+        if (!schema.tenants || schema.legacy_sandbox_type || !schema.routes) await install("agent-routing");
         if (!schema.routes || !schema.native_projection || schema.legacy_projection_state) {
             await client.query(await readFile(new URL("./native-projection.sql", import.meta.url), "utf8"));
         }

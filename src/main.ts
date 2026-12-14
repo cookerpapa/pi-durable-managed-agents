@@ -59,11 +59,9 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     });
     if(mode==="accounts") {
         const { createAccountServer }=await import("./account-api.ts");
-        const sandboxType=process.env.PMA_SANDBOX_TYPE??"cube";
-        if(sandboxType!=="cube"&&sandboxType!=="boxlite")throw new Error("Invalid PMA_SANDBOX_TYPE");
         const api=createAccountServer({
             ...await login(),allowRegistration:process.env.PMA_ALLOW_REGISTRATION==="true",
-            defaults:{sandboxType,agent:{model:{provider:"openai",modelId:required("PMA_MODEL_ID")}}},
+            defaults:{agent:{model:{provider:"openai",modelId:required("PMA_MODEL_ID")}}},
         });
         api.server.listen(positiveInteger("PMA_API_PORT",8320),process.env.PMA_API_HOST??"127.0.0.1");
         onShutdown(async()=>{await api.close();await pool.end();});

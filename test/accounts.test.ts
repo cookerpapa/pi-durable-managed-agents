@@ -27,7 +27,7 @@ import {
 } from "../src/index.ts";
 
 const origin = "https://chat.example";
-const defaults = { agent: { model: { provider: "pma-test", modelId: "faux-1" } }, sandboxType: "boxlite" as const };
+const defaults = { agent: { model: { provider: "pma-test", modelId: "faux-1" } } };
 const credentials = (username: string) => ({ username, password: randomBytes(24).toString("hex") });
 const letter = (content: string) => ({ sessionId: randomUUID(), requestKey: randomUUID(), content, mode: "followUp" });
 const base = process.env.PMA_TEST_DATABASE_URL;
@@ -204,6 +204,57 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         ).rejects.toMatchObject({ code: "PMA07" });
     });
 
+    it("upgrades shared workspace snapshots without changing each Turn's directory or authorization", async () => {
+        await listen();
+        const { cookie, tenant } = await account("workspace_owner");
+        const prefix = "tenants/" + tenant + "/";
+        const [shared] = await (await call(prefix + "workspaces", cookie)).json();
+        const jobs = ["api", "ui", "docs"].map((folder) => ({ ...letter(folder), cwd: "/workspace/" + folder }));
+        for (const job of jobs) expect((await call(prefix + "sessions", cookie, job)).status).toBe(200);
+        await pool.query(`
+            UPDATE pma_platform.user_or_agent_messages SET state='handed_off';
+            UPDATE pma_platform.turns SET state='sleeping',wake_at=now()+interval '1 hour'
+                WHERE workspace_snapshot->>'cwd'='/workspace/ui';
+            UPDATE pma_platform.turns SET state='completed',finished_at=now()
+                WHERE workspace_snapshot->>'cwd'='/workspace/docs'
+        `);
+        const readTurns = async () => (await pool.query(`
+            SELECT session_id,id,state,workspace_snapshot,wake_at,finished_at
+            FROM pma_platform.turns ORDER BY session_id
+        `)).rows;
+        const before = await readTurns();
+        expect(before.map(t => t.state).sort()).toEqual(["completed", "queued", "sleeping"]);
+        await pool.query(`
+            ALTER TABLE pma_platform.sessions DROP CONSTRAINT assigned_workspace_required, ADD COLUMN sandbox_type text;
+            UPDATE pma_platform.sessions SET sandbox_type=CASE WHEN cwd='/workspace/ui' THEN 'boxlite' ELSE 'cube' END;
+            ALTER TABLE pma_platform.sessions ADD CHECK
+                (tenant_id IS NULL OR (workspace_id IS NOT NULL AND cwd IS NOT NULL AND sandbox_type IS NOT NULL));
+            UPDATE pma_platform.turns t SET workspace_snapshot=t.workspace_snapshot||jsonb_build_object('sandboxType',s.sandbox_type)
+                FROM pma_platform.sessions s WHERE s.session_id=t.session_id;
+            UPDATE pma_platform.session_fencing SET epoch_reserved=true
+        `);
+        await expect(migratePostgres(pool)).rejects.toThrow("Drain writers");
+        expect((await readTurns()).every(t => t.workspace_snapshot.sandboxType)).toBe(true);
+        await pool.query("UPDATE pma_platform.session_fencing SET epoch_reserved=false");
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        expect(await readTurns()).toEqual(before);
+        expect((await pool.query(`SELECT FROM information_schema.columns WHERE table_schema='pma_platform'
+            AND table_name='sessions' AND column_name='sandbox_type'`)).rowCount).toBe(0);
+        const lease = (await new SessionLeases(pool, 30000).claimNext())!;
+        const workspace = { workspaceId: shared.workspaceId, cwd: jobs[0].cwd };
+        expect(lease.turn.workspace).toEqual(workspace);
+        const command = { name: "echo", arguments: { text: "test" } };
+        const dispatch: unknown[] = [];
+        const executor = new ToolExecutor(pool, async job => { dispatch.push(job.workspace); });
+        const address = { sessionId: lease.sessionId, id: randomUUID(), taskId: 42 as TaskId, epoch: lease.epoch,
+            deadline: Date.now()+30000, commandHash: commandHash(command) };
+        const request = { address, command, epoch: lease.epoch, leaseId: lease.leaseId };
+        expect(await executor.submit(request)).toBe("accepted");
+        expect(await executor.submit(request)).toBe("duplicate");
+        expect(dispatch).toEqual([workspace]);
+    });
+
     it("runs the initial message and keeps delegated agents and forks with their assigned member", async () => {
         await listen();
         const a = await account("one"),
@@ -267,7 +318,7 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
                     randomUUID(),
                     {
                         ...defaults.agent,
-                        workspace: { workspaceId: other.workspaceId, cwd: "/workspace", sandboxType: "cube" },
+                        workspace: { workspaceId: other.workspaceId, cwd: "/workspace" },
                     },
                 ),
             ).rejects.toMatchObject({ code: "PMA07" });

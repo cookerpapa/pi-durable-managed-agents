@@ -65,21 +65,14 @@ ALTER TABLE pma_platform.sessions
     ADD COLUMN assigned_user_id uuid,
     ADD COLUMN workspace_id text,
     ADD COLUMN cwd text,
-    ADD COLUMN sandbox_type text,
     ADD CHECK ((tenant_id IS NULL)=(assigned_user_id IS NULL)),
-    ADD CHECK (tenant_id IS NULL OR (workspace_id IS NOT NULL AND cwd IS NOT NULL AND sandbox_type IS NOT NULL)),
     ADD FOREIGN KEY (tenant_id,assigned_user_id,workspace_id)
         REFERENCES pma_platform.workspaces(tenant_id,assigned_user_id,workspace_id);
 UPDATE pma_platform.sessions SET workspace_id=desired_workspace->>'workspaceId',
-    cwd=desired_workspace->>'cwd',sandbox_type=desired_workspace->>'sandboxType' WHERE desired_workspace IS NOT NULL;
+    cwd=desired_workspace->>'cwd' WHERE desired_workspace IS NOT NULL;
 ALTER TABLE pma_platform.sessions DROP COLUMN desired_workspace;
 CREATE INDEX sessions_by_member ON pma_platform.sessions(tenant_id,assigned_user_id,session_id)
     WHERE tenant_id IS NOT NULL;
-
-CREATE FUNCTION pma_platform.workspace_choice(s pma_platform.sessions) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
-    SELECT CASE WHEN s.workspace_id IS NOT NULL THEN
-        jsonb_build_object('workspaceId',s.workspace_id,'cwd',s.cwd,'sandboxType',s.sandbox_type) END
-$$;
 
 CREATE FUNCTION pma_platform.available(s pma_platform.sessions) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT s.tenant_id IS NULL OR EXISTS (
@@ -88,23 +81,6 @@ CREATE FUNCTION pma_platform.available(s pma_platform.sessions) RETURNS boolean 
         WHERE m.tenant_id=s.tenant_id AND m.user_id=s.assigned_user_id AND m.disabled_at IS NULL
             AND w.workspace_id=s.workspace_id AND w.deleted_at IS NULL)
 $$;
-
-CREATE FUNCTION pma_platform.guard_assignment() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_OP='UPDATE' AND (NEW.tenant_id,NEW.assigned_user_id) IS DISTINCT FROM (OLD.tenant_id,OLD.assigned_user_id) THEN
-        RAISE EXCEPTION 'Session assignment cannot be changed by configuration';
-    END IF;
-    IF NEW.tenant_id IS NOT NULL THEN
-        IF NOT pma_platform.available(NEW) THEN RAISE EXCEPTION 'Unavailable workspace' USING ERRCODE='PMA07'; END IF;
-        IF TG_OP='UPDATE' AND (NEW.workspace_id,NEW.cwd,NEW.sandbox_type) IS DISTINCT FROM
-            (OLD.workspace_id,OLD.cwd,OLD.sandbox_type) AND EXISTS (
-            SELECT FROM pma_platform.turns WHERE session_id=NEW.session_id AND state<>'completed'
-        ) THEN RAISE EXCEPTION 'Workspace changes require an idle Session' USING ERRCODE='PMA08'; END IF;
-    END IF;
-    RETURN NEW;
-END $$;
-CREATE TRIGGER guard_assignment BEFORE INSERT OR UPDATE OF tenant_id,assigned_user_id,workspace_id,cwd,sandbox_type
-    ON pma_platform.sessions FOR EACH ROW EXECUTE FUNCTION pma_platform.guard_assignment();
 
 CREATE FUNCTION pma_platform.pause_member() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE running record;

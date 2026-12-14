@@ -85,7 +85,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
 
     async function claimJob() {
         const a = target();
-        const workspace = { workspaceId: "original", cwd: "/workspace", sandboxType: "elastic" };
+        const workspace = { workspaceId: "original", cwd: "/workspace" };
         await turns.configure(a, { ...agent, workspace });
         await mail.accept(a, user("append"));
         const leases = new SessionLeases(pool, 30_000, wake, "delayed");
@@ -353,7 +353,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
     it.each(["branch", "fresh"])("projects %s before a park in the same batch, also after rollback", async mode => {
         const { hooks, records, projection, addWorker, errors } = await lab();
         hooks.defer = true;
-        const workspace = { workspaceId: "one", cwd: "/workspace/src", sandboxType: "cube" };
+        const workspace = { workspaceId: "one", cwd: "/workspace/src" };
         const a = target();
         await turns.configure(a, { ...agent, workspace });
         const { worker, faux } = addWorker();

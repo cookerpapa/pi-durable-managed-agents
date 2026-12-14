@@ -1,6 +1,6 @@
 import type { AgentChange, ModelRef } from "@earendil-works/pi-durable";
 
-export type WorkspaceChoice = { workspaceId: string; cwd: string; sandboxType: string };
+export type WorkspaceChoice = { workspaceId: string; cwd: string };
 export type AgentSettings = Pick<AgentChange, "thinkingLevel" | "instructions"> & { model: ModelRef };
 export type TurnConfiguration = AgentSettings & { workspace?: WorkspaceChoice | null };
 export type TurnState = "queued" | "running" | "sleeping" | "completed";
