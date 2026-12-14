@@ -10,20 +10,28 @@ import {
     Play,
     Plus,
     RotateCcw,
+    SlidersHorizontal,
     Square,
     X,
 } from "lucide-react";
-import type { Mail, Mode, Session, Workspace } from "./model.ts";
+import type { AgentSelection, AgentSettings, ModelChoice, Mail, Mode, Session, Workspace } from "./model.ts";
 import { api, explain, Refusal, useFeed } from "./feed.ts";
 import { Logo, Thread } from "./Thread.tsx";
 
 type Settings = { workspaceId: string; cwd: string };
-type Attempt = Settings & { sessionId: string; requestKey: string; content: string; mode: Mode };
-export type Draft = { text: string; mode: Mode; retry?: Attempt; workspace?: Settings };
+type Attempt = Settings & {
+    sessionId: string;
+    requestKey: string;
+    content: string;
+    mode: Mode;
+    agent?: AgentSettings;
+};
+export type Draft = { text: string; mode: Mode; retry?: Attempt; workspace?: Settings; agent?: AgentSettings };
 type Props = {
     base: string;
     session?: Session;
     title: string;
+    models: ModelChoice[];
     workspaces: Workspace[];
     drafts: Map<string, Draft>;
     reload: () => Promise<void>;
@@ -50,6 +58,158 @@ function Dialog({ children, close, title }: { children: ReactNode; close: () => 
             </div>
             {children}
         </dialog>
+    );
+}
+
+const thinkingLabels: Record<string, string> = {
+    off: "关闭",
+    minimal: "极低",
+    low: "低",
+    medium: "中",
+    high: "高",
+    xhigh: "很高",
+    max: "最高",
+};
+
+function AgentControls({
+    models,
+    selection,
+    disabled,
+    active,
+    change,
+    customize,
+}: {
+    models: ModelChoice[];
+    selection: AgentSelection;
+    disabled: boolean;
+    active: boolean;
+    change: (patch: Partial<AgentSettings>) => void;
+    customize: () => void;
+}) {
+    const model = models.find((m) => m.id === selection.modelId);
+    const levels = model?.thinkingLevels ?? [];
+    return (
+        <div className="row agent-controls">
+            {active && (
+                <span className="next-settings" title="正在进行的回复和中途引导沿用原设置">
+                    下次
+                </span>
+            )}
+            <label className="row option model-choice" title={active ? "下次独立输入或跟进时生效" : "选择模型"}>
+                <select
+                    aria-label="模型"
+                    disabled={disabled}
+                    value={selection.modelId}
+                    onChange={(e) => change({ modelId: e.target.value })}
+                >
+                    {!model && (
+                        <option value={selection.modelId} disabled>
+                            {selection.modelId} · 未列出
+                        </option>
+                    )}
+                    {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                            {m.name}
+                        </option>
+                    ))}
+                </select>
+                <ChevronDown />
+            </label>
+            <label className="row option" title="思考强度">
+                <select
+                    aria-label="思考强度"
+                    disabled={disabled || !model || levels.length < 2}
+                    value={selection.thinkingLevel}
+                    onChange={(e) => change({ thinkingLevel: e.target.value })}
+                >
+                    {!levels.includes(selection.thinkingLevel) && (
+                        <option disabled value={selection.thinkingLevel}>
+                            未设置
+                        </option>
+                    )}
+                    {levels.map((level) => (
+                        <option key={level} value={level}>
+                            思考 · {thinkingLabels[level] ?? level}
+                        </option>
+                    ))}
+                </select>
+                {levels.length > 1 && <ChevronDown />}
+            </label>
+            <button className="icon" disabled={disabled} title="自定义指令" onClick={customize}>
+                <SlidersHorizontal />
+            </button>
+        </div>
+    );
+}
+
+function Instructions({
+    text,
+    active,
+    save,
+    close,
+}: {
+    text: string;
+    active: boolean;
+    save: (value: string) => Promise<void>;
+    close: () => void;
+}) {
+    const [value, setValue] = useState(text);
+    const [error, fail] = useState("");
+    const [saving, wait] = useState(false);
+    return (
+        <Dialog title="自定义指令" close={close}>
+            <form
+                onSubmit={async (e) => {
+                    e.preventDefault();
+                    wait(true);
+                    try {
+                        await save(value);
+                        close();
+                    } catch (err) {
+                        fail(explain(err));
+                    } finally {
+                        wait(false);
+                    }
+                }}
+            >
+                <label>
+                    此会话的工作要求
+                    <textarea
+                        className="instructions"
+                        aria-label="自定义指令"
+                        value={value}
+                        onChange={(e) => setValue(e.target.value)}
+                        rows={7}
+                        maxLength={16000}
+                        autoFocus
+                        placeholder="例如，使用中文回答。修改代码后运行相关测试。"
+                    />
+                </label>
+                <div className="tiny">
+                    {active
+                        ? "当前任务继续使用原设置。新指令在下一次独立输入或跟进时生效。"
+                        : "保存后从下一次回复开始使用。清空并保存可移除指令。"}
+                </div>
+                {error && (
+                    <div role="alert" className="error">
+                        {error}
+                    </div>
+                )}
+                <div className="row">
+                    <button
+                        className="secondary"
+                        type="button"
+                        onClick={() => setValue("")}
+                        disabled={saving || !value}
+                    >
+                        清空
+                    </button>
+                    <button className="primary" disabled={saving || value === text}>
+                        保存
+                    </button>
+                </div>
+            </form>
+        </Dialog>
     );
 }
 
@@ -212,7 +372,18 @@ function Queue({
     );
 }
 
-export function Chat({ session, base, title, workspaces, drafts, reload, open, sidebar, unavailable }: Props) {
+export function Chat({
+    session,
+    base,
+    title,
+    models,
+    workspaces,
+    drafts,
+    reload,
+    open,
+    sidebar,
+    unavailable,
+}: Props) {
     const id = session?.sessionId ?? "";
     const path = id ? base + "sessions/" + id : null;
     const live = useFeed(path, unavailable);
@@ -221,6 +392,13 @@ export function Chat({ session, base, title, workspaces, drafts, reload, open, s
     const [error, fail] = useState("");
     const [busy, wait] = useState(false);
     const [workspace, choose] = useState(false);
+    const [instructions, customize] = useState<string>();
+    const local = draft.agent ?? {
+        modelId: models[0].id,
+        thinkingLevel: models[0].thinkingLevels[0],
+        instructions: "",
+    };
+    const selection = status?.agent ?? local;
     const [prune, confirm] = useState<{ position: number; revision: string }>();
     const [stopped, remember] = useState<string[]>([]);
     const input = useRef<HTMLTextAreaElement>(null);
@@ -286,6 +464,20 @@ export function Chat({ session, base, title, workspaces, drafts, reload, open, s
             wait(false);
         }
     }
+    async function setAgent(patch: Partial<AgentSettings>) {
+        if (path) {
+            await api(path + "/agent", patch);
+            return;
+        }
+        const next = { ...local, ...patch };
+        const levels = models.find((m) => m.id === next.modelId)!.thinkingLevels;
+        if (!levels.includes(next.thinkingLevel)) next.thinkingLevel = levels[0];
+        setDraft((old) => ({ ...old, agent: next, retry: undefined }));
+    }
+    function openInstructions() {
+        if (!path) return customize(local.instructions);
+        void run(async () => customize((await api<AgentSettings>(path + "/agent")).instructions));
+    }
     function send(delivery: Mode) {
         const content = draft.text;
         if (frozen || !content.trim() || !name) return;
@@ -299,6 +491,7 @@ export function Chat({ session, base, title, workspaces, drafts, reload, open, s
                       sessionId: id || crypto.randomUUID(),
                       requestKey: crypto.randomUUID(),
                       content,
+                      agent: id ? undefined : draft.agent,
                       mode: delivery,
                       workspaceId,
                       cwd,
@@ -459,6 +652,14 @@ export function Chat({ session, base, title, workspaces, drafts, reload, open, s
                             >
                                 {cwd}
                             </button>
+                            <AgentControls
+                                models={models}
+                                selection={selection}
+                                disabled={frozen}
+                                active={active}
+                                change={(patch) => void run(() => setAgent(patch))}
+                                customize={openInstructions}
+                            />
                             <span className="fill" />
                             <label className="row mode">
                                 {mode === "steer" ? <CornerRightUp /> : <ListEnd />}
@@ -487,6 +688,14 @@ export function Chat({ session, base, title, workspaces, drafts, reload, open, s
                     </div>
                 </div>
             </div>
+            {instructions !== undefined && (
+                <Instructions
+                    text={instructions}
+                    active={active}
+                    save={(instructions) => setAgent({ instructions })}
+                    close={() => customize(undefined)}
+                />
+            )}
             {workspace && (
                 <ChooseWorkspace
                     current={{ workspaceId, cwd }}

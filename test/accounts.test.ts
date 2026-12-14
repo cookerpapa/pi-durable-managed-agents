@@ -12,6 +12,7 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openaiDefaults } from "../src/agent-settings.ts";
 import { createAccountServer } from "../src/account-api.ts";
 import { provisionUser, accountAuthentication } from "../src/authentication.ts";
 import { createOrganization } from "../src/tenant-control.ts";
@@ -35,6 +36,16 @@ const defaults = { agent: { model: { provider: "pma-test", modelId: "faux-1" } }
 const credentials = (username: string) => ({ username, password: randomBytes(24).toString("hex") });
 const letter = (content: string) => ({ sessionId: randomUUID(), requestKey: randomUUID(), content, mode: "followUp" });
 const base = process.env.PMA_TEST_DATABASE_URL;
+
+it("selects the deployment's Pi models and their supported thinking levels without provider details", () => {
+    const { models } = openaiDefaults("gpt-6-luna", "gpt-6.3-astra, gpt-6-luna");
+    expect(models?.map(m => m.id)).toEqual(["gpt-6-luna", "gpt-6.3-astra"]);
+    expect(models?.[0].thinkingLevels).toContain("off");
+    expect(models?.[1].thinkingLevels).not.toContain("off");
+    expect(Object.keys(models![0]).sort()).toEqual(["id", "name", "thinkingLevels"]);
+    expect(() => openaiDefaults("gpt-6-luna", "unlisted")).toThrow("Unknown OpenAI model");
+});
+
 describe.skipIf(!base)("account and tenant boundaries", () => {
     let databaseUrl: string;
     let admin: Pool,
@@ -44,8 +55,8 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         service: ReturnType<typeof createAccountServer>,
         url: string;
     const settings = () => ({ pool, origin, secret, defaults });
-    async function listen(open?: boolean) {
-        service = createAccountServer({ ...settings(), allowRegistration: open });
+    async function listen(open?: boolean, configuration: Parameters<typeof createAccountServer>[0]["defaults"] = defaults) {
+        service = createAccountServer({ ...settings(), defaults: configuration, allowRegistration: open });
         service.server.listen(0, "127.0.0.1");
         await once(service.server, "listening");
         url = "http://127.0.0.1:" + (service.server.address() as AddressInfo).port;
@@ -474,6 +485,49 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         expect((await pool.query("SELECT FROM pma_platform.sessions")).rowCount).toBe(2);
     }, 15000);
 
+    it("authorizes agent settings, validates first delivery and keeps metadata out of history", async () => {
+        await listen(false, openaiDefaults("gpt-6-luna", "gpt-6.3-astra"));
+        const a = await account("planner"), b = await account("writer");
+        const { tenantId } = await createOrganization(pool, a.userId, "Project");
+        const org = "tenants/" + tenantId + "/";
+        await call(org + "members/" + b.userId + "/add", a.cookie, {});
+        const list = org + "sessions";
+        const msg = letter("check");
+        const path = list + "/" + msg.sessionId;
+        const agent = path + "/agent";
+        for (const invalid of [{ modelId:"unlisted" }, { modelId:"gpt-6.3-astra", thinkingLevel:"off" },
+            { tools:["bash"] }, { provider:"openai" }, { instructions:1 }, { instructions:"bad\0input" }, {}]) {
+            expect((await call(list, b.cookie, { ...msg, agent: invalid })).status).toBe(400);
+        }
+        expect((await pool.query("SELECT FROM pma_platform.sessions")).rowCount).toBe(0);
+        const original = { modelId:"gpt-6-luna", thinkingLevel:"off", instructions:"PRIVATE INSTRUCTIONS" };
+        expect((await call(list, b.cookie, { ...msg, agent: original })).ok).toBe(true);
+        expect((await call(agent, a.cookie)).status).toBe(404);
+        expect((await call(agent, a.cookie, { instructions:"change" })).status).toBe(404);
+        expect(await (await call(agent, b.cookie)).json()).toEqual(original);
+        expect(await (await call(list, b.cookie)).text()).not.toContain(original.instructions);
+        const viewer = await stream(path + "/events?live=1", b.cookie);
+        try {
+            const current = await viewer.next();
+            expect(current?.data.agent).toEqual({ modelId:"gpt-6-luna", thinkingLevel:"off" });
+            expect(JSON.stringify(current)).not.toContain(original.instructions);
+            expect((await viewer.next())?.event).toBe("session.snapshot");
+            expect((await call(agent, b.cookie, { modelId:"not-allowed" })).status).toBe(400);
+            const switched = await (await call(agent, b.cookie, { modelId:"gpt-6.3-astra" })).json();
+            expect(switched).toEqual({ ...original, modelId:"gpt-6.3-astra", thinkingLevel:"low" });
+            const one = await viewer.next();
+            const event = one?.event === "session.state" ? one : await viewer.next();
+            expect(event?.data.agent).toEqual({ modelId:"gpt-6.3-astra", thinkingLevel:"low" });
+            expect((await call(agent, b.cookie, { thinkingLevel:"off" })).status).toBe(400);
+            expect((await call(agent, b.cookie, { instructions:"" })).ok).toBe(true);
+            await call(list, b.cookie, { ...msg, agent:original });
+            expect(await (await call(agent, b.cookie)).json()).toEqual({ ...switched, instructions:"" });
+            expect((await pool.query("SELECT FROM pma_platform.turns")).rowCount).toBe(1);
+            expect((await pool.query("SELECT FROM pi_durable.entries")).rowCount).toBe(0);
+            expect((await pool.query("SELECT FROM pi_durable.documents")).rowCount).toBe(0);
+        } finally { await viewer.close(); }
+    }, 12000);
+
     it("uses one atomic sign-up for user, password, membership and workspace", async () => {
         await listen(true);
         const details = credentials("test_user");
@@ -632,7 +686,7 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         const prefix = "tenants/" + a.tenant + "/";
         const [own] = await (await call(prefix + "workspaces", a.cookie)).json();
         const [other] = await (await call("tenants/" + b.tenant + "/workspaces", b.cookie)).json();
-        const source = letter("review");
+        const source = { ...letter("review"), agent: { instructions: "Family preference" } };
         const errors: unknown[] = [];
         const scheduler = await startWakeScheduler({ databaseUrl, secret });
         const models = createModels();
@@ -674,6 +728,15 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
             expect(inputs).toEqual([{ mail: { source: "user", senderId: a.userId, messageId: accepted.messageId } }]);
             const [child] = await listAgents(pool, source.sessionId);
             expect(child.parentSessionId).toBe(source.sessionId);
+            const childPath = prefix + "sessions/" + child.sessionId + "/agent";
+            const parentPath = prefix + "sessions/" + source.sessionId + "/agent";
+            expect((await (await call(childPath, a.cookie)).json()).instructions).toBe("Family preference");
+            await call(parentPath, a.cookie, { instructions:"Parent only" });
+            expect((await (await call(childPath, a.cookie)).json()).instructions).toBe("Family preference");
+            await call(childPath, a.cookie, { instructions:"" });
+            expect((await (await call(childPath, a.cookie)).json()).instructions).toBe("");
+            expect((await new PlatformTurns(pool).settings({sessionId:child.sessionId}))?.instructions).toContain("You are a subagent");
+            expect((await (await call(parentPath, a.cookie)).json()).instructions).toBe("Parent only");
             const answer = Number(
                 (
                     await pool.query("SELECT max(id) AS last FROM pi_durable.entries WHERE session_id=$1", [

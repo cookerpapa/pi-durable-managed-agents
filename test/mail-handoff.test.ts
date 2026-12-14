@@ -35,7 +35,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         await admin.end();
     });
 
-    async function scenario(subagents = false) {
+    async function scenario(subagents = false, secondModel = false) {
         const sessionId = randomUUID();
         const target = { sessionId, conversationId: ROOT_CONVERSATION_ID };
         const records: ProjectionRecord[] = [];
@@ -69,8 +69,9 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             const storage = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
             let harness: Harness;
             const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease,
-                undefined, undefined, undefined, storage.beginReservedDelivery.bind(storage));
+                undefined, undefined, undefined, storage.beginReservedDelivery.bind(storage), async () => (await turns.settings(target)) ?? {});
             const opened = await openHarness(storage, {
+                models: secondModel ? [{id:"faux-1"}, {id:"faux-2",reasoning:true}] : undefined,
                 subagents,
                 extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
             });
@@ -104,6 +105,43 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         };
         return { sessionId, first, send, status, claims, records, initial, turn, start, flush, takeover, executions: () => executions };
     }
+
+    it("resumes the in-flight model after a fence and switches only on the next independent input", async () => {
+        const { sessionId, initial, start, send, records, takeover, flush, status, executions } = await scenario(false, true);
+        initial.faux.setResponses([tool(), fauxAssistantMessage("not persisted")]);
+        await start(initial);
+        const cut = records.findIndex(({record}) => record.kind==="commit" &&
+            record.writes.some(w=>w.type==="entry" && w.value.kind==="pi.tool-result"));
+        expect(cut).toBeGreaterThan(0);
+        await new PlatformTurns(pool).configure({ sessionId }, {
+            model:{provider:"pma-test",modelId:"faux-2"},thinkingLevel:"high",instructions:"NEW PREFERENCE",
+        });
+        const next = await takeover(cut + 1);
+        try {
+            const steer = await send("M2", "steer");
+            const follow = await send("M3", "followUp");
+            const requests: unknown[] = [];
+            next.faux.setResponses(["finish original", "use next settings"].map(text =>
+                (request, options, _state, model) => {
+                    requests.push([
+                        model.id, options?.reasoning, JSON.stringify(request).includes("NEW PREFERENCE"),
+                        request.messages.flatMap(m => m.role==="user" ? [m.content] : []),
+                    ]);
+                    return fauxAssistantMessage(text);
+                }));
+            await start(next);
+            await next.delivery.deliverReserved(context);
+            await next.harness.waitForIdle(context);
+            await flush();
+            expect(requests).toEqual([
+                ["faux-1", undefined, false, ["M1","M2"]],
+                ["faux-2", "high", true, ["M1","M2","M3"]],
+            ]);
+            expect(executions()).toBe(1);
+            expect((await status(steer))?.submissionStatus).toBe("done");
+            expect((await status(follow))?.submissionStatus).toBe("done");
+        } finally { await next.harness.close(context); }
+    });
 
     it.each(["waiting", "running"])("restores a %s generation's completed parallel tools in one batch", async (phase) => {
         const { initial, start, records, takeover, flush, executions, status, first } = await scenario();

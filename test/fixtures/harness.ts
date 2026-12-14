@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxProvider, type FauxModelDefinition } from "@earendil-works/pi-ai/providers/faux";
 import {
     createRegistry,
     defineExtension,
@@ -27,6 +27,7 @@ export async function openTarget(target: Target, pool?: Pool): Promise<Storage> 
 
 export async function openHarness(storage: Storage, options: {
     slow?: boolean;
+    models?: FauxModelDefinition[];
     replay?: "safe" | "unsafe";
     subagents?: boolean;
     hooks?: readonly HookRegistration[];
@@ -36,6 +37,7 @@ export async function openHarness(storage: Storage, options: {
     const faux = fauxProvider({
         api: "pma-test-model",
         provider: "pma-test",
+        models: options.models,
         tokensPerSecond: options.slow ? 12 : 1_000_000,
         tokenSize: { min: 4, max: 4 },
     });

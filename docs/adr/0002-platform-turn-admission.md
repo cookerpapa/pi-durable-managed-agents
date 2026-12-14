@@ -12,6 +12,10 @@ A sleeping Turn retains its sole active position and frozen configuration withou
 
 Explicit continuation targets the most recent settled Stop. Under the Session lock, pending mail takes the normal admission path. With an unanswered root run and no mail, the new Turn records the stopped Turn it continues. Its Worker submits a native continue once with a stable request ID. Stop settles the original Turn. Parking and fault recovery still reuse a Turn.
 
+## Agent configuration
+
+The accounts service offers an operator-selected subset of the Worker's Pi model catalog. Deployments choose IDs available on the configured proxy. Only the Worker needs the model credential. The browser receives model names, IDs and supported thinking levels. Changing a setting updates the assigned Session's desired agent under its existing lock. This neither schedules work nor writes native history. The next fresh Pi run applies the selection in the input commit, including a follow-up in the same Turn. A running generation keeps its committed configuration during steering and takeover. Child creation takes its existing as-of snapshot. A subsequent change belongs only to the selected Session. The subagent role remains runtime-owned.
+
 ## Session and history boundaries
 
 A managed address selects the Session root. Native Conversations still belong to the SDK. Before a park changes the Turn, the same projection transaction runs earlier deferred agent deliveries. A tool that rewrites text must carry the effective value with its receipt. A continuation requires an abort of an adopted root submission in the targeted Turn, or waiting mail. Session claims bind their storage path before any native writes. A branch retains a read-only source prefix independently of management membership. A user fork starts a separate family.

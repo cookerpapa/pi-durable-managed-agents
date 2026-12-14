@@ -102,7 +102,13 @@ try {
         origin,
         allowRegistration: true,
         secret: uuid(),
-        defaults: { agent: { model } },
+        defaults: {
+            agent: { model },
+            models: [
+                { id: model.modelId, name: "GPT-6 Luna", thinkingLevels: ["off"] },
+                { id: "faux-2", name: "GPT-6.3 Astra", thinkingLevels: ["low", "medium", "high"] },
+            ],
+        },
         live: { secret: liveSecret, schedulerUrl },
     });
     await new Promise((resolve) => reserve.close(resolve));
@@ -151,18 +157,30 @@ try {
     const faux = fauxProvider({
         provider: model.provider,
         api: "web-faux",
+        models: [{ id: model.modelId }, { id: "faux-2", reasoning: true }],
         tokensPerSecond: 30,
         tokenSize: { min: 2, max: 2 },
     });
     models.setProvider(faux.provider);
-    faux.setResponses([
+    const calls: { id: string; level?: string; custom: boolean }[] = [];
+    const replies = [
         answer(
             "已经查明原因。**正式回答**和流式草稿应在一次渲染里完成替换。\n\n`session.snapshot` 会补齐断开期间的消息。\n\n" +
                 "我会用三种情况验证。\n\n- 回答生成期间刷新页面\n- 正式消息先于草稿清除事件到达\n- 断线后重新订阅并收到相同的已读回执",
         ),
         answer("下一项是测试停止时保留半句。".repeat(70)),
         answer("已经接着完成了检查。"),
-    ]);
+    ];
+    faux.setResponses(
+        replies.map((reply) => (request, options, _state, selected) => {
+            calls.push({
+                id: selected.id,
+                level: options?.reasoning,
+                custom: JSON.stringify(request).includes("先说明验证方法"),
+            });
+            return reply;
+        }),
+    );
     const kafka = brokers ? await connectKafkaWriter(brokers, topic) : undefined;
     if (kafka) cleanup.push(() => kafka.disconnect());
     const image = process.env.PMA_TEST_BOXLITE_IMAGE;
@@ -209,6 +227,16 @@ try {
         onError,
     });
     cleanup.push(() => worker.stop(1500));
+    const picker = p.getByLabel("模型", { exact: true });
+    const level = p.getByLabel("思考强度", { exact: true });
+    const custom = p.getByRole("textbox", { name: "自定义指令", exact: true });
+    await picker.selectOption("faux-2");
+    assert.equal(await level.inputValue(), "low");
+    await level.selectOption("high");
+    await button("自定义指令").click();
+    await custom.fill("先说明验证方法，使用中文回答。");
+    await shot("instructions");
+    await button("保存").click();
     await send("修复重连后的重复消息");
     await visible(".writing");
     await pool.query(
@@ -220,10 +248,38 @@ try {
     assert.equal(await p.locator(".ans strong").count(), 1);
     assert.equal(await p.locator(".writing").count(), 0);
     const original = p.url();
+    assert.deepEqual(calls, [{ id: "faux-2", level: "high", custom: true }]);
+    await p.reload();
+    await visible(".ans strong");
+    assert.equal(await picker.inputValue(), "faux-2");
+    assert.equal(await level.inputValue(), "high");
+    await shot("selected");
+    await button("自定义指令").click();
+    assert.equal(await custom.inputValue(), "先说明验证方法，使用中文回答。");
+    await button("清空").click();
+    await button("保存").click();
+    await picker.selectOption("faux-1");
+    await p.waitForFunction(
+        () =>
+            document.querySelector<HTMLSelectElement>('[aria-label="模型"]')?.value === "faux-1" &&
+            document.querySelector<HTMLSelectElement>('[aria-label="思考强度"]')?.value === "off",
+    );
     await send("那停止时呢？");
     await visible(".writing");
+    assert.equal(calls[1].id, "faux-1");
+    assert.equal(calls[1].level, undefined);
+    if (kafka) assert.ok(worker.stats.warmHarnessHits >= 1);
     await button("停止").click();
     await button("继续运行").waitFor();
+    const latest = await pool.query(
+        `SELECT r.content::jsonb AS agent FROM pi_durable.document_revisions r
+        JOIN pi_durable.documents d ON d.session_id=r.session_id AND d.id=r.document_id
+        WHERE r.session_id=$1 AND d.kind='"pi.agent"' AND r.kind='base' ORDER BY r.seq DESC LIMIT 1`,
+        [original.split("/").at(-1)],
+    );
+    assert.equal(latest.rows[0].agent.model.modelId, "faux-1");
+    assert.equal(latest.rows[0].agent.instructions, undefined);
+    console.log("Model and thinking selection, instruction reset and native configuration passed");
     await p.reload();
     await button("继续运行").click();
     await p.getByText("已经接着完成了检查。", { exact: true }).waitFor();

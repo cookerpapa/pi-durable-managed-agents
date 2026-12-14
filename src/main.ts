@@ -66,11 +66,12 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     });
     if(mode==="accounts") {
         const { createAccountServer }=await import("./account-api.ts");
+        const { openaiDefaults } = await import("./agent-settings.ts");
         const secret = await liveSecret();
         const api=createAccountServer({
             ...await login(),allowRegistration:process.env.PMA_ALLOW_REGISTRATION==="true",
             live: secret ? {secret, schedulerUrl:required("PMA_SCHEDULER_URL")} : undefined,
-            defaults:{agent:{model:{provider:"openai",modelId:required("PMA_MODEL_ID")}}},
+            defaults:openaiDefaults(required("PMA_MODEL_ID"), process.env.PMA_MODEL_IDS),
         });
         api.server.listen(positiveInteger("PMA_API_PORT",8320),process.env.PMA_API_HOST??"127.0.0.1");
         onShutdown(async()=>{await api.close();await pool.end();});

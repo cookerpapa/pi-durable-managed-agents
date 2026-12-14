@@ -7,6 +7,7 @@ type Access = { tenantId: string; userId: string; loginId: string; expiresAt: nu
 type State = {
     sessionId: string;
     leaseId: string | null;
+    agent: { modelId: string; thinkingLevel: string };
     state: "idle" | "queued" | "running" | "sleeping";
     paused: boolean;
     stopRequested: boolean;
@@ -26,6 +27,8 @@ type Viewer = {
 const stateQuery = `
     SELECT s.session_id AS "sessionId", coalesce(t.state,'idle') AS state,
            CASE WHEN t.lease_until>clock_timestamp() THEN t.lease_id END AS "leaseId",
+           json_build_object('modelId',s.desired_agent#>>'{model,modelId}',
+               'thinkingLevel',coalesce(s.desired_agent->>'thinkingLevel','off')) AS agent,
            s.auto_wake_paused AS paused, coalesce(t.stop_requested,false) AS "stopRequested",
            CASE WHEN NOT t.stop_requested THEN json_build_object('action','stop','target',t.id)
                 WHEN t.id IS NULL AND s.auto_wake_paused THEN (
@@ -45,13 +48,14 @@ function write(viewer: Viewer, frame: string) {
     res.write(frame);
 }
 
-function state(viewer: Viewer, { sessionId, state, paused, stopRequested, control }: State) {
+function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent, control }: State) {
     const data = JSON.stringify({
         sessionId,
         state,
         paused,
         stopRequested,
         control: viewer.transcript ? control : undefined,
+        agent: viewer.transcript ? agent : undefined,
     });
     if (viewer.previous === data) return;
     viewer.previous = data;

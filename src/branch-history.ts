@@ -19,7 +19,10 @@ export type AgentMetadata = {
     child: boolean;
 };
 export function initialAgent({ seed, child }: AgentMetadata) {
-    return seed && child ? { ...seed, instructions: agentInstructions(seed.instructions) } : seed;
+    if (!seed) return null;
+    const { instructions, ...initial } = seed;
+    if (child) return { ...initial, instructions: agentInstructions(instructions) };
+    return instructions == null ? initial : seed;
 }
 export const agentMetadata = `
     SELECT s.next_id,s.next_seq,f.storage_binding,coalesce(h.spans<>'{[1,)}',false) AS has_ranges,

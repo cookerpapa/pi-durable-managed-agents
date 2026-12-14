@@ -15,7 +15,8 @@ The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/doc
 | `PMA_DATABASE_URL` | The same migrated primary used by the Workers |
 | `PMA_PUBLIC_ORIGIN` | Exact browser origin with HTTPS, no path or trailing slash. HTTP is accepted on loopback for development |
 | `PMA_AUTH_SECRET_FILE` | Private file with a high-entropy random secret of at least 32 characters, shared across account replicas |
-| `PMA_MODEL_ID` | An OpenAI model present in the configured Worker's catalog |
+| `PMA_MODEL_ID` | Default OpenAI model for new Sessions. Required on accounts and Worker roles |
+| `PMA_MODEL_IDS` | Optional comma-separated additional model IDs offered by accounts. Choose models available from the Worker's proxy |
 | `PMA_API_HOST`, `PMA_API_PORT` | HTTP listener, default `127.0.0.1:8320`. Terminate TLS at the trusted ingress |
 | `PMA_ALLOW_REGISTRATION` | Only the exact value `true` opens self-registration. Defaults to closed |
 
@@ -30,7 +31,7 @@ Usernames have 3–30 ASCII letters, digits or underscores and are case-insensit
 | POST `/v1/auth/register` | Accepts username and password when open. Sign in separately |
 | POST `/v1/auth/login` | Accepts username and password, returns an HttpOnly cookie |
 | POST `/v1/auth/logout` | Send an empty JSON object to revoke this login |
-| GET `/v1/me` | Returns the authenticated user and enabled memberships |
+| GET `/v1/me` | Returns the authenticated user, enabled memberships and model choices with the default first |
 
 The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in user's assigned resources in the selected space are visible, including to organization admins.
 
@@ -40,13 +41,14 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | GET or POST `/workspaces` | List private workspaces or create one with a name |
 | POST `/workspaces/{id}/delete` | Retire an owned non-default workspace. Send an empty JSON object. Physical cleanup follows asynchronously |
 | GET `/sessions` | List assigned Sessions with their active work, title, parent and agent name. Ordered by newest retained user mail, then Session ID |
-| POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId and cwd |
+| POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId, cwd and agent settings |
 | POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content |
 | GET `/sessions/{id}/messages` | Confirmed transcript and pending user mail. Pass `before` from the previous response for an older page |
 | GET `/sessions/{id}/events` | Authenticated server-sent events for session state and read receipts. Repeat `pending` for unresolved message UUIDs |
 | POST `/sessions/{id}/mail` | Modify the signed-in user's pending mail or recover withdrawn inputs as described below |
 | POST `/sessions/{id}/fork` | Choose a confirmed answer by `position` in an idle Session. Supply a fresh `sessionId` for the new independent Session |
 | POST `/sessions/{id}/prune` | Keep through the selected answer. Send `position`, the displayed snapshot's `revision` and a fresh UUID `requestKey` |
+| GET or POST `/sessions/{id}/agent` | Read or update this Session's model, thinking level and custom instructions |
 | POST `/sessions/{id}/workspace` | Select workspaceId and cwd while idle. Omitting them selects Default and /workspace |
 | POST `/sessions/{id}/stop` or `/sessions/{id}/continue` | Supply the original turnId |
 
@@ -65,6 +67,20 @@ Choose a workspace and working directory before first send, or when idle. Enter 
 The transcript renders visible Markdown and groups each tool result with its original call. The client excludes raw HTML and remote images. Scroll up for earlier pages. Up to twenty edge buttons follow the loaded user messages. Selecting an answer can fork a new independent Session or, after confirmation, remove subsequent history and retire descendants created in that suffix. Both operations check the requesting member's access. Pruning requires the affected Sessions to be idle. A pending receipt waits for the existing history fence path. The updated snapshot supplies the new visible range. A conflicting revision returns HTTP 409.
 
 For `/mail`, send `messageId` and `action` of `withdraw`, `mode` (with `mode`) or `move` (with `relativeTo` and `position` of `before` or `after`). An already reserved letter cannot be edited. After Stop settles, `action` of `returned` with an `ids` array returns only the user's withdrawn texts in mailbox order. The browser can put them back in the composer.
+
+### Agent settings
+
+The accounts role builds its choices from the pinned Pi catalog at startup. It validates every configured ID and reads no provider credentials. With only `PMA_MODEL_ID`, the browser offers one model. For example, set `PMA_MODEL_ID=gpt-6-luna` and `PMA_MODEL_IDS=gpt-6-sol,gpt-6.3-astra` if those models are available on the proxy. Each item in `/v1/me`'s `models` array contains `id`, `name` and `thinkingLevels`. Catalog availability is configured at deployment and does not confirm upstream entitlement for each request.
+
+Include an optional `agent` object on first delivery. For an existing Session, POST the fields to change directly to its `/agent` endpoint. This example changes all three.
+
+```json
+{"modelId":"gpt-6-luna","thinkingLevel":"low","instructions":"Run relevant tests after making changes."}
+```
+
+A model change keeps the previous thinking level if supported and otherwise selects the first supported level. An explicitly unsupported combination is rejected. Instructions are limited to 16,000 UTF-16 code units. Save an empty string to clear them. The private endpoint returns only the three editable fields. The subagent role is applied separately by the runtime. Model selection never accepts provider URLs, keys, tool settings or workspace changes.
+
+The composer saves new Session choices with the first message. In an existing Session a change updates `desired_agent` without posting mail or creating a Turn. Pi writes the effective change with the next independently admitted input or Continue. An in-flight generation, including steering and recovery, keeps its original configuration. A follow-up can start a new Pi run within the current Turn and use the new choice. The live stream's `session.state.agent` carries only the desired model ID and thinking level. Custom instructions stay out of the session list and stream. An independent user fork starts with the source's current choices. Child agents inherit the effective parent settings at delegation as described below. Later edits are local to each Session.
 
 ### Session events
 

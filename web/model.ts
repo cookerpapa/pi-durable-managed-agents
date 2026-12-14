@@ -3,7 +3,11 @@ import type { TranscriptEntry } from "../src/transcript.ts";
 export type Entry = TranscriptEntry;
 export type Mode = "steer" | "followUp";
 export type Mail = { messageId: string; text: string; mode: Mode; editable: boolean };
+export type ModelChoice = { id: string; name: string; thinkingLevels: string[] };
+export type AgentSelection = { modelId: string; thinkingLevel: string };
+export type AgentSettings = AgentSelection & { instructions: string };
 export type Status = {
+    agent: AgentSelection;
     state: "queued" | "running" | "sleeping" | "idle";
     paused: boolean;
     stopRequested: boolean;
@@ -30,7 +34,7 @@ export type Session = {
 };
 export type Workspace = { workspaceId: string; name: string };
 export type Space = { tenantId: string; personal: boolean; name: string };
-export type Account = { userId: string; username: string; spaces: Space[] };
+export type Account = { userId: string; username: string; spaces: Space[]; models: ModelChoice[] };
 
 function merge(previous: Entry[], latest: Entry[]) {
     if (!latest.length) return previous;

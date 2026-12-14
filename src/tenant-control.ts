@@ -8,6 +8,8 @@ import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { AgentSettings } from "./turn-record.ts";
+import { changeSettings, type SessionDefaults } from "./agent-settings.ts";
+import { userInstructions } from "./agent-harness.ts";
 
 export class ControlError extends Error {
     readonly status: number;
@@ -47,7 +49,6 @@ export async function createOrganization(pool: Pool, owner: string, label: strin
 
 type Body = Record<string, unknown>;
 type Actor = { tenantId: string; userId: string };
-export type SessionDefaults = { agent: AgentSettings };
 
 async function workspace(db: PoolClient, actor: Actor, input: Body) {
     const id = input.workspaceId === undefined ? null : uuid(input.workspaceId);
@@ -110,12 +111,15 @@ async function send(
             )
         ).rowCount;
     if (created && initial) {
+        const agent =
+            body.agent === undefined ? initial.agent : changeSettings(initial.agent, body.agent, initial);
+        if (!agent) throw new ControlError(400);
         const w = await workspace(db, actor, body);
         await db.query(
             `INSERT INTO pma_platform.sessions
             (session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd)
             VALUES ($1,$2,$3,$4,$5,$6)`,
-            [sessionId, tenantId, userId, initial.agent, w.id, w.cwd],
+            [sessionId, tenantId, userId, agent, w.id, w.cwd],
         );
     } else {
         await ownSession(db, actor, sessionId);
@@ -140,6 +144,28 @@ async function send(
         [sessionId, userId, key, mode, JSON.stringify(content), proposed],
     );
     return { sessionId, messageId: receipt.id, notify: receipt.id === proposed, opened: receipt.opened };
+}
+
+async function readAgent(db: PoolClient, actor: Actor, id: string) {
+    const {
+        rows: [row],
+    } = await db.query<{ desired_agent: AgentSettings; child: boolean }>(
+        `SELECT s.desired_agent, a.child_session_id IS NOT NULL AS child
+         FROM pma_platform.sessions s LEFT JOIN pma_platform.agent_links a ON a.child_session_id=s.session_id
+         WHERE s.session_id=$1 AND s.tenant_id=$2 AND s.assigned_user_id=$3`,
+        [id, actor.tenantId, actor.userId],
+    );
+    if (!row) throw new ControlError(404);
+    const agent = row.desired_agent;
+    return row.child ? { ...agent, instructions: userInstructions(agent.instructions) || undefined } : agent;
+}
+
+function publicAgent(agent: AgentSettings) {
+    return {
+        modelId: agent.model.modelId,
+        thinkingLevel: agent.thinkingLevel ?? "off",
+        instructions: agent.instructions ?? "",
+    };
 }
 
 async function sessionList(db: PoolClient, actor: Actor) {
@@ -227,17 +253,16 @@ async function historyAction(
         throw new ControlError(400);
     const through = position as EntryId;
     const owned = async (ids: string[]) => {
-        const result = await db.query<{ desired_agent: AgentSettings }>(
-            "SELECT desired_agent FROM pma_platform.sessions WHERE session_id=ANY($1) AND tenant_id=$2 AND assigned_user_id=$3",
+        const result = await db.query(
+            "SELECT FROM pma_platform.sessions WHERE session_id=ANY($1) AND tenant_id=$2 AND assigned_user_id=$3",
             [ids, actor.tenantId, actor.userId],
         );
         if (result.rowCount !== ids.length) throw new ControlError(404);
-        return result.rows[0].desired_agent;
     };
     try {
         if (operation === "fork") {
             await ownSession(db, actor, sessionId);
-            const agent = await owned([sessionId]);
+            const agent = await readAgent(db, actor, sessionId);
             const fork = await forkInTransaction(db, sessionId, through, uuid(body.sessionId), agent);
             await owned([fork]);
             return { sessionId: fork };
@@ -356,14 +381,29 @@ export class TenantControl {
             }
             if (resource !== "sessions") throw new ControlError(404);
             if (method === "GET" && parts.length === 1) return sessionList(db, actor);
+            if (method === "GET" && parts.length === 3 && operation === "agent")
+                return publicAgent(await readAgent(db, actor, uuid(target)));
             if (method !== "POST") throw new ControlError(404);
             if (parts.length === 1) return send(db, actor, uuid(body.sessionId), body, this.defaults);
             if (parts.length !== 3) throw new ControlError(404);
             const sessionId = uuid(target);
-            if (operation === "messages") return send(db, actor, sessionId, body, undefined);
+            if (operation === "messages") {
+                if (body.agent !== undefined) throw new ControlError(400);
+                return send(db, actor, sessionId, body, undefined);
+            }
             if (operation === "fork" || operation === "prune")
                 return historyAction(db, actor, sessionId, operation, body);
             await ownSession(db, actor, sessionId);
+            if (operation === "agent") {
+                const agent = changeSettings(await readAgent(db, actor, sessionId), body, this.defaults);
+                if (!agent) throw new ControlError(400);
+                const result = await db.query(
+                    "UPDATE pma_platform.sessions SET desired_agent=$2 WHERE session_id=$1 AND desired_agent IS DISTINCT FROM $2",
+                    [sessionId, agent],
+                );
+                if (result.rowCount) await db.query("SELECT pg_notify('pma_session_changed',$1)", [sessionId]);
+                return publicAgent(agent);
+            }
             if (operation === "mail")
                 return editMail(db, new PlatformMailbox(this.pool), sessionId, userId, body);
             if (operation === "workspace") {

@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { accountAuthentication, type AccountOptions } from "./authentication.ts";
-import { ControlError, TenantControl, uuid, type SessionDefaults } from "./tenant-control.ts";
+import { ControlError, TenantControl, uuid } from "./tenant-control.ts";
+import { choices, type SessionDefaults } from "./agent-settings.ts";
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { SessionEvents } from "./session-events.ts";
 import type { LiveAccess } from "./live-session.ts";
@@ -53,7 +54,7 @@ export function createAccountServer(options: AccountOptions & { defaults: Sessio
         const identity = await auth.authenticate(cookie);
         if (!identity) throw new ControlError(401);
         if (method === "GET" && path.length === 2 && path[1] === "me")
-            return Response.json({ userId: identity.userId, username: identity.username, spaces: await control.spaces(identity.userId) });
+            return Response.json({ userId: identity.userId, username: identity.username, spaces: await control.spaces(identity.userId), models: choices(options.defaults) });
         if (path[1] !== "tenants" || path.length < 4) throw new ControlError(404);
         const actor = { tenantId: uuid(path[2]), userId: identity.userId };
         if (method === "GET" && path.length === 6 && path[3] === "sessions") {

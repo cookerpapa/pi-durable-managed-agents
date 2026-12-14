@@ -2,8 +2,14 @@ import type { Context } from "@earendil-works/chord/context";
 import { AgentDoc, Harness, type AgentState, type HarnessOptions, type Storage } from "@earendil-works/pi-durable";
 import { childInstructions } from "./subagent.ts";
 
+export function userInstructions(instructions?: string | null) {
+    if (!instructions || instructions === childInstructions) return "";
+    const suffix = "\n\n" + childInstructions;
+    return instructions.endsWith(suffix) ? instructions.slice(0, -suffix.length) : instructions;
+}
+
 export function agentInstructions(instructions?: string | null) {
-    if (instructions?.includes(childInstructions)) return instructions;
+    if (instructions && instructions !== userInstructions(instructions)) return instructions;
     return [instructions, childInstructions].filter(Boolean).join("\n\n");
 }
 
