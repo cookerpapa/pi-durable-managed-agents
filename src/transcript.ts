@@ -74,10 +74,12 @@ export async function transcriptPage(pool: Pool, actor: Reader, sessionId: strin
     return inTransaction(pool, "snapshot", async (db) => {
         const {
             rows: [access],
-        } = await db.query<{ leaseId: string | null; nextSeq: string }>(
+        } = await db.query<{ leaseId: string | null; nextSeq: string; revision: string | null }>(
             `
             SELECT CASE WHEN t.lease_until>clock_timestamp() AND NOT f.epoch_reserved THEN t.lease_id END AS "leaseId",
-                coalesce(p.next_seq,1) AS "nextSeq"
+                coalesce(p.next_seq,1) AS "nextSeq",
+                CASE WHEN NOT f.epoch_reserved AND NOT pma_platform.edit_pending(s.session_id)
+                  THEN f.epoch::text || '/' || coalesce(p.next_seq,1)::text END AS revision
             FROM pma_platform.sessions s JOIN pma_platform.tenant_members m
                 ON (m.tenant_id,m.user_id)=(s.tenant_id,s.assigned_user_id)
             JOIN pma_platform.session_fencing f ON f.session_id=s.session_id
@@ -114,7 +116,8 @@ export async function transcriptPage(pool: Pool, actor: Reader, sessionId: strin
         }
         const pending =
             before === undefined
-                ? (await mailbox.pendingUser({ sessionId }, actor.userId, db)).map(({ id, mode, content }) => ({
+                ? (await mailbox.pendingUser({ sessionId }, actor.userId, db)).map(({ id, mode, content, state }) => ({
+                      editable: state === "pending",
                       messageId: id,
                       mode,
                       text: visibleText(content),
@@ -124,7 +127,7 @@ export async function transcriptPage(pool: Pool, actor: Reader, sessionId: strin
             leaseId: access.leaseId,
             lastAnswer,
             nextSeq: Number(access.nextSeq),
-            page: { sessionId, entries, before: cursor, pending },
+            page: { sessionId, revision: access.revision, entries, before: cursor, pending },
         };
     });
 }

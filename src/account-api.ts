@@ -4,6 +4,7 @@ import { ControlError, TenantControl, uuid, type SessionDefaults } from "./tenan
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { SessionEvents } from "./session-events.ts";
 import type { LiveAccess } from "./live-session.ts";
+import { serveWeb } from "./web.ts";
 import { transcriptPage } from "./transcript.ts";
 
 async function parseBody(req: IncomingMessage) {
@@ -37,7 +38,10 @@ export function createAccountServer(options: AccountOptions & { defaults: Sessio
         if ((method === "POST" || req.headers.origin !== undefined) && req.headers.origin !== options.origin)
             throw new ControlError(403);
         const path = req.url?.split("?")[0].split("/").slice(1) ?? [];
-        if (path[0] !== "v1") throw new ControlError(404);
+        if (path[0] !== "v1") {
+            if (method === "GET" && await serveWeb(req.url!.split("?")[0], res, !!options.allowRegistration)) return;
+            throw new ControlError(404);
+        }
         const cookie = req.headers.cookie ?? "";
         if (path[1] === "auth" && path.length === 3 && method === "POST") {
             const body = await parseBody(req);

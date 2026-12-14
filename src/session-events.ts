@@ -10,6 +10,7 @@ type State = {
     state: "idle" | "queued" | "running" | "sleeping";
     paused: boolean;
     stopRequested: boolean;
+    control: { action: "stop" | "continue" | "mail"; target: string } | null;
 };
 type Read = { sessionId: string; messageId: string; entryId: number };
 type Viewer = {
@@ -19,12 +20,18 @@ type Viewer = {
     replayed?: Set<string>;
     dirty: boolean;
     previous?: string;
+    transcript: boolean;
 };
 
 const stateQuery = `
     SELECT s.session_id AS "sessionId", coalesce(t.state,'idle') AS state,
            CASE WHEN t.lease_until>clock_timestamp() THEN t.lease_id END AS "leaseId",
-           s.auto_wake_paused AS paused, coalesce(t.stop_requested,false) AS "stopRequested"
+           s.auto_wake_paused AS paused, coalesce(t.stop_requested,false) AS "stopRequested",
+           CASE WHEN NOT t.stop_requested THEN json_build_object('action','stop','target',t.id)
+                WHEN t.id IS NULL AND s.auto_wake_paused THEN (
+                    SELECT json_build_object('action',action,'target',stopped_turn)
+                    FROM pma_platform.continuation_offer(s.session_id) WHERE action IS NOT NULL
+                ) END AS control
     FROM pma_platform.sessions s
     JOIN pma_platform.tenant_members m ON m.tenant_id=s.tenant_id AND m.user_id=s.assigned_user_id
     LEFT JOIN pma_platform.turns t ON t.session_id=s.session_id AND t.state IN ('queued','running','sleeping')
@@ -38,8 +45,14 @@ function write(viewer: Viewer, frame: string) {
     res.write(frame);
 }
 
-function state(viewer: Viewer, { sessionId, state, paused, stopRequested }: State) {
-    const data = JSON.stringify({ sessionId, state, paused, stopRequested });
+function state(viewer: Viewer, { sessionId, state, paused, stopRequested, control }: State) {
+    const data = JSON.stringify({
+        sessionId,
+        state,
+        paused,
+        stopRequested,
+        control: viewer.transcript ? control : undefined,
+    });
     if (viewer.previous === data) return;
     viewer.previous = data;
     write(viewer, `event: session.state\ndata: ${data}\n\n`);
@@ -106,14 +119,17 @@ export class SessionEvents {
             } catch {
                 return;
             }
-            if (!receipt || typeof receipt.messageId !== "string" || !Number.isSafeInteger(receipt.entryId)) return;
+            if (!receipt || typeof receipt.messageId !== "string" || !Number.isSafeInteger(receipt.entryId))
+                return;
             const { sessionId, messageId, entryId } = receipt;
             const group = this.viewers.get(sessionId);
             if (group) for (const viewer of group) read(viewer, { sessionId, messageId, entryId });
         });
         const ready = client
             .connect()
-            .then(() => client.query("LISTEN pma_mail_read; LISTEN pma_session_changed; LISTEN pma_stream_revoked"))
+            .then(() =>
+                client.query("LISTEN pma_mail_read; LISTEN pma_session_changed; LISTEN pma_stream_revoked"),
+            )
             .catch((error) => {
                 lost();
                 throw error;
@@ -121,13 +137,19 @@ export class SessionEvents {
         return (this.listener = { client, ready });
     }
 
-    async subscribe(res: ServerResponse, access: Access, sessionId: string, pending: string[], transcript: boolean) {
+    async subscribe(
+        res: ServerResponse,
+        access: Access,
+        sessionId: string,
+        pending: string[],
+        transcript: boolean,
+    ) {
         const listener = this.listen();
         await listener.ready;
         if (this.listener !== listener) throw new ControlError(503);
         if (res.destroyed) return;
         const initial = new Map<string, Read>();
-        const viewer: Viewer = { access, res, initial, dirty: false };
+        const viewer: Viewer = { access, res, initial, dirty: false, transcript };
         const group = this.viewers.get(sessionId) ?? new Set<Viewer>();
         this.viewers.set(sessionId, group);
         group.add(viewer);
@@ -160,7 +182,8 @@ export class SessionEvents {
             if (res.writableEnded || res.destroyed) return;
             if (!snapshot) throw new ControlError(404);
             const { reads, ...current } = snapshot;
-            for (const receipt of reads ?? []) if (receipt.entryId != null) initial.set(receipt.messageId, receipt);
+            for (const receipt of reads ?? [])
+                if (receipt.entryId != null) initial.set(receipt.messageId, receipt);
             res.writeHead(200, {
                 "Content-Type": "text/event-stream; charset=utf-8",
                 "Cache-Control": "no-store, no-transform",
@@ -171,9 +194,15 @@ export class SessionEvents {
             for (const receipt of initial.values()) read(viewer, receipt);
             if (reads?.length) viewer.replayed = new Set(initial.keys());
             if (transcript && !res.destroyed && !res.writableEnded) {
-                const detach = this.live.subscribe(access, sessionId, current.leaseId, frame => write(viewer, frame), () => {
-                    for (const peer of group) peer.res.end();
-                });
+                const detach = this.live.subscribe(
+                    access,
+                    sessionId,
+                    current.leaseId,
+                    (frame) => write(viewer, frame),
+                    () => {
+                        for (const peer of group) peer.res.end();
+                    },
+                );
                 res.once("close", detach);
             }
             if (viewer.dirty) this.changed(sessionId);

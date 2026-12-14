@@ -68,6 +68,7 @@ BEGIN
     END IF;
     UPDATE pma_platform.history_edits SET finished_at=statement_timestamp(),stale=changed WHERE request_id=op;
     FOR member IN SELECT session_id FROM pma_platform.history_edits WHERE request_id=op LOOP
+        IF changed THEN PERFORM pg_notify('pma_session_changed',member.session_id::text); END IF;
         IF pma_platform.open_next_turn(member.session_id) IS NOT NULL THEN PERFORM pg_notify('pma_turn_ready',''); END IF;
     END LOOP;
 END $$;

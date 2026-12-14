@@ -1,5 +1,10 @@
-import { ROOT_CONVERSATION_ID, type AgentState, type EntryId, type EntryRecord } from "@earendil-works/pi-durable";
-import type { Pool } from "pg";
+import {
+    ROOT_CONVERSATION_ID,
+    type AgentState,
+    type EntryId,
+    type EntryRecord,
+} from "@earendil-works/pi-durable";
+import type { Pool, PoolClient } from "pg";
 import { inTransaction, SessionQueries } from "./postgres.ts";
 import { lockMemberships } from "./agent-locks.ts";
 import { agentInstructions } from "./agent-harness.ts";
@@ -42,6 +47,8 @@ export async function branchSegments(db: SessionQueries): Promise<Segment[]> {
     }));
 }
 
+export class HistoryConflict extends Error {}
+
 export async function visibleAnswer(db: SessionQueries, through: number) {
     const entry = await db.get<{ source: string; record: string }>(
         `
@@ -56,9 +63,10 @@ export async function visibleAnswer(db: SessionQueries, through: number) {
         !answer ||
         answer.role !== "assistant" ||
         answer.stopReason === "toolUse" ||
+        answer.stopReason === "deferred" ||
         answer.content.some((p) => p.type === "toolCall")
     )
-        throw new Error("Select a visible assistant answer");
+        throw new HistoryConflict("Select a visible assistant answer");
     return entry.source;
 }
 
@@ -70,51 +78,63 @@ export async function forkSession(
     sessionId: string,
     config: TurnConfiguration,
 ) {
+    return inTransaction(pool, "write", (client) =>
+        forkInTransaction(client, source, through, sessionId, config),
+    );
+}
+
+export async function forkInTransaction(
+    client: PoolClient,
+    source: string,
+    through: EntryId,
+    sessionId: string,
+    config: TurnConfiguration,
+) {
     if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(through + 1))
-        throw new Error("Invalid fork point");
-    if (!config.model?.provider?.trim() || !config.model.modelId?.trim()) throw new Error("A model choice is required");
-    return inTransaction(pool, "write", async (client) => {
-        await lockMemberships(client, [source]);
-        const db = new SessionQueries(client, source);
-        const parent = await db.get(`SELECT f.session_id FROM pma_platform.session_fencing f
-            JOIN pma_platform.sessions USING (session_id)
-            WHERE f.session_id=$1 AND pma_platform.available(sessions) AND f.retired_at IS NULL AND NOT f.epoch_reserved FOR UPDATE OF f`);
-        if (!parent) throw new Error("Unknown or recovering source Session");
-        if (await db.get("SELECT 1 WHERE pma_platform.edit_pending($1)")) throw new Error("History change pending");
-        const origin = await visibleAnswer(db, through);
-        const created = await client.query(
-            `INSERT INTO pma_platform.session_fencing(session_id)
-            VALUES ($1) ON CONFLICT DO NOTHING`,
-            [sessionId],
+        throw new HistoryConflict("Invalid fork point");
+    if (!config.model?.provider?.trim() || !config.model.modelId?.trim())
+        throw new HistoryConflict("A model choice is required");
+    await lockMemberships(client, [source]);
+    const db = new SessionQueries(client, source);
+    const parent = await db.get(`SELECT f.session_id FROM pma_platform.session_fencing f
+        JOIN pma_platform.sessions USING (session_id)
+        WHERE f.session_id=$1 AND pma_platform.available(sessions) AND f.retired_at IS NULL AND NOT f.epoch_reserved FOR UPDATE OF f`);
+    if (!parent) throw new HistoryConflict("Unknown or recovering source Session");
+    if (await db.get("SELECT 1 WHERE pma_platform.edit_pending($1)"))
+        throw new HistoryConflict("History change pending");
+    const origin = await visibleAnswer(db, through);
+    const created = await client.query(
+        `INSERT INTO pma_platform.session_fencing(session_id)
+        VALUES ($1) ON CONFLICT DO NOTHING`,
+        [sessionId],
+    );
+    if (!created.rowCount) {
+        const existing = await client.query(
+            `SELECT FROM pma_platform.history_links h
+            WHERE h.session_id=$1 AND source_session_id=$2 AND upper(spans)-1=$3
+            AND NOT EXISTS (SELECT FROM pma_platform.history_links
+                WHERE session_id=$1 AND source_session_id<>$1 AND upper(spans)-1>$3)
+            AND NOT EXISTS (SELECT FROM pma_platform.agent_links WHERE child_session_id=h.session_id)`,
+            [sessionId, origin, through],
         );
-        if (!created.rowCount) {
-            const existing = await client.query(
-                `SELECT FROM pma_platform.history_links h
-                WHERE h.session_id=$1 AND source_session_id=$2 AND upper(spans)-1=$3
-                AND NOT EXISTS (SELECT FROM pma_platform.history_links
-                    WHERE session_id=$1 AND source_session_id<>$1 AND upper(spans)-1>$3)
-                AND NOT EXISTS (SELECT FROM pma_platform.agent_links WHERE child_session_id=h.session_id)`,
-                [sessionId, origin, through],
-            );
-            if (!existing.rowCount) throw new Error("Fork target already exists");
-            return sessionId;
-        }
-        if (await db.get("SELECT id FROM pma_platform.turns WHERE session_id=$1 AND state<>'completed'"))
-            throw new Error("Fork requires an idle source Session");
-        const { model, thinkingLevel, instructions, workspace } = config;
-        await client.query("INSERT INTO pi_durable.sessions(session_id,next_id) VALUES ($1,$2)", [
-            sessionId,
-            through + 1,
-        ]);
-        await client.query("SELECT pma_platform.inherit_history($1,$2,$3)", [source, sessionId, through]);
-        await client.query(
-            `INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd)
-            SELECT $1,tenant_id,assigned_user_id,$2,coalesce($3,workspace_id),coalesce($4,cwd)
-            FROM pma_platform.sessions WHERE session_id=$5`,
-            [sessionId, { model, thinkingLevel, instructions }, workspace?.workspaceId, workspace?.cwd, source],
-        );
+        if (!existing.rowCount) throw new HistoryConflict("Fork target already exists");
         return sessionId;
-    });
+    }
+    if (await db.get("SELECT id FROM pma_platform.turns WHERE session_id=$1 AND state<>'completed'"))
+        throw new HistoryConflict("Fork requires an idle source Session");
+    const { model, thinkingLevel, instructions, workspace } = config;
+    await client.query("INSERT INTO pi_durable.sessions(session_id,next_id) VALUES ($1,$2)", [
+        sessionId,
+        through + 1,
+    ]);
+    await client.query("SELECT pma_platform.inherit_history($1,$2,$3)", [source, sessionId, through]);
+    await client.query(
+        `INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd)
+        SELECT $1,tenant_id,assigned_user_id,$2,coalesce($3,workspace_id),coalesce($4,cwd)
+        FROM pma_platform.sessions WHERE session_id=$5`,
+        [sessionId, { model, thinkingLevel, instructions }, workspace?.workspaceId, workspace?.cwd, source],
+    );
+    return sessionId;
 }
 
 // Every inherited ID is below the child's allocator. Task attribution belongs to the source Session.

@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
+import type { EntryId } from "@earendil-works/pi-durable";
+import { forkInTransaction, HistoryConflict } from "./branch-history.ts";
+import { editInTransaction } from "./history-edits.ts";
+import { PlatformMailbox } from "./platform-mailbox.ts";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
@@ -33,10 +37,10 @@ export async function createOrganization(pool: Pool, owner: string, label: strin
             "INSERT INTO pma_platform.tenants(name) VALUES ($1) RETURNING tenant_id",
             [name(label)],
         );
-        await db.query("INSERT INTO pma_platform.tenant_members(tenant_id,user_id,role) VALUES ($1,$2,'admin')", [
-            row.tenant_id,
-            uuid(owner),
-        ]);
+        await db.query(
+            "INSERT INTO pma_platform.tenant_members(tenant_id,user_id,role) VALUES ($1,$2,'admin')",
+            [row.tenant_id, uuid(owner)],
+        );
         return { tenantId: row.tenant_id };
     });
 }
@@ -84,7 +88,13 @@ async function ownSession(db: PoolClient, actor: Actor, sessionId: string) {
         throw new ControlError(409);
 }
 
-async function send(db: PoolClient, actor: Actor, sessionId: string, body: Body, initial: SessionDefaults | undefined) {
+async function send(
+    db: PoolClient,
+    actor: Actor,
+    sessionId: string,
+    body: Body,
+    initial: SessionDefaults | undefined,
+) {
     const { mode, content } = body;
     if ((mode !== "steer" && mode !== "followUp") || typeof content !== "string" || !content.trim())
         throw new ControlError(400);
@@ -123,11 +133,138 @@ async function send(db: PoolClient, actor: Actor, sessionId: string, body: Body,
         rows: [receipt],
     } = await db.query<{ id: string; opened: boolean }>(
         `
-        SELECT (a.mail).id,a.opened FROM pma_platform.accept_mail($1,'user',$2,$3,$4,$5,$6) a
+        SELECT (a.mail).id,a.opened,
+               CASE WHEN NOT a.opened AND (a.mail).id=$6 THEN pg_notify('pma_session_changed',$1::uuid::text) END
+        FROM pma_platform.accept_mail($1,'user',$2,$3,$4,$5,$6) a
     `,
         [sessionId, userId, key, mode, JSON.stringify(content), proposed],
     );
     return { sessionId, messageId: receipt.id, notify: receipt.id === proposed, opened: receipt.opened };
+}
+
+async function sessionList(db: PoolClient, actor: Actor) {
+    const { rows } = await db.query(
+        `
+        SELECT s.session_id AS "sessionId",s.workspace_id AS "workspaceId",s.cwd,s.auto_wake_paused AS paused,
+            t.id AS "turnId",t.state, a.name AS "agentName",a.parent_session_id AS "parentSessionId",
+            (SELECT CASE WHEN strpos(m.content,'\\u')>0 THEN m.content
+                         WHEN left(m.content,1)='"' THEN to_json(left(m.content::json #>> '{}',192))::text END
+                FROM pma_platform.user_or_agent_messages m WHERE m.session_id=s.session_id
+                AND m.source='user' AND m.content IS NOT NULL AND m.state<>'withdrawn'
+                ORDER BY m.created_at,m.id LIMIT 1) AS first_mail,
+            (SELECT m.created_at FROM pma_platform.user_or_agent_messages m WHERE m.session_id=s.session_id
+                AND m.source='user' AND m.content IS NOT NULL AND m.state<>'withdrawn'
+                ORDER BY m.created_at DESC,m.id DESC LIMIT 1) AS "lastActiveAt"
+        FROM pma_platform.sessions s
+        LEFT JOIN pma_platform.turns t ON t.session_id=s.session_id AND t.state IN ('queued','running','sleeping')
+        LEFT JOIN pma_platform.agent_links a ON a.child_session_id=s.session_id
+        WHERE s.tenant_id=$1 AND s.assigned_user_id=$2
+        ORDER BY "lastActiveAt" DESC NULLS LAST,s.session_id`,
+        [actor.tenantId, actor.userId],
+    );
+    return rows.map(({ first_mail, ...row }) => {
+        const first = first_mail && JSON.parse(first_mail);
+        const title =
+            row.agentName ||
+            (typeof first === "string" && first.slice(0, 192).replace(/\s+/g, " ").trim()) ||
+            "";
+        return { ...row, title: [...title].slice(0, 96).join("") };
+    });
+}
+
+async function editMail(
+    db: PoolClient,
+    mailbox: PlatformMailbox,
+    sessionId: string,
+    userId: string,
+    body: Body,
+) {
+    if (body.action === "returned") {
+        if (!Array.isArray(body.ids)) throw new ControlError(400);
+        const { rows } = await db.query(
+            `
+            SELECT content FROM pma_platform.user_or_agent_messages
+            WHERE session_id=$1 AND sender_id=$2 AND source='user' AND state='withdrawn'
+                AND id=ANY($3::uuid[]) AND content IS NOT NULL ORDER BY position`,
+            [sessionId, userId, body.ids.map(uuid)],
+        );
+        return { returned: rows.map((row) => JSON.parse(row.content)) };
+    }
+    const target = { sessionId },
+        id = uuid(body.messageId);
+    let status, content;
+    if (body.action === "withdraw") {
+        ({ status, content } = await mailbox.withdrawUser(target, userId, id, db));
+    } else if (body.action === "mode" && (body.mode === "steer" || body.mode === "followUp")) {
+        status = await mailbox.changeUserMode(target, userId, id, body.mode, db);
+    } else if (body.action === "move" && (body.position === "before" || body.position === "after")) {
+        status = await mailbox.moveUser(
+            target,
+            userId,
+            {
+                id,
+                relativeTo: uuid(body.relativeTo),
+                position: body.position,
+            },
+            db,
+        );
+    } else throw new ControlError(400);
+    if (status === "unavailable") throw new ControlError(404);
+    if (status === "not_pending") throw new ControlError(409);
+    await db.query("SELECT pg_notify('pma_session_changed',$1)", [sessionId]);
+    return { status, content };
+}
+
+async function historyAction(
+    db: PoolClient,
+    actor: Actor,
+    sessionId: string,
+    operation: "fork" | "prune",
+    body: Body,
+) {
+    const position = body.position;
+    if (typeof position !== "number" || !Number.isSafeInteger(position) || position < 1)
+        throw new ControlError(400);
+    const through = position as EntryId;
+    const owned = async (ids: string[]) => {
+        const result = await db.query<{ desired_agent: AgentSettings }>(
+            "SELECT desired_agent FROM pma_platform.sessions WHERE session_id=ANY($1) AND tenant_id=$2 AND assigned_user_id=$3",
+            [ids, actor.tenantId, actor.userId],
+        );
+        if (result.rowCount !== ids.length) throw new ControlError(404);
+        return result.rows[0].desired_agent;
+    };
+    try {
+        if (operation === "fork") {
+            await ownSession(db, actor, sessionId);
+            const agent = await owned([sessionId]);
+            const fork = await forkInTransaction(db, sessionId, through, uuid(body.sessionId), agent);
+            await owned([fork]);
+            return { sessionId: fork };
+        }
+        if (typeof body.revision !== "string" || !body.revision) throw new ControlError(400);
+        await owned([sessionId]);
+        const result = await editInTransaction(
+            db,
+            sessionId,
+            {
+                kind: "prune",
+                through,
+                requestId: uuid(body.requestKey),
+                version: body.revision,
+            },
+            async (ids) => {
+                await owned(ids);
+            },
+        );
+        if (result.state === "stale") throw new ControlError(409);
+        if (result.state === "pending")
+            await db.query("SELECT pg_notify('pma_session_changed',$1)", [sessionId]);
+        return result;
+    } catch (error) {
+        if (error instanceof HistoryConflict) throw new ControlError(409);
+        throw error;
+    }
 }
 
 export class TenantControl {
@@ -185,14 +322,19 @@ export class TenantControl {
                 } else throw new ControlError(404);
                 return { ok: true };
             }
-            if (resource === "workspaces" && method === "POST" && operation === "delete" && parts.length === 3) {
+            if (
+                resource === "workspaces" &&
+                method === "POST" &&
+                operation === "delete" &&
+                parts.length === 3
+            ) {
                 const result = await db.query(
                     `UPDATE pma_platform.workspaces SET deleted_at=coalesce(deleted_at,clock_timestamp())
                      WHERE tenant_id=$1 AND assigned_user_id=$2 AND workspace_id=$3 AND name<>'Default'`,
                     [tenantId, userId, uuid(target)],
                 );
                 if (!result.rowCount) throw new ControlError(404);
-                return { ok:true };
+                return { ok: true };
             }
             if (resource === "workspaces" && parts.length === 1) {
                 if (method === "GET")
@@ -213,23 +355,17 @@ export class TenantControl {
                     ).rows[0];
             }
             if (resource !== "sessions") throw new ControlError(404);
-            if (method === "GET" && parts.length === 1) {
-                return (
-                    await db.query(
-                        `SELECT s.session_id AS "sessionId",s.workspace_id AS "workspaceId",s.cwd,s.auto_wake_paused AS paused,
-                    t.id AS "turnId",t.state FROM pma_platform.sessions s LEFT JOIN pma_platform.turns t
-                    ON t.session_id=s.session_id AND t.state<>'completed' WHERE s.tenant_id=$1 AND s.assigned_user_id=$2
-                    ORDER BY s.session_id`,
-                        [tenantId, userId],
-                    )
-                ).rows;
-            }
+            if (method === "GET" && parts.length === 1) return sessionList(db, actor);
             if (method !== "POST") throw new ControlError(404);
             if (parts.length === 1) return send(db, actor, uuid(body.sessionId), body, this.defaults);
             if (parts.length !== 3) throw new ControlError(404);
             const sessionId = uuid(target);
             if (operation === "messages") return send(db, actor, sessionId, body, undefined);
+            if (operation === "fork" || operation === "prune")
+                return historyAction(db, actor, sessionId, operation, body);
             await ownSession(db, actor, sessionId);
+            if (operation === "mail")
+                return editMail(db, new PlatformMailbox(this.pool), sessionId, userId, body);
             if (operation === "workspace") {
                 const w = await workspace(db, actor, body);
                 await db.query("UPDATE pma_platform.sessions SET workspace_id=$2,cwd=$3 WHERE session_id=$1", [
@@ -237,17 +373,22 @@ export class TenantControl {
                     w.id,
                     w.cwd,
                 ]);
+                await db.query("SELECT pg_notify('pma_session_changed',$1)", [sessionId]);
                 return { workspaceId: w.id, cwd: w.cwd };
             }
             if (operation === "stop" || operation === "continue") {
                 const fn = operation === "stop" ? "request_turn_stop" : "continue_after_stop";
-                return (await db.query(`SELECT pma_platform.${fn}($1,$2) AS status`, [sessionId, uuid(body.turnId)]))
-                    .rows[0];
+                return (
+                    await db.query(`SELECT pma_platform.${fn}($1,$2) AS status`, [sessionId, uuid(body.turnId)])
+                ).rows[0];
             }
             throw new ControlError(404);
         });
+        if (parts[2] === "mail" && body.action === "mode" && response.status === "updated")
+            this.wake?.markDirty({ sessionId: parts[1] });
         if (response.notify !== undefined) {
-            if (response.notify) this.wake?.markDirty(response.opened ? undefined : { sessionId: response.sessionId });
+            if (response.notify)
+                this.wake?.markDirty(response.opened ? undefined : { sessionId: response.sessionId });
             return { sessionId: response.sessionId, messageId: response.messageId };
         }
         return response;

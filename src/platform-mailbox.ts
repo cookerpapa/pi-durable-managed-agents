@@ -127,6 +127,7 @@ export class PlatformMailbox {
         target: MailTarget,
         userId: string,
         input: { id: string; relativeTo: string; position: "before" | "after" },
+        db?: PoolClient,
     ): Promise<EditResult> {
         if (input.position !== "before" && input.position !== "after") throw new Error("Invalid move position");
         return this.write(target, async (client) => {
@@ -154,10 +155,10 @@ export class PlatformMailbox {
                 WHERE m.session_id=$1 AND m.id=v.id AND m.position<>v.position
             `, [target.sessionId, ids, rows.map((row) => row.position)]);
             return "updated";
-        });
+        }, undefined, db);
     }
 
-    async changeUserMode(target: MailTarget, userId: string, id: string, mode: UserMailMode): Promise<EditResult> {
+    async changeUserMode(target: MailTarget, userId: string, id: string, mode: UserMailMode, db?: PoolClient): Promise<EditResult> {
         checkMode(mode);
         const changed = await this.write<EditResult>(target, async (client) => {
             const current = await this.findUser(client, target, userId, id);
@@ -166,12 +167,12 @@ export class PlatformMailbox {
             if (current.mode === mode) return "unchanged";
             await client.query("UPDATE pma_platform.user_or_agent_messages SET mode=$2 WHERE id=$1", [id, mode]);
             return "updated";
-        });
-        if (changed === "updated") this.wake?.markDirty(target);
+        }, undefined, db);
+        if (!db && changed === "updated") this.wake?.markDirty(target);
         return changed;
     }
 
-    withdrawUser(target: MailTarget, userId: string, id: string) {
+    withdrawUser(target: MailTarget, userId: string, id: string, db?: PoolClient) {
         return this.write(target, async (client) => {
             const current = await this.findUser(client, target, userId, id);
             if (!current) return { status: "unavailable" as const };
@@ -186,7 +187,7 @@ export class PlatformMailbox {
                 `, [target.sessionId]);
             }
             return { status: "withdrawn" as const, content: message(current).content };
-        });
+        }, undefined, db);
     }
 
     async pendingWork(ids: readonly string[]) {
@@ -258,8 +259,10 @@ export class PlatformMailbox {
 
     private write<T>(
         target: MailTarget, change: (client: PoolClient) => Promise<T>, worker?: { lease?: SessionLease },
+        locked?: PoolClient,
     ): Promise<T> {
         requireRoot(target);
+        if (locked) return change(locked);
         return inTransaction(this.pool, "write", async (client) => {
             if (worker) await assertSessionWrite(client, target.sessionId, worker.lease);
             else await lockSessionFencing(client, target.sessionId);

@@ -19,7 +19,7 @@ The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/doc
 | `PMA_API_HOST`, `PMA_API_PORT` | HTTP listener, default `127.0.0.1:8320`. Terminate TLS at the trusted ingress |
 | `PMA_ALLOW_REGISTRATION` | Only the exact value `true` opens self-registration. Defaults to closed |
 
-Run `node src/main.ts accounts`. The service exposes JSON. Each POST requires a matching Origin and Content-Type application/json. Use the same origin for the client and API. The authentication rate limiter uses the direct peer address. Configure per-client protection at the ingress if a reverse proxy shares one peer address.
+Run `npm ci` and `npm run build` to build the browser client, then run `node src/main.ts accounts`. The container image includes the built client. Open `PMA_PUBLIC_ORIGIN` at the root path. The accounts role serves the React application and the JSON API. Each POST requires a matching Origin and Content-Type application/json. Use the same origin for the client and API. The authentication rate limiter uses the direct peer address. Configure per-client protection at the ingress if a reverse proxy shares one peer address.
 
 Operators can run `node src/main.ts create-user` with a single JSON object on standard input containing `username` and `password`, even when public registration is closed. Pipe it from a protected secret source. The command returns a user ID and username. Provisioning a user grants no system privileges. To create an organization, run `node src/main.ts create-organization` with `ownerId` and `name` on standard input. The named existing user becomes the first administrator.
 
@@ -39,11 +39,14 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | POST `/members/{userId}/add`, `/disable`, `/enable` | Enterprise admin only. Add an existing user or change their membership. Send an empty JSON object |
 | GET or POST `/workspaces` | List private workspaces or create one with a name |
 | POST `/workspaces/{id}/delete` | Retire an owned non-default workspace. Send an empty JSON object. Physical cleanup follows asynchronously |
-| GET `/sessions` | List assigned Sessions and their active Turns |
+| GET `/sessions` | List assigned Sessions with their active work, title, parent and agent name. Ordered by newest retained user mail, then Session ID |
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId and cwd |
 | POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content |
 | GET `/sessions/{id}/messages` | Confirmed transcript and pending user mail. Pass `before` from the previous response for an older page |
 | GET `/sessions/{id}/events` | Authenticated server-sent events for session state and read receipts. Repeat `pending` for unresolved message UUIDs |
+| POST `/sessions/{id}/mail` | Modify the signed-in user's pending mail or recover withdrawn inputs as described below |
+| POST `/sessions/{id}/fork` | Choose a confirmed answer by `position` in an idle Session. Supply a fresh `sessionId` for the new independent Session |
+| POST `/sessions/{id}/prune` | Keep through the selected answer. Send `position`, the displayed snapshot's `revision` and a fresh UUID `requestKey` |
 | POST `/sessions/{id}/workspace` | Select workspaceId and cwd while idle. Omitting them selects Default and /workspace |
 | POST `/sessions/{id}/stop` or `/sessions/{id}/continue` | Supply the original turnId |
 
@@ -52,6 +55,16 @@ First delivery commits the Session, ownership, inbox entry and queued Turn toget
 Disabling a membership pauses that member's Sessions in this tenant and requests Stop on unfinished Turns. Cleanup and the projection of native facts can finish. Re-enabling restores access and preserves the pause until an explicit input or resume. Worker admission checks the live assignment and Turn at each managed model request. Tool admission checks the frozen workspace and membership in the existing transaction. Previously admitted remote effects may still complete.
 
 The existing low-level library APIs remain trusted host interfaces. Their callers must authorize access. Embedded Sessions with no account binding remain isolated from the account API. Drain active writers, reserved fences and pending history edits before the matched upgrade. Migration preserves existing workspace choices, leaves previously unassigned Sessions unassigned and never infers ownership from old mail.
+
+### Browser client
+
+Only the open Session holds a live stream. The hash selects the space and Session. Each unsent draft stays in the current tab's memory within that space. Switching spaces, signing out or refreshing drops these drafts. The sidebar title comes from the child agent's name or the first retained user letter. The latest such letter supplies `lastActiveAt`. Withdrawn and trimmed content cannot populate the sidebar. A single partial mailbox index supports both lookups.
+
+Choose a workspace and working directory before first send, or when idle. Enter sends the selected mode (initially steer), Alt+Enter sends a follow-up, and Shift+Enter inserts a line break. On touch devices use the send button. With active work and an empty composer the button stops the displayed work. The server can subsequently offer continuation of an interrupted run or processing held mail. Children keep working independently.
+
+The transcript renders visible Markdown and groups each tool result with its original call. The client excludes raw HTML and remote images. Scroll up for earlier pages. Up to twenty edge buttons follow the loaded user messages. Selecting an answer can fork a new independent Session or, after confirmation, remove subsequent history and retire descendants created in that suffix. Both operations check the requesting member's access. Pruning requires the affected Sessions to be idle. A pending receipt waits for the existing history fence path. The updated snapshot supplies the new visible range. A conflicting revision returns HTTP 409.
+
+For `/mail`, send `messageId` and `action` of `withdraw`, `mode` (with `mode`) or `move` (with `relativeTo` and `position` of `before` or `after`). An already reserved letter cannot be edited. After Stop settles, `action` of `returned` with an `ids` array returns only the user's withdrawn texts in mailbox order. The browser can put them back in the composer.
 
 ### Session events
 
@@ -70,7 +83,9 @@ On disconnect, close the old EventSource and open a new one with the current unr
 
 For the open conversation use `GET /v1/tenants/{tenantId}/sessions/{sessionId}/events?live=1`. This adds two SSE events to the same authorized stream. The opening state and any requested receipts can arrive first.
 
-- `session.snapshot` replaces the current page and preview. `entries`, `before` and `pending` come from a consistent PostgreSQL snapshot. `preview` holds newer Worker entries and `draft` holds the current answer text or null. Pending user mail already represented in the preview appears only once. A preview alone leaves delivery status unchanged.
+With `live=1`, `session.state` also includes `control`, either null or a pair of `action` and `target`. Pass that exact target as `turnId` to Stop for action `stop` or Continue for actions `continue` and `mail`. The target is scoped to the displayed work. Transcript positions and pagination are independent of it.
+
+- `session.snapshot` replaces the current page and preview. `entries`, `before` and `pending` come from a consistent PostgreSQL snapshot. `preview` holds newer Worker entries and `draft` holds the current answer text or null. The opaque `revision` identifies this view for history edits and can be null during a handoff or edit. Pending letters include an `editable` flag. Pending user mail already represented in the preview appears only once. A preview alone leaves delivery status unchanged.
 - `session.update` carries provisional `entries` and an optional `draft` operation. Apply both in one render. `append` extends the draft by `text`, `replace` sets it to `text` and `clear` removes it. An interrupted answer can replace a partial with outcome `interrupted`. Use the next snapshot to reconcile provisional positions with confirmed history.
 
 Use `position` within the requested Session for ordering and replacement. Match pending inputs by `messageId`. Entries can be `input`, `assistant`, `toolResult`, `compaction` or `reset`. Assistant parts contain visible text and complete tool calls. Associate a result by `callId` with the nearest unmatched call in contiguous history. A page starting with results can load earlier pages until it finds their calls. System prompts, hidden reasoning, provider metadata and tool transport details are omitted. Image blocks currently render as placeholders.
@@ -344,6 +359,8 @@ npm ci
 npm run typecheck
 PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db npm test
 ```
+
+Run `npm run test:web` with `PMA_TEST_DATABASE_URL` and Chromium (`PMA_CHROMIUM` defaults to `/usr/bin/chromium`). This builds the client and exercises a real browser with a disposable database, the scheduler, a Worker and a deterministic model. Set `PMA_TEST_KAFKA_BROKERS` for the three-replica projection path and `PMA_TEST_BOXLITE_IMAGE` for the optional [Guest](docs/sandboxes.md) round trip.
 
 Use a disposable database for testing. The suite creates the `pi_durable`, `pma_platform` and `pma_auth` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, per-run agent settings, shared Turn workspaces, lease races and takeover with separate Worker processes.
 

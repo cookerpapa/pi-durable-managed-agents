@@ -168,6 +168,9 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             await install("turn-stop");
         }
         await install("history-edits");
+        await client.query(`CREATE INDEX IF NOT EXISTS user_mail_activity
+            ON pma_platform.user_or_agent_messages(session_id, created_at, id)
+            WHERE source='user' AND content IS NOT NULL AND state<>'withdrawn'`);
         if (!schema.tenants || schema.legacy_sandbox_type) await install("workspace-choice");
         if (!schema.operations) {
             if (schema.parking) await client.query(`

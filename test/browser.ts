@@ -1,0 +1,379 @@
+import assert from "node:assert/strict";
+import { randomUUID as uuid } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type AddressInfo } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium, type Page } from "playwright-core";
+import { Pool } from "pg";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+    fauxAssistantMessage as answer,
+    fauxToolCall as tool,
+    fauxProvider,
+} from "@earendil-works/pi-ai/providers/faux";
+import { createAccountServer } from "../src/account-api.ts";
+import { startWakeScheduler, startSessionWorker, migratePostgres } from "../src/index.ts";
+import { startFencePublisher } from "../src/fence-publisher.ts";
+import { connectKafkaWriter } from "../src/kafka-writer.ts";
+import { runKafkaProjector } from "../src/kafka-projector.ts";
+
+import { boxliteProvider } from "../src/boxlite.ts";
+import { WorkspaceStorage } from "../src/workspace-storage.ts";
+import { sandboxTools } from "../src/sandbox-tools.ts";
+import { sandboxClient, startSandboxService } from "../src/sandbox-service.ts";
+
+const base = process.env.PMA_TEST_DATABASE_URL;
+if (!base) throw Error("Set PMA_TEST_DATABASE_URL to a disposable database");
+const admin = new Pool({ connectionString: base });
+const db = "browser_" + uuid().replaceAll("-", "");
+await admin.query("CREATE DATABASE " + db);
+const url = new URL(base);
+url.pathname = "/" + db;
+const databaseUrl = url.href;
+const pool = new Pool({ connectionString: databaseUrl });
+const brokers = process.env.PMA_TEST_KAFKA_BROKERS;
+const topic = "browser-" + uuid();
+const errors: unknown[] = [];
+const onError = (e: unknown) => {
+    errors.push(e);
+    console.error(e);
+};
+const stop = new AbortController();
+const cleanup: (() => Promise<unknown>)[] = [];
+let page: Page | undefined;
+const screenshots = process.env.PMA_SCREENSHOTS;
+async function shot(name: string) {
+    if (screenshots) await page!.screenshot({ path: screenshots + "/" + name + ".png" });
+}
+try {
+    await migratePostgres(pool);
+    const secret = uuid(),
+        liveSecret = uuid();
+    if (brokers) {
+        const { KafkaJS } = await import("@confluentinc/kafka-javascript");
+        const client = new KafkaJS.Kafka({ kafkaJS: { brokers: brokers.split(",") } }).admin();
+        await client.connect();
+        await client.createTopics({
+            topics: [
+                {
+                    topic,
+                    numPartitions: 3,
+                    replicationFactor: 3,
+                    configEntries: [
+                        { name: "min.insync.replicas", value: "2" },
+                        { name: "retention.ms", value: "-1" },
+                    ],
+                },
+            ],
+        });
+        cleanup.push(async () => {
+            await client.deleteTopics({ topics: [topic] });
+            await client.disconnect();
+        });
+        const projector = runKafkaProjector({ pool, topic, brokers, signal: stop.signal, onError });
+        cleanup.push(() => {
+            stop.abort();
+            return projector;
+        });
+        const writer = await connectKafkaWriter(brokers, topic);
+        const fences = startFencePublisher({ pool, kafka: writer, refreshMs: 100, onError });
+        cleanup.push(async () => {
+            await fences.close();
+            await writer.disconnect();
+        });
+    }
+    const scheduler = await startWakeScheduler({
+        databaseUrl,
+        secret,
+        liveSecret,
+        kafkaTopic: brokers ? topic : undefined,
+    });
+    cleanup.push(() => scheduler.close());
+    const schedulerUrl = "ws://127.0.0.1:" + scheduler.port + "/worker";
+    const model = { provider: "web-test", modelId: "faux-1" };
+    const reserve = createServer().listen(0, "127.0.0.1");
+    await once(reserve, "listening");
+    const port = (reserve.address() as AddressInfo).port;
+    const origin = "http://127.0.0.1:" + port;
+    const api = createAccountServer({
+        pool,
+        origin,
+        allowRegistration: true,
+        secret: uuid(),
+        defaults: { agent: { model } },
+        live: { secret: liveSecret, schedulerUrl },
+    });
+    await new Promise((resolve) => reserve.close(resolve));
+    api.server.listen(port, "127.0.0.1");
+    await once(api.server, "listening");
+    cleanup.push(() => api.close());
+    const browser = await chromium.launch({ executablePath: process.env.PMA_CHROMIUM || "/usr/bin/chromium" });
+    cleanup.push(() => browser.close());
+    page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+    const p = page;
+    p.setDefaultTimeout(10000);
+    p.on("pageerror", onError);
+    const button = (name: string) => p.getByRole("button", { name, exact: true });
+    const input = p.getByRole("textbox", { name: "消息", exact: true });
+    const send = async (text: string, key = "Enter") => {
+        await input.fill(text);
+        await input.press(key);
+    };
+    const visible = (selector: string) => p.locator(selector).first().waitFor({ state: "visible" });
+    await p.goto(origin);
+    await button("创建账号").click();
+    await p.locator("input[name=username]").fill("rayn_test");
+    await p.locator("input[name=password]").fill(uuid());
+    await button("注册并登录").click();
+    await p.getByTitle("选择工作区").click();
+    await p.locator("dialog select").selectOption("");
+    await p.getByLabel("工作区名称").fill("pi-durable");
+    await button("保存").click();
+    await p.locator("header .location").filter({ hasText: "pi-durable" }).waitFor();
+    await send("待撤回的第一封");
+    await visible(".queueText");
+    await send("第二封", "Alt+Enter");
+    await p.locator(".queued").nth(1).waitFor();
+    await p.locator(".queued").nth(1).getByTitle("上移").click();
+    await p.locator(".queued").first().filter({ hasText: "第二封" }).waitFor();
+    await p.locator(".queued").first().getByTitle("撤回到输入框").click();
+    await p.waitForFunction(() => document.querySelector("textarea")?.value === "第二封");
+    await input.fill("");
+    await button("停止").click();
+    await p.waitForFunction(() => document.querySelector("textarea")?.value === "待撤回的第一封");
+    await p.locator(".new").click();
+    await visible(".welcome");
+    console.log("Browser login, workspace, queued mail and Stop passed");
+
+    const models = createModels();
+    const faux = fauxProvider({
+        provider: model.provider,
+        api: "web-faux",
+        tokensPerSecond: 30,
+        tokenSize: { min: 2, max: 2 },
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses([
+        answer(
+            "已经查明原因。**正式回答**和流式草稿应在一次渲染里完成替换。\n\n`session.snapshot` 会补齐断开期间的消息。\n\n" +
+                "我会用三种情况验证。\n\n- 回答生成期间刷新页面\n- 正式消息先于草稿清除事件到达\n- 断线后重新订阅并收到相同的已读回执",
+        ),
+        answer("下一项是测试停止时保留半句。".repeat(70)),
+        answer("已经接着完成了检查。"),
+    ]);
+    const kafka = brokers ? await connectKafkaWriter(brokers, topic) : undefined;
+    if (kafka) cleanup.push(() => kafka.disconnect());
+    const image = process.env.PMA_TEST_BOXLITE_IMAGE;
+    async function sandbox(image: string) {
+        const root = await mkdtemp(join(tmpdir(), "web-guest-"));
+        const key = uuid();
+        const storage = new WorkspaceStorage({ poolId: uuid(), root });
+        await storage.initialize();
+        const provider = await boxliteProvider({ home: join(root, "runtime"), image, cpus: 1, memoryMib: 512 });
+        const service = await startSandboxService({
+            pool,
+            secret: key,
+            backend: "browser",
+            storage,
+            provider,
+            onError,
+        });
+        cleanup.push(async () => {
+            try {
+                await pool.query(
+                    "UPDATE pma_platform.sandbox_turn_uses SET release_at=now()-interval '1 second' WHERE release_at IS NOT NULL",
+                );
+                await service.manager.sweep();
+            } finally {
+                await service.close();
+            }
+            assert.equal((await pool.query("SELECT FROM pma_platform.workspace_allocations")).rowCount, 0);
+            await rm(root, { recursive: true });
+        });
+        return sandboxClient("http://127.0.0.1:" + service.port, key);
+    }
+    const transport = image ? await sandbox(image) : undefined;
+    const worker = startSessionWorker({
+        pool,
+        models,
+        secret,
+        schedulerUrl,
+        live: { secret: liveSecret },
+        kafka,
+        sessionExtensions: transport ? (jobs) => [sandboxTools(jobs, transport)] : undefined,
+        agent: { model },
+        maxSessions: 2,
+        leaseMs: 30000,
+        onError,
+    });
+    cleanup.push(() => worker.stop(1500));
+    await send("修复重连后的重复消息");
+    await visible(".writing");
+    await pool.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name='pma-session-events'",
+    );
+    await visible(".ans strong");
+    await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+    assert.equal(await p.locator(".receipt").innerText(), "已读");
+    assert.equal(await p.locator(".ans strong").count(), 1);
+    assert.equal(await p.locator(".writing").count(), 0);
+    const original = p.url();
+    await send("那停止时呢？");
+    await visible(".writing");
+    await button("停止").click();
+    await button("继续运行").waitFor();
+    await p.reload();
+    await button("继续运行").click();
+    await p.getByText("已经接着完成了检查。", { exact: true }).waitFor();
+    await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+    await shot("chat");
+    await button("新建分支").first().click();
+    await p.waitForURL((next) => next.href !== original);
+    await visible(".ans strong");
+    assert.equal(await p.getByText("已经接着完成了检查。", { exact: true }).count(), 0);
+    await p.goto(original);
+    await button("删除后继").first().click();
+    await button("确认删除").click();
+    await p.getByText("已经接着完成了检查。", { exact: true }).waitFor({ state: "detached" });
+    assert.equal(await p.locator(".ans strong").count(), 1);
+    console.log("Browser drafts, reconnect, receipts, interrupted run, resume, fork and trim passed");
+
+    if (transport) {
+        faux.setResponses([
+            answer(tool("bash", { command: "pwd" }), { stopReason: "toolUse" }),
+            answer("当前工作目录是 `/workspace`。"),
+        ]);
+        await send("查看当前工作目录");
+        await p.locator(".work button").filter({ hasText: "已完成" }).click();
+        await p.locator(".output pre").last().filter({ hasText: "/workspace" }).waitFor();
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        await p.reload();
+        await p.locator(".work button").click();
+        await p.locator(".output pre").last().filter({ hasText: "/workspace" }).waitFor();
+        await p.locator(".output pre").last().scrollIntoViewIfNeeded();
+        await p.locator(".scroller").evaluate((el) => (el.scrollTop = el.scrollHeight));
+        await p.waitForFunction(
+            () =>
+                document.querySelector(".output pre:last-child")!.getBoundingClientRect().bottom <
+                document.querySelector(".bottom")!.getBoundingClientRect().top,
+        );
+        await shot("tool");
+        console.log("BoxLite guest result remained on its call after refresh");
+    }
+    const retained = (await pool.query("SELECT session_id FROM pma_platform.sessions WHERE auto_wake_paused"))
+        .rows[0].session_id;
+    const entries: object[] = Array.from({ length: 134 }, (_, i) =>
+        i % 2
+            ? {
+                  id: i + 5,
+                  conversationId: 1,
+                  kind: "pi.assistant",
+                  model: [answer("第 " + (i + 1) / 2 + " 次检查已完成。")],
+              }
+            : {
+                  id: i + 5,
+                  conversationId: 1,
+                  kind: "pi.user",
+                  model: [{ role: "user", content: "第 " + (i / 2 + 1) + " 次检查" }],
+              },
+    );
+    const read = tool("read", { path: "/workspace/src/live-session.ts" });
+    entries.splice(131, 1, {
+        id: 136,
+        conversationId: 1,
+        kind: "pi.assistant",
+        model: [answer(read, { stopReason: "toolUse" })],
+    });
+    entries.splice(132, 0, {
+        id: 137,
+        conversationId: 1,
+        kind: "pi.tool-result",
+        model: [
+            {
+                role: "toolResult",
+                toolName: "read",
+                toolCallId: read.id,
+                content: [{ type: "text", text: "completed reading file" }],
+                isError: false,
+            },
+        ],
+    });
+    Object.assign(entries[133], { id: 138 });
+    Object.assign(entries[134], { id: 139 });
+    await pool.query("INSERT INTO pi_durable.sessions(session_id,next_id,next_seq) VALUES($1,140,2)", [
+        retained,
+    ]);
+    await pool.query(
+        `INSERT INTO pi_durable.entries(session_id,id,conversation_id,commit_seq,record)
+        SELECT $1,(v->>'id')::bigint,1,1,v::text FROM jsonb_array_elements($2) v`,
+        [retained, JSON.stringify(entries)],
+    );
+    await p.goto(original.slice(0, original.lastIndexOf("/") + 1) + retained);
+    await button("第 67 次检查").waitFor();
+    assert.equal(await p.locator("#ticks button").count(), 20);
+    await visible(".human:text-is('第 67 次检查')");
+    await p.locator(".work button").click();
+    await p.getByText("completed reading file").waitFor();
+    await p.locator(".work button").click();
+    await button("第 53 次检查").click();
+    await p.locator(".human").filter({ hasText: "第 53 次检查" }).waitFor();
+    await visible("#jump");
+    await p.waitForFunction(() => {
+        const item = Array.from(document.querySelectorAll(".human")).find(
+            (el) => el.textContent === "第 53 次检查",
+        );
+        return item && item.getBoundingClientRect().y >= 55 && item.getBoundingClientRect().y < 200;
+    });
+    for (const marker of ["第 44 次检查", "第 19 次检查", "第 1 次检查"]) {
+        const wait =
+            marker === "第 1 次检查"
+                ? undefined
+                : p.waitForResponse((r) => r.url().includes("messages?before="));
+        await p.locator(".scroller").evaluate((el) => (el.scrollTop = 0));
+        await wait;
+        if (wait) await p.waitForFunction(() => (document.querySelector(".scroller")?.scrollTop ?? 0) > 0);
+        await p.waitForFunction((text) => {
+            const item = Array.from(document.querySelectorAll(".human")).find((el) => el.textContent === text);
+            return item && item.getBoundingClientRect().y >= 55 && item.getBoundingClientRect().y < 275;
+        }, marker);
+    }
+    await button("回到最新").click();
+    await visible(".human:text-is('第 67 次检查')");
+    await shot("long");
+    await p.setViewportSize({ width: 390, height: 844 });
+    await p.locator("#open").click();
+    await visible(".sess.active");
+    await p.locator("#shade").click({ position: { x: 385, y: 120 } });
+    await visible(".human:text-is('第 67 次检查')");
+    await shot("mobile");
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await p.locator("#open").click();
+    await p.getByTitle("退出登录").click();
+    await button("登录").waitFor();
+    assert.deepEqual(errors, []);
+    console.log("Browser virtual history, navigation, mobile and logout passed");
+} catch (err) {
+    if (page) {
+        await shot("failure");
+        console.error((await page.locator("body").innerText()).slice(-560));
+    }
+    throw err;
+} finally {
+    const failures = [];
+    for (const close of cleanup.reverse()) {
+        try {
+            await close();
+        } catch (error) {
+            failures.push(error);
+        }
+    }
+    await pool.end();
+    try {
+        if (failures.length) throw new AggregateError(failures, "Check test resources before removing " + db);
+        await admin.query("DROP DATABASE " + db);
+    } finally {
+        await admin.end();
+    }
+}

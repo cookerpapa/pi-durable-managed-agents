@@ -1,0 +1,533 @@
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+    ArrowDown,
+    ArrowUp,
+    ChevronDown,
+    CornerRightUp,
+    Folder,
+    ListEnd,
+    PanelLeftOpen,
+    Play,
+    Plus,
+    RotateCcw,
+    Square,
+    X,
+} from "lucide-react";
+import type { Mail, Mode, Session, Workspace } from "./model.ts";
+import { api, explain, Refusal, useFeed } from "./feed.ts";
+import { Logo, Thread } from "./Thread.tsx";
+
+type Settings = { workspaceId: string; cwd: string };
+type Attempt = Settings & { sessionId: string; requestKey: string; content: string; mode: Mode };
+export type Draft = { text: string; mode: Mode; retry?: Attempt; workspace?: Settings };
+type Props = {
+    base: string;
+    session?: Session;
+    title: string;
+    workspaces: Workspace[];
+    drafts: Map<string, Draft>;
+    reload: () => Promise<void>;
+    open: (id: string) => void;
+    sidebar: () => void;
+    unavailable: () => void;
+};
+
+function Dialog({ children, close, title }: { children: ReactNode; close: () => void; title: string }) {
+    const ref = useRef<HTMLDialogElement>(null);
+    useEffect(() => {
+        const el = ref.current!;
+        el.showModal();
+        return () => el.close();
+    }, []);
+    return (
+        <dialog aria-label={title} ref={ref} onCancel={close}>
+            <div className="row">
+                <h2>{title}</h2>
+                <span className="fill" />
+                <button title="关闭" onClick={close}>
+                    <X />
+                </button>
+            </div>
+            {children}
+        </dialog>
+    );
+}
+
+function ChooseWorkspace({
+    base,
+    workspaces,
+    current,
+    save,
+    close,
+}: {
+    base: string;
+    workspaces: Workspace[];
+    current: Settings;
+    save: (choice: Settings) => Promise<void>;
+    close: () => void;
+}) {
+    const [id, select] = useState(
+        workspaces.some((w) => w.workspaceId === current.workspaceId) ? current.workspaceId : "",
+    );
+    const [error, fail] = useState("");
+    const [busy, wait] = useState(false);
+    return (
+        <Dialog title="工作区" close={close}>
+            <form
+                onSubmit={async (e) => {
+                    e.preventDefault();
+                    const values = new FormData(e.currentTarget);
+                    wait(true);
+                    try {
+                        const workspaceId =
+                            id ||
+                            (await api<Workspace>(base + "workspaces", { name: values.get("name") }))
+                                .workspaceId;
+                        select(workspaceId);
+                        await save({ workspaceId, cwd: String(values.get("cwd")) });
+                        close();
+                    } catch (e) {
+                        fail(explain(e));
+                    } finally {
+                        wait(false);
+                    }
+                }}
+            >
+                <label>
+                    工作区
+                    <select value={id} onChange={(e) => select(e.target.value)}>
+                        {workspaces.map((w) => (
+                            <option key={w.workspaceId} value={w.workspaceId}>
+                                {w.name}
+                            </option>
+                        ))}
+                        <option value="">＋ 新建工作区</option>
+                    </select>
+                </label>
+                {!id && (
+                    <label>
+                        工作区名称
+                        <input name="name" required maxLength={128} placeholder="例如 frontend" />
+                    </label>
+                )}
+                <label>
+                    工作目录
+                    <input
+                        key={id}
+                        name="cwd"
+                        defaultValue={id === current.workspaceId ? current.cwd : "/workspace"}
+                        required
+                        pattern="/workspace(/.*)?"
+                        title="请选择 /workspace 或其子目录"
+                    />
+                </label>
+                <p className="tiny">同一工作区的会话共享文件。工作目录决定命令的起始位置，请填写已有目录。</p>
+                {error && (
+                    <div role="alert" className="error">
+                        {error}
+                    </div>
+                )}
+                <button className="primary" disabled={busy}>
+                    保存
+                </button>
+            </form>
+        </Dialog>
+    );
+}
+
+type EditMail = (mail: Mail, change: object) => void;
+function Queue({
+    items,
+    read,
+    edit,
+    disabled,
+}: {
+    items: Mail[];
+    read: Set<string>;
+    edit: EditMail;
+    disabled: boolean;
+}) {
+    return (
+        <div className="queue">
+            {items.map((m, i) => {
+                const move = (j: number) =>
+                    edit(m, {
+                        action: "move",
+                        relativeTo: items[j].messageId,
+                        position: i > j ? "before" : "after",
+                    });
+                return (
+                    <div key={m.messageId} className="row queued">
+                        <span className="queueText" title={m.text}>
+                            {m.text}
+                        </span>
+                        {read.has(m.messageId) ? (
+                            <span className="tiny">已读</span>
+                        ) : (
+                            <>
+                                <span className="tiny">已送达</span>
+                                <button
+                                    disabled={disabled || !m.editable}
+                                    title="切换投递方式"
+                                    onClick={() =>
+                                        edit(m, {
+                                            action: "mode",
+                                            mode: m.mode === "steer" ? "followUp" : "steer",
+                                        })
+                                    }
+                                >
+                                    {m.mode === "steer" ? "即时引导" : "排队跟进"}
+                                </button>
+                                {items.length > 1 && (
+                                    <>
+                                        <button
+                                            disabled={disabled || !m.editable || !items[i - 1]?.editable}
+                                            title="上移"
+                                            onClick={() => move(i - 1)}
+                                        >
+                                            <ArrowUp />
+                                        </button>
+                                        <button
+                                            disabled={disabled || !m.editable || !items[i + 1]?.editable}
+                                            title="下移"
+                                            onClick={() => move(i + 1)}
+                                        >
+                                            <ArrowDown />
+                                        </button>
+                                    </>
+                                )}
+                                <button
+                                    disabled={disabled || !m.editable}
+                                    title="撤回到输入框"
+                                    onClick={() => edit(m, { action: "withdraw" })}
+                                >
+                                    <RotateCcw />
+                                </button>
+                            </>
+                        )}
+                    </div>
+                );
+            })}
+        </div>
+    );
+}
+
+export function Chat({ session, base, title, workspaces, drafts, reload, open, sidebar, unavailable }: Props) {
+    const id = session?.sessionId ?? "";
+    const path = id ? base + "sessions/" + id : null;
+    const live = useFeed(path, unavailable);
+    const { status, feed, offline } = live;
+    const [draft, setDraft] = useState<Draft>(() => drafts.get(id) ?? { text: "", mode: "steer" });
+    const [error, fail] = useState("");
+    const [busy, wait] = useState(false);
+    const [workspace, choose] = useState(false);
+    const [prune, confirm] = useState<{ position: number; revision: string }>();
+    const [stopped, remember] = useState<string[]>([]);
+    const input = useRef<HTMLTextAreaElement>(null);
+    const mounted = useRef(true);
+    const previous = useRef(status?.state);
+    const { workspaceId, cwd } = session ??
+        draft.workspace ?? { workspaceId: workspaces[0]?.workspaceId, cwd: "/workspace" };
+    const name = workspaces.find((w) => w.workspaceId === workspaceId)?.name;
+    const state = status?.state;
+    const active = !!state && state !== "idle";
+    const control = status?.control;
+    const stop = control?.action === "stop" && !draft.text;
+    const frozen = busy || offline || !!status?.stopRequested || (!!id && (!status || !feed || !feed.revision));
+    const mode = draft.mode;
+    const restore = (text: string) => {
+        setDraft((old) => ({ ...old, text: [text, old.text].filter(Boolean).join("\n\n"), retry: undefined }));
+        input.current?.focus();
+    };
+    useEffect(() => {
+        mounted.current = true;
+        return () => {
+            mounted.current = false;
+        };
+    }, []);
+    useEffect(() => {
+        document.title = title + " · Pi Managed Agents";
+    }, [title]);
+    useEffect(() => {
+        if (state === "idle" && previous.current && previous.current !== "idle") void reload();
+        previous.current = state;
+    }, [state, reload]);
+    const syncing = useRef(false);
+    useEffect(() => {
+        if (syncing.current && feed?.revision) void reload();
+        syncing.current = feed?.revision === null;
+    }, [feed?.revision, reload]);
+    useLayoutEffect(() => {
+        drafts.set(id, draft);
+        const box = input.current!;
+        box.style.height = "auto";
+        box.style.height = box.scrollHeight + "px";
+    }, [draft, drafts, id]);
+    useEffect(() => {
+        if (!stopped.length || !path || state !== "idle") return;
+        remember([]);
+        void api<{ returned: string[] }>(path + "/mail", { action: "returned", ids: stopped })
+            .then(({ returned }) => {
+                if (returned.length) restore(returned.join("\n\n"));
+            })
+            .catch((e) => fail(explain(e)));
+    }, [stopped, state, path]);
+
+    async function run(action: () => Promise<void>) {
+        if (busy) return;
+        wait(true);
+        fail("");
+        try {
+            await action();
+        } catch (err) {
+            fail(explain(err));
+            if (err instanceof Refusal && err.code === 409) live.reconnect();
+        } finally {
+            wait(false);
+        }
+    }
+    function send(delivery: Mode) {
+        const content = draft.text;
+        if (frozen || !content.trim() || !name) return;
+        const attempt =
+            draft.retry?.content === content &&
+            draft.retry.mode === delivery &&
+            draft.retry.workspaceId === workspaceId &&
+            draft.retry.cwd === cwd
+                ? draft.retry
+                : {
+                      sessionId: id || crypto.randomUUID(),
+                      requestKey: crypto.randomUUID(),
+                      content,
+                      mode: delivery,
+                      workspaceId,
+                      cwd,
+                  };
+        setDraft({ ...draft, retry: attempt });
+        void run(async () => {
+            const receipt = await api<{ sessionId: string }>(
+                path ? path + "/messages" : base + "sessions",
+                attempt,
+            );
+            drafts.delete(id);
+            setDraft({ text: "", mode: "steer" });
+            if (!id) {
+                await reload();
+                if (mounted.current) open(receipt.sessionId);
+            } else {
+                void reload();
+                input.current?.focus();
+            }
+        });
+    }
+    function command() {
+        if (!control || frozen) return;
+        void run(async () => {
+            const stopping = control.action === "stop";
+            const reply = await api<{ status: string }>(path + (stopping ? "/stop" : "/continue"), {
+                turnId: control.target,
+            });
+            if (reply.status === "stale" || reply.status === "nothing_to_continue") throw new Refusal(409);
+            if (stopping && feed) remember(feed.pending.map((m) => m.messageId));
+            await reload();
+        });
+    }
+    const edit: EditMail = (item, change) =>
+        void run(async () => {
+            const reply = await api<{ content?: string }>(path + "/mail", {
+                messageId: item.messageId,
+                ...change,
+            });
+            if (reply.content) {
+                restore(reply.content);
+                await reload();
+            }
+        });
+    function history(action: "fork" | "prune", position: number) {
+        if (!feed?.revision) return;
+        if (action === "prune") return confirm({ position, revision: feed.revision });
+        void run(async () => {
+            const result = await api<{ sessionId: string }>(path + "/fork", {
+                position,
+                sessionId: crypto.randomUUID(),
+            });
+            await reload();
+            if (mounted.current) open(result.sessionId);
+        });
+    }
+    const hint = offline
+        ? "正在重连…"
+        : !session
+          ? "新会话"
+          : !status
+            ? "正在连接…"
+            : status.stopRequested
+              ? "正在停止…"
+              : feed?.revision === null
+                ? "正在同步…"
+                : status.paused
+                  ? "已停止"
+                  : { idle: "空闲", queued: "排队中", sleeping: "等待中", running: "正在运行" }[status.state];
+    return (
+        <>
+            <header className="row">
+                <button id="open" className="icon" title="打开侧栏" onClick={sidebar}>
+                    <PanelLeftOpen />
+                </button>
+                <h1>{title}</h1>
+                <span className="divider" />
+                <button
+                    className="location"
+                    title={active ? "空闲后可以更改工作区" : "选择工作区"}
+                    disabled={active || frozen}
+                    onClick={() => choose(true)}
+                >
+                    <Folder />
+                    <span>{name ?? "重新选择工作区"}</span>
+                    <ChevronDown />
+                </button>
+                <span className="fill" />
+                <button className="icon mobile" title="新会话" onClick={() => open("")}>
+                    <Plus />
+                </button>
+            </header>
+            {!path ? (
+                <div className="empty welcome">
+                    <Logo />
+                    <h1>今天想做什么？</h1>
+                </div>
+            ) : feed ? (
+                <Thread live={live} feed={feed} edit={active || frozen ? undefined : history} />
+            ) : (
+                <div className="empty muted">{offline ? "连接已断开，正在重试…" : "正在加载会话…"}</div>
+            )}
+            <div className="bottom">
+                <div className="column">
+                    {control && control.action !== "stop" && (
+                        <button id="resume" disabled={frozen} onClick={command}>
+                            <Play />
+                            {control.action === "mail" ? "处理待收消息" : "继续运行"}
+                        </button>
+                    )}
+                    {error && (
+                        <div className="row issue" role="alert">
+                            {error}
+                            <button onClick={() => fail("")}>
+                                <X />
+                            </button>
+                        </div>
+                    )}
+                    {!!feed?.pending.length && (
+                        <Queue items={feed.pending} read={feed.read} edit={edit} disabled={frozen} />
+                    )}
+                    <div className="composer">
+                        <textarea
+                            aria-label="消息"
+                            placeholder="输入消息，或继续追问…"
+                            ref={input}
+                            autoFocus
+                            rows={1}
+                            value={draft.text}
+                            readOnly={busy}
+                            onChange={(e) => setDraft({ ...draft, text: e.target.value, retry: undefined })}
+                            onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                if (e.key === "Escape" && stop) {
+                                    e.preventDefault();
+                                    command();
+                                }
+                                if (
+                                    e.key !== "Enter" ||
+                                    e.shiftKey ||
+                                    window.matchMedia("(pointer:coarse)").matches
+                                )
+                                    return;
+                                e.preventDefault();
+                                send(e.altKey ? "followUp" : mode);
+                            }}
+                        />
+                        <div className="row controls">
+                            <span className={"row status" + (active ? " doing" : "")}>
+                                <i className="dot" />
+                                {hint}
+                            </span>
+                            <button
+                                className="cwd"
+                                title={cwd}
+                                disabled={active || frozen}
+                                onClick={() => choose(true)}
+                            >
+                                {cwd}
+                            </button>
+                            <span className="fill" />
+                            <label className="row mode">
+                                {mode === "steer" ? <CornerRightUp /> : <ListEnd />}
+                                <select
+                                    aria-label="投递方式"
+                                    value={mode}
+                                    disabled={busy}
+                                    onChange={(e) => setDraft({ ...draft, mode: e.target.value as Mode })}
+                                >
+                                    <option value="steer">即时引导</option>
+                                    <option value="followUp">排队跟进</option>
+                                </select>
+                                <ChevronDown />
+                            </label>
+                            <button
+                                id="send"
+                                className={stop ? "stop" : ""}
+                                title={stop ? "停止" : "发送"}
+                                aria-label={stop ? "停止" : "发送"}
+                                disabled={frozen || (!stop && (!draft.text.trim() || !name))}
+                                onClick={() => (stop ? command() : send(mode))}
+                            >
+                                {stop ? <Square size={13} fill="currentColor" /> : <ArrowUp />}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            {workspace && (
+                <ChooseWorkspace
+                    current={{ workspaceId, cwd }}
+                    base={base}
+                    workspaces={workspaces}
+                    close={() => choose(false)}
+                    save={async (choice) => {
+                        try {
+                            if (path) await api(path + "/workspace", choice);
+                            else setDraft({ ...draft, workspace: choice });
+                        } finally {
+                            await reload();
+                        }
+                    }}
+                />
+            )}
+            {prune && (
+                <Dialog title="删除这条回答之后的内容？" close={() => confirm(undefined)}>
+                    <p>
+                        保留这条回答和之前的历史。之后的消息和由它们创建的子 Agent
+                        都会删除。独立分支和工作区文件会保留。
+                    </p>
+                    <div className="row">
+                        <button className="secondary" onClick={() => confirm(undefined)}>
+                            取消
+                        </button>
+                        <button
+                            className="primary danger"
+                            onClick={() => {
+                                confirm(undefined);
+                                void run(async () => {
+                                    await api(path + "/prune", { ...prune, requestKey: crypto.randomUUID() });
+                                    await reload();
+                                });
+                            }}
+                        >
+                            确认删除
+                        </button>
+                    </div>
+                </Dialog>
+            )}
+        </>
+    );
+}

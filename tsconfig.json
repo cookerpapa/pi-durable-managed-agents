@@ -4,9 +4,10 @@
     "module": "NodeNext",
     "strict": true,
     "noEmit": true,
+    "jsx": "react-jsx",
     "skipLibCheck": true,
     "erasableSyntaxOnly": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "web/**/*.ts", "web/**/*.tsx"]
 }
