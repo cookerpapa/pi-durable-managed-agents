@@ -60,10 +60,10 @@ BEGIN
             IF member.keep_through IS NULL THEN
                 UPDATE pma_platform.session_fencing SET retired_at=clock_timestamp() WHERE session_id=member.session_id;
                 DELETE FROM pma_platform.sessions WHERE session_id=member.session_id;
-                PERFORM pg_notify('pma_session_changed',member.session_id::text);
             ELSE
                 PERFORM pma_platform.trim_history(member.session_id,member.keep_through);
             END IF;
+            PERFORM pg_notify('pma_session_changed',member.session_id::text);
         END LOOP;
     END IF;
     UPDATE pma_platform.history_edits SET finished_at=statement_timestamp(),stale=changed WHERE request_id=op;
@@ -80,8 +80,13 @@ BEGIN
     IF FOUND THEN PERFORM pma_platform.finish_history_edit(op); END IF;
     RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS observe_history_fence ON pma_platform.session_fencing;
-CREATE CONSTRAINT TRIGGER observe_history_fence AFTER UPDATE OF epoch ON pma_platform.session_fencing
-    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
-    WHEN (OLD.epoch_reserved AND NOT NEW.epoch_reserved AND NEW.epoch>OLD.epoch)
-    EXECUTE FUNCTION pma_platform.observe_history_fence();
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='pma_platform.session_fencing'::regclass
+        AND tgname='observe_history_fence') THEN
+        CREATE CONSTRAINT TRIGGER observe_history_fence AFTER UPDATE OF epoch ON pma_platform.session_fencing
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+            WHEN (OLD.epoch_reserved AND NOT NEW.epoch_reserved AND NEW.epoch>OLD.epoch)
+            EXECUTE FUNCTION pma_platform.observe_history_fence();
+    END IF;
+END $$;

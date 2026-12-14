@@ -39,6 +39,12 @@ const mode = process.argv[2] ?? "worker";
 const databaseUrl = required("PMA_DATABASE_URL");
 const sandboxSecret = async () => (await readFile(required("PMA_SANDBOX_SECRET_FILE"), "utf8")).trim();
 const workerSecret = async () => (await readFile(required("PMA_WORKER_SECRET_FILE"), "utf8")).trim();
+const liveSecret = async () => {
+    if (!process.env.PMA_LIVE_SECRET_FILE) return;
+    const secret = (await readFile(required("PMA_LIVE_SECRET_FILE"), "utf8")).trim();
+    if (secret.length < 32) throw new Error("Use a private live stream secret of at least 32 characters");
+    return secret;
+};
 const pool = new Pool({
     connectionString: databaseUrl, connectionTimeoutMillis: 3000,
     idleTimeoutMillis: mode === "projector" ? 0 : 10_000,
@@ -60,8 +66,10 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     });
     if(mode==="accounts") {
         const { createAccountServer }=await import("./account-api.ts");
+        const secret = await liveSecret();
         const api=createAccountServer({
             ...await login(),allowRegistration:process.env.PMA_ALLOW_REGISTRATION==="true",
+            live: secret ? {secret, schedulerUrl:required("PMA_SCHEDULER_URL")} : undefined,
             defaults:{agent:{model:{provider:"openai",modelId:required("PMA_MODEL_ID")}}},
         });
         api.server.listen(positiveInteger("PMA_API_PORT",8320),process.env.PMA_API_HOST??"127.0.0.1");
@@ -179,6 +187,7 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     await pool.end();
     const scheduler = await startWakeScheduler({
         databaseUrl,
+        liveSecret: await liveSecret(),
         kafkaTopic: process.env.PMA_KAFKA_TOPIC,
         secret: await workerSecret(),
         host: process.env.PMA_SCHEDULER_HOST ?? "127.0.0.1",
@@ -241,7 +250,9 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         ? (await import("./sandbox-service.ts")).sandboxClient(process.env.PMA_SANDBOX_URL, await sandboxSecret())
         : undefined;
     const { sandboxTools }=await import("./sandbox-tools.ts");
+    const secret = await liveSecret();
     const worker = startSessionWorker({
+        live: secret ? {secret,host:process.env.PMA_LIVE_HOST,port:positiveInteger("PMA_LIVE_PORT",8322)} : undefined,
         sessionExtensions:sandbox ? jobs=>[sandboxTools(jobs,sandbox)] : undefined,
         pool,
         models,

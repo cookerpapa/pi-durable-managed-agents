@@ -131,6 +131,8 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         const path = prefix + "/" + sessionId + "/events";
         expect((await call(path)).status).toBe(401);
         expect((await call(path, b.cookie)).status).toBe(404);
+        expect((await call(path + "?live=1", b.cookie)).status).toBe(404);
+        expect((await call(prefix + "/" + sessionId + "/messages", b.cookie)).status).toBe(404);
         expect((await call(path.replace(a.tenant, b.tenant), b.cookie)).status).toBe(404);
         expect((await call(path, a.cookie, undefined, "https://foreign.example")).status).toBe(403);
         expect((await call(path + "?pending=invalid", a.cookie)).status).toBe(400);

@@ -3,6 +3,8 @@ import { accountAuthentication, type AccountOptions } from "./authentication.ts"
 import { ControlError, TenantControl, uuid, type SessionDefaults } from "./tenant-control.ts";
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { SessionEvents } from "./session-events.ts";
+import type { LiveAccess } from "./live-session.ts";
+import { transcriptPage } from "./transcript.ts";
 
 async function parseBody(req: IncomingMessage) {
     if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
@@ -24,11 +26,11 @@ async function parseBody(req: IncomingMessage) {
     return body as Record<string, unknown>;
 }
 
-export function createAccountServer(options: AccountOptions & { defaults: SessionDefaults }) {
+export function createAccountServer(options: AccountOptions & { defaults: SessionDefaults; live?: LiveAccess }) {
     const auth = accountAuthentication(options);
     const wake = new SessionWakeNotifier(options.pool.options);
     const control = new TenantControl(options.pool, options.defaults, wake);
-    const events = new SessionEvents(options.pool);
+    const events = new SessionEvents(options.pool, options.live);
     async function handle(req: IncomingMessage, res: ServerResponse) {
         const method = req.method;
         if (method !== "GET" && method !== "POST") throw new ControlError(405);
@@ -50,11 +52,19 @@ export function createAccountServer(options: AccountOptions & { defaults: Sessio
             return Response.json({ userId: identity.userId, username: identity.username, spaces: await control.spaces(identity.userId) });
         if (path[1] !== "tenants" || path.length < 4) throw new ControlError(404);
         const actor = { tenantId: uuid(path[2]), userId: identity.userId };
-        if (method === "GET" && path.length === 6 && path[3] === "sessions" && path[5] === "events") {
+        if (method === "GET" && path.length === 6 && path[3] === "sessions") {
             const query = new URLSearchParams(req.url?.split("?")[1]);
-            const pending = query.getAll("pending");
-            if (pending.length > 128) throw new ControlError(400);
-            return events.subscribe(res, { ...identity, ...actor }, uuid(path[4]), pending.map(uuid));
+            const id = uuid(path[4]);
+            if (path[5] === "messages") {
+                const before = query.has("before") ? Number(query.get("before")) : undefined;
+                if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new ControlError(400);
+                return Response.json((await transcriptPage(options.pool, actor, id, before)).page);
+            }
+            if (path[5] === "events") {
+                const pending = query.getAll("pending");
+                if (pending.length > 128) throw new ControlError(400);
+                return events.subscribe(res, { ...identity, ...actor }, id, pending.map(uuid), query.get("live") === "1");
+            }
         }
         const data = await control.request(actor, method, path.slice(3), method === "POST" ? await parseBody(req) : {});
         return Response.json(data);

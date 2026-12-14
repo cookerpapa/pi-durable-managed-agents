@@ -1,10 +1,12 @@
 import type { ServerResponse } from "node:http";
 import { Client, type Pool } from "pg";
 import { ControlError } from "./tenant-control.ts";
+import { LiveSessions, type LiveAccess } from "./live-session.ts";
 
 type Access = { tenantId: string; userId: string; loginId: string; expiresAt: number };
 type State = {
     sessionId: string;
+    leaseId: string | null;
     state: "idle" | "queued" | "running" | "sleeping";
     paused: boolean;
     stopRequested: boolean;
@@ -21,6 +23,7 @@ type Viewer = {
 
 const stateQuery = `
     SELECT s.session_id AS "sessionId", coalesce(t.state,'idle') AS state,
+           CASE WHEN t.lease_until>clock_timestamp() THEN t.lease_id END AS "leaseId",
            s.auto_wake_paused AS paused, coalesce(t.stop_requested,false) AS "stopRequested"
     FROM pma_platform.sessions s
     JOIN pma_platform.tenant_members m ON m.tenant_id=s.tenant_id AND m.user_id=s.assigned_user_id
@@ -31,11 +34,12 @@ function write(viewer: Viewer, frame: string) {
     const { res, access } = viewer;
     if (res.destroyed || res.writableEnded) return;
     if (Date.now() >= access.expiresAt) return res.end();
-    if (!res.write(frame)) res.destroy();
+    if (res.writableLength > 8 * 1024 * 1024) return res.destroy();
+    res.write(frame);
 }
 
-function state(viewer: Viewer, value: State) {
-    const data = JSON.stringify(value);
+function state(viewer: Viewer, { sessionId, state, paused, stopRequested }: State) {
+    const data = JSON.stringify({ sessionId, state, paused, stopRequested });
     if (viewer.previous === data) return;
     viewer.previous = data;
     write(viewer, `event: session.state\ndata: ${data}\n\n`);
@@ -53,6 +57,7 @@ function read(viewer: Viewer, value: Read) {
 
 export class SessionEvents {
     private readonly pool: Pool;
+    private readonly live: LiveSessions;
     private readonly viewers = new Map<string, Set<Viewer>>();
     private readonly dirty = new Set<string>();
     private listener?: { client: Client; ready: Promise<unknown> };
@@ -65,8 +70,9 @@ export class SessionEvents {
             }
     }, 15_000).unref();
 
-    constructor(pool: Pool) {
+    constructor(pool: Pool, access?: LiveAccess) {
         this.pool = pool;
+        this.live = new LiveSessions(pool, access);
     }
 
     private listen() {
@@ -115,7 +121,7 @@ export class SessionEvents {
         return (this.listener = { client, ready });
     }
 
-    async subscribe(res: ServerResponse, access: Access, sessionId: string, pending: string[]) {
+    async subscribe(res: ServerResponse, access: Access, sessionId: string, pending: string[], transcript: boolean) {
         const listener = this.listen();
         await listener.ready;
         if (this.listener !== listener) throw new ControlError(503);
@@ -164,6 +170,12 @@ export class SessionEvents {
             state(viewer, current);
             for (const receipt of initial.values()) read(viewer, receipt);
             if (reads?.length) viewer.replayed = new Set(initial.keys());
+            if (transcript && !res.destroyed && !res.writableEnded) {
+                const detach = this.live.subscribe(access, sessionId, current.leaseId, frame => write(viewer, frame), () => {
+                    for (const peer of group) peer.res.end();
+                });
+                res.once("close", detach);
+            }
             if (viewer.dirty) this.changed(sessionId);
         } catch (error) {
             remove();
@@ -173,6 +185,7 @@ export class SessionEvents {
 
     private changed(sessionId: string) {
         if (!this.viewers.has(sessionId)) return;
+        this.live.changed(sessionId);
         this.dirty.add(sessionId);
         if (this.refreshing) return;
         this.refreshing = true;
@@ -231,6 +244,7 @@ export class SessionEvents {
     async close() {
         this.closed = true;
         clearInterval(this.heartbeat);
+        this.live.close();
         this.disconnect();
         const listener = this.listener;
         this.listener = undefined;

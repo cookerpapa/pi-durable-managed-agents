@@ -2,7 +2,7 @@ import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
-import { createRegistry, defineExtension, hook, GenerationTask, type Harness, type Wake, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, hook, GenerationTask, LiveDoc, ROOT_CONVERSATION_ID, type Harness, type Wake, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
@@ -21,6 +21,7 @@ import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
 import { createSubagentExtension } from "./subagent.ts";
+import { WorkerPreviews, type WorkerPreviewOptions } from "./worker-preview.ts";
 
 type WorkerOptions = {
     pool: Pool;
@@ -33,6 +34,7 @@ type WorkerOptions = {
     retireDrainMs?: number;
     historyCacheBytes?: number;
     kafka?: KafkaWriter;
+    live?: WorkerPreviewOptions;
     models: Models;
     agent: AgentChange;
     extensions?: readonly Extension[];
@@ -103,6 +105,9 @@ export function startSessionWorker(options: WorkerOptions) {
         storagePauses: 0, storageWaiting: 0, refreshSkips: 0, refreshFailures: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
     let socket: WebSocket | undefined;
+    const previews = options.live && new WorkerPreviews(options.live, (lease, port) => {
+        if (socket?.readyState === WebSocket.OPEN) socket.send(`live:${lease}:${port}`);
+    }, options.onError);
     function notifyWarm(id: string, ttl: number) {
         if (socket?.readyState === WebSocket.OPEN) socket.send(ttl ? "warm:" + id + ":" + ttl : "cold:" + id);
     }
@@ -239,8 +244,8 @@ export function startSessionWorker(options: WorkerOptions) {
         }
         abort.signal.addEventListener("abort", watchCleanup, { once: true });
         const loseLease = () => abort.abort(new SessionLeaseLost(lease.sessionId));
-        const deadline = setTimeout(loseLease, Math.max(0, claimedAt + options.leaseMs - performance.now()));
-        let deadlineTimer = deadline;
+        let expires = claimedAt + options.leaseMs;
+        let deadlineTimer = setTimeout(loseLease, Math.max(0, expires - performance.now()));
         let kafkaStorage: KafkaSessionStorage | undefined;
         const heartbeat = setInterval(() => {
             if (closingLease || abort.signal.aborted || renewal) return;
@@ -251,7 +256,8 @@ export function startSessionWorker(options: WorkerOptions) {
                 if (closingLease || abort.signal.aborted) return;
                 if (!renewed) { loseLease(); return; }
                 clearTimeout(deadlineTimer);
-                deadlineTimer = setTimeout(loseLease, Math.max(0, began + options.leaseMs - performance.now()));
+                expires = began + options.leaseMs;
+                deadlineTimer = setTimeout(loseLease, Math.max(0, expires - performance.now()));
                 if (storage && typeof renewed === "object") {
                     void storage.refresh(renewed).then(changed => {
                         if (changed) stats.storageRefreshes++;
@@ -354,12 +360,17 @@ export function startSessionWorker(options: WorkerOptions) {
                 stats.harnessOpens++;
             }
             const current = harness;
+            const busy = (await current.inspect(context)).tasks.length > 0;
+            const preview = previews?.attach(lease.sessionId, lease.leaseId, abort.signal,
+                () => !owner.closing && performance.now() < expires && sessions.get(lease.sessionId) === owner,
+                busy ? await current.snapshot(LiveDoc, ROOT_CONVERSATION_ID, context) : undefined);
             let progress = 0;
             let committed = 0;
             events.on("progress", () => { progress++; });
             observation = current.observeCommits({
                 advance(publication) {
                     committed++;
+                    preview?.advance(publication);
                     delivery.observe(publication);
                     owner.short?.observe(publication);
                     if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
@@ -378,7 +389,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 await current.root(context, { agent: options.agent });
             };
 
-            if (!owner.stop && (await current.inspect(context)).tasks.length > 0) {
+            if (!owner.stop && busy) {
                 await delivery.start(context, true);
             } else {
                 while (!abort.signal.aborted && !owner.stop) {
@@ -559,6 +570,7 @@ export function startSessionWorker(options: WorkerOptions) {
         socket = connection;
         connection.on("open", () => {
             for (const [id, owner] of sessions) connection.send("owned:" + id + "@" + owner.epoch);
+            previews?.announce();
             history.advertise();
             idleHarnesses.advertise();
             repairHints();
@@ -671,6 +683,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 owner.events.emit("progress");
             }
             socket?.terminate();
+            previews?.close();
             const drained = Promise.all([idleHarnesses.close(), claiming, repairing,
                 ...[...sessions.values()].map((session) => session.finished)]);
             try {

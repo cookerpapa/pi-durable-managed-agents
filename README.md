@@ -42,6 +42,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | GET `/sessions` | List assigned Sessions and their active Turns |
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId and cwd |
 | POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content |
+| GET `/sessions/{id}/messages` | Confirmed transcript and pending user mail. Pass `before` from the previous response for an older page |
 | GET `/sessions/{id}/events` | Authenticated server-sent events for session state and read receipts. Repeat `pending` for unresolved message UUIDs |
 | POST `/sessions/{id}/workspace` | Select workspaceId and cwd while idle. Omitting them selects Default and /workspace |
 | POST `/sessions/{id}/stop` or `/sessions/{id}/continue` | Supply the original turnId |
@@ -63,7 +64,22 @@ Use the same signed-in browser origin for `GET /v1/tenants/{tenantId}/sessions/{
 
 Match by Session and message ID, including when a receipt arrives before the send response. A Kafka acknowledgment or temporary preview alone leaves the item delivered. A projected receipt includes an Entry even when adoption and completion share one transaction. PostgreSQL delivers notifications after commit. The Projector still uses asynchronous WAL flush, so a database crash can require replay before the same state is visible again.
 
-On disconnect, close the old EventSource and open a new one with the current unresolved IDs, for example `events?pending={id1}&pending={id2}` (up to 128 IDs per request). A reconnect returns the current state and existing read receipts for those IDs. Merge receipts idempotently. A missing receipt alone cannot distinguish a pending input from a withdrawal. On loss of its database listener the API ends affected streams so clients can reconnect. There is no event log or Last-Event-ID replay. Logout, expiry and membership revocation end access. The feed carries no message content, model tokens or tool output.
+On disconnect, close the old EventSource and open a new one with the current unresolved IDs, for example `events?pending={id1}&pending={id2}` (up to 128 IDs per request). A reconnect returns the current state and existing read receipts for those IDs. Merge receipts idempotently. A missing receipt alone cannot distinguish a pending input from a withdrawal. On loss of its database listener the API ends affected streams so clients can reconnect. There is no event log or Last-Event-ID replay. Logout, expiry and membership revocation end access. The default feed carries only state and read receipts.
+
+### Live transcript
+
+For the open conversation use `GET /v1/tenants/{tenantId}/sessions/{sessionId}/events?live=1`. This adds two SSE events to the same authorized stream. The opening state and any requested receipts can arrive first.
+
+- `session.snapshot` replaces the current page and preview. `entries`, `before` and `pending` come from a consistent PostgreSQL snapshot. `preview` holds newer Worker entries and `draft` holds the current answer text or null. Pending user mail already represented in the preview appears only once. A preview alone leaves delivery status unchanged.
+- `session.update` carries provisional `entries` and an optional `draft` operation. Apply both in one render. `append` extends the draft by `text`, `replace` sets it to `text` and `clear` removes it. An interrupted answer can replace a partial with outcome `interrupted`. Use the next snapshot to reconcile provisional positions with confirmed history.
+
+Use `position` within the requested Session for ordering and replacement. Match pending inputs by `messageId`. Entries can be `input`, `assistant`, `toolResult`, `compaction` or `reset`. Assistant parts contain visible text and complete tool calls. Associate a result by `callId` with the nearest unmatched call in contiguous history. A page starting with results can load earlier pages until it finds their calls. System prompts, hidden reasoning, provider metadata and tool transport details are omitted. Image blocks currently render as placeholders.
+
+For earlier pages request `messages?before={before}`. The cursor is exclusive and counts the 50 raw Entries scanned, including hidden ones. Continue until `before` is null. Visibility follows the requesting Session's inherited and retained history ranges across compaction. The Worker keeps references to at most 50 recent root Entries per active lease. If unprojected output exceeds this window or the private frame budget, `gap: true` on a snapshot indicates the client should refresh from confirmed history after projection catches up. Do not pair tool calls across a gap. Reconnect for a fresh snapshot after a drop.
+
+Configure `PMA_LIVE_SECRET_FILE` on the accounts, scheduler and Worker roles with the same private random secret of at least 32 characters. Keep it separate from the account and Worker management secrets. Set `PMA_SCHEDULER_URL` on accounts to the same private scheduler URL as the Workers. The Worker preview server listens on `PMA_LIVE_HOST` and `PMA_LIVE_PORT` (defaults `127.0.0.1`, `8322`). In separate containers bind the private interface and allow the API to reach the Worker IP seen by the scheduler on that port. Use a trusted isolated network with encrypted transport between hosts. A NAT or reverse proxy that hides individual Worker addresses cannot serve this discovery scheme. Keep both internal WebSocket endpoints off public ingress.
+
+The scheduler announces the Worker address for the current lease. One connection per API replica and Worker carries the active subscriptions. A new claim replaces the old subscription even when the epoch is unchanged. The API allows 500 ms for initial attachment before returning confirmed history alone, then refreshes when the Worker joins. With no live secret configured only the PG snapshots and lifecycle notifications are available. The API never starts a Harness for a viewer.
 
 ## Open a Session
 

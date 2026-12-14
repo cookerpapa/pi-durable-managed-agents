@@ -166,8 +166,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         }
         if (!schema.tenants || !schema.session_events) {
             await install("turn-stop");
-            await install("history-edits");
         }
+        await install("history-edits");
         if (!schema.tenants || schema.legacy_sandbox_type) await install("workspace-choice");
         if (!schema.operations) {
             if (schema.parking) await client.query(`

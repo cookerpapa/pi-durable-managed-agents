@@ -8,6 +8,7 @@ import { startTurnTimers } from "./turn-timers.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH } from "./session-leases.ts";
 import { SESSION_WAKE_CHANNEL, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
+import { LivePublisher } from "./live-transport.ts";
 
 const sessionIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const pollPageSize = 128;
@@ -18,6 +19,7 @@ type Owner = { sockets: Set<WebSocket>; epoch: string };
 export async function startWakeScheduler(options: {
     databaseUrl: string;
     secret: string;
+    liveSecret?: string;
     host?: string;
     port?: number;
     pollMs?: number;
@@ -33,6 +35,8 @@ export async function startWakeScheduler(options: {
     const claiming = new Map<WebSocket, { capacity: number; timeout: NodeJS.Timeout }>();
     const awaitingPong = new Set<WebSocket>();
     const owners = new Map<string, Owner>();
+    const endpoints = new Map<string, { owner: WebSocket; url: string }>();
+    const routes = options.liveSecret ? new LivePublisher<string | null>(options.liveSecret, id => endpoints.get(id)?.url) : undefined;
     const warmWorkers = new Map<string, { socket: WebSocket; expires: number }>();
     // Workers can keep claiming a discovered backlog between polls.
     let readySessions = new Set<string>();
@@ -56,6 +60,7 @@ export async function startWakeScheduler(options: {
         reply.end();
     });
     server.on("upgrade", (request, socket, head) => {
+        if (routes && request.url === "/live") return routes.upgrade(request, socket, head);
         const presented = Buffer.from(request.headers.authorization ?? "");
         if (request.url !== "/worker" || presented.length !== authorized.length
             || !timingSafeEqual(presented, authorized)) {
@@ -166,8 +171,15 @@ export async function startWakeScheduler(options: {
         }
     }
 
-    sockets.on("connection", (socket) => {
+    sockets.on("connection", (socket, request) => {
         const owned = new Set<string>();
+        const advertised = new Set<string>();
+        function dropRoute(id: string) {
+            advertised.delete(id);
+            if (endpoints.get(id)?.owner !== socket) return;
+            endpoints.delete(id);
+            routes?.publish(id, null);
+        }
         let offered = false;
         function remember(reference: string): string | undefined {
             const [id, epoch, trailing] = reference.split("@");
@@ -188,7 +200,17 @@ export async function startWakeScheduler(options: {
         socket.on("pong", () => awaitingPong.delete(socket));
         socket.on("message", (message) => {
             const frame = message.toString();
-            if (frame.startsWith("ready:")) {
+            if (routes && frame.startsWith("live:")) {
+                const [, lease, rawPort] = frame.split(":");
+                const port = Number(rawPort);
+                const host = request.socket.remoteAddress;
+                if (!host || !sessionIdPattern.test(lease) || !Number.isInteger(port) || port < 0 || port > 65535) return;
+                if (!port) return dropRoute(lease);
+                const url = `ws://${host.includes(":") ? "[" + host + "]" : host}:${port}/live`;
+                advertised.add(lease);
+                endpoints.set(lease, { owner: socket, url });
+                routes.publish(lease, url);
+            } else if (frame.startsWith("ready:")) {
                 const capacity = Number(frame.slice("ready:".length));
                 if (Number.isInteger(capacity) && capacity > 0 && capacity <= MAX_SESSION_CLAIM_BATCH && !claiming.has(socket)) {
                     reclaimable.delete(socket);
@@ -249,6 +271,7 @@ export async function startWakeScheduler(options: {
             awaitingPong.delete(socket);
             if (clearClaim(socket)) requestCheck();
             for (const id of owned) forget(id);
+            for (const id of advertised) dropRoute(id);
             for (const [id, warm] of warmWorkers) if (warm.socket === socket) warmWorkers.delete(id);
         });
         socket.on("error", () => socket.terminate());
@@ -335,6 +358,7 @@ export async function startWakeScheduler(options: {
             clearInterval(timer);
             clearImmediate(scheduled);
             abort.abort();
+            routes?.close();
             for (const socket of sockets.clients) socket.terminate();
             await Promise.all([listener, polling, new Promise<void>((resolve) => server.close(() => resolve()))]);
             await stopTimers?.();
