@@ -1,0 +1,90 @@
+import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { Type } from "typebox";
+import { Value } from "typebox/value";
+import type { SessionJobs } from "./tool-replies.ts";
+import type { Admission, ToolRequest } from "./tool-executor.ts";
+
+const path = Type.String({ minLength: 1, maxLength: 4096 });
+const parameters = {
+    bash: Type.Object(
+        { command: Type.String({ minLength: 1 }), timeout: Type.Optional(Type.Integer({ minimum: 1, maximum: 600 })) },
+        { additionalProperties: false },
+    ),
+    read: Type.Object(
+        {
+            path,
+            offset: Type.Optional(Type.Integer({ minimum: 1 })),
+            limit: Type.Optional(Type.Integer({ minimum: 1 })),
+        },
+        { additionalProperties: false },
+    ),
+    write: Type.Object({ path, content: Type.String() }, { additionalProperties: false }),
+    edit: Type.Object(
+        { path, oldText: Type.String({ minLength: 1 }), newText: Type.String() },
+        { additionalProperties: false },
+    ),
+};
+const descriptions = {
+    bash: "Run Bash in the current directory. Timeout is in seconds. Only /workspace survives sandbox replacement. A different sandbox label means temporary state and processes may have changed.",
+    read: "Read a UTF-8 text file up to 2 MiB. Optional line offset starts at 1. Output is capped at 32 KiB.",
+    write: "Write a UTF-8 file, creating parent directories. Replaces an existing file.",
+    edit: "Replace exactly one occurrence of oldText with newText in a UTF-8 file.",
+};
+const names = Object.keys(parameters) as (keyof typeof parameters)[];
+const uuid = Type.String({ pattern: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" });
+const epoch = Type.String({ pattern: "^[1-9][0-9]{0,18}$" });
+const envelope = Type.Object(
+    {
+        address: Type.Object(
+            {
+                sessionId: uuid,
+                taskId: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+                id: uuid,
+                epoch,
+                deadline: Type.Integer({ minimum: 1, maximum: 8640000000000000 }),
+                commandHash: Type.String({ pattern: "^[a-f0-9]{64}$" }),
+            },
+            { additionalProperties: false },
+        ),
+        epoch,
+        leaseId: uuid,
+        command: Type.Object({ name: Type.String(), arguments: Type.Object({}) }, { additionalProperties: false }),
+    },
+    { additionalProperties: false },
+);
+
+export function isToolRequest(value: unknown): value is ToolRequest {
+    if (!Value.Check(envelope, value)) return false;
+    const { command, address } = value;
+    return (
+        address.deadline <= Date.now() + 720000 &&
+        names.some((name) => name === command.name && Value.Check(parameters[name], command.arguments)) &&
+        Buffer.byteLength(JSON.stringify(command)) <= 80000
+    );
+}
+
+export function sandboxTools(jobs: SessionJobs, submit: (request: ToolRequest) => Promise<Admission>) {
+    return defineExtension({
+        name: "pma-workspace",
+        tools: names.map((name) =>
+            defineTool({
+                name,
+                description: descriptions[name],
+                parameters: parameters[name],
+                replay: "safe",
+                async execute(args, api, ctx) {
+                    const command = { name, arguments: args };
+                    if (Buffer.byteLength(JSON.stringify(command)) > 80000)
+                        return {
+                            output: [
+                                { type: "text" as const, text: "Tool input exceeds 80,000 bytes. Use smaller edits." },
+                            ],
+                            isError: true,
+                        };
+                    const seconds = "timeout" in args ? Number(args.timeout ?? 120) : 120;
+                    return jobs.wait(api, ctx, (seconds + 60) * 1000, command, submit);
+                },
+            }),
+        ),
+    });
+}

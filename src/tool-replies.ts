@@ -38,6 +38,13 @@ export function isReplyWait(record: {
     );
 }
 
+type JobReply = string | { text: string; isError: boolean };
+
+function toolResult(reply: JobReply | undefined, missing: string): ToolExecutionResult {
+    const text = typeof reply === "string" ? reply : reply?.text ?? missing;
+    return { output: [{ type: "text", text }], isError: reply === undefined || (typeof reply !== "string" && reply.isError) };
+}
+
 export class ToolReplies {
     private readonly pool: Pool;
     private readonly hints: SessionWakeNotifier;
@@ -47,7 +54,7 @@ export class ToolReplies {
         this.hints = new SessionWakeNotifier(pool.options, undefined, 5);
     }
 
-    async accept(address: ReplyAddress, text: string): Promise<Accepted> {
+    async accept(address: ReplyAddress, text: JobReply): Promise<Accepted> {
         const { sessionId, taskId, id, epoch, deadline } = address;
         const { rows } = await this.pool.query<{ status: Accepted }>(
             "SELECT pma_platform.accept_tool_reply($1,$2,$3,$4,$5,$6) AS status",
@@ -66,8 +73,8 @@ export class ToolReplies {
 const shortWaitMs = 500;
 
 function localReply(id: string) {
-    let resolve!: (text?: string) => void;
-    const result = new Promise<string | undefined>((done) => { resolve = done; });
+    let resolve!: (text?: JobReply) => void;
+    const result = new Promise<JobReply | undefined>((done) => { resolve = done; });
     return { id, result, resolve, state: "pending" as "pending" | "received" | "parking" };
 }
 
@@ -110,7 +117,7 @@ export class ShortToolWaits {
             if (body === null) this.recheck(); // The query began before memo publication.
             else {
                 call.state = "received";
-                call.resolve(JSON.parse(body) as string);
+                call.resolve(JSON.parse(body) as JobReply);
             }
         }
         return true;
@@ -206,7 +213,7 @@ export class SessionJobs {
                 [this.lease.sessionId, id, op.id, op.deadline === null ? null : new Date(op.deadline)],
             );
             return {
-                text: row.result === null ? undefined : (JSON.parse(row.result) as string),
+                text: row.result === null ? undefined : (JSON.parse(row.result) as JobReply),
                 remaining: row.remaining,
             };
         });
@@ -241,10 +248,7 @@ export class SessionJobs {
                 // Pi already consumed this signal key. A fast local clock must not move the PG deadline.
                 return { kind: "sleep", until: api.now() + remaining };
             }
-            return {
-                output: [{ type: "text", text: text ?? "Timed out waiting for the result. Outcome unknown." }],
-                isError: text === undefined,
-            };
+            return toolResult(text, "Timed out waiting for the result. Outcome unknown.");
         }
         const { sessionId, epoch, leaseId } = this.lease;
         let status: Admission;
@@ -252,10 +256,7 @@ export class SessionJobs {
             status = await submit({ address: { ...op, sessionId, taskId: api.taskId }, epoch, leaseId, command });
         } catch {
             const { text } = await this.result(api.taskId, op);
-            return {
-                output: [{ type: "text", text: text ?? "Tool delivery was not confirmed. Outcome unknown." }],
-                isError: text === undefined,
-            };
+            return toolResult(text, "Tool delivery was not confirmed. Outcome unknown.");
         }
         if (status === "fenced" || status === "stopped") {
             this.onRefusal(status);
@@ -263,7 +264,7 @@ export class SessionJobs {
             return { output: [{ type: "text", text: `Tool admission refused (${status}).` }], isError: true };
         } else if (this.local) {
             const text = await this.local.wait(api, op, context.abortSignal);
-            if (text !== undefined) return { output: [{ type: "text", text }] };
+            if (text !== undefined) return toolResult(text, "");
         }
         return { kind: "sleep", signals: [ready.key(op.id)], ...(op.deadline === null ? {} : { until: op.deadline }) };
     }
@@ -278,10 +279,7 @@ export class SessionJobs {
                         const op = await api.memo<Operation>(memo, context);
                         if (!op) return;
                         const { text } = await this.result(api.taskId, op);
-                        return {
-                            output: [{ type: "text", text: text ?? "Stopped waiting. Outcome unknown." }],
-                            isError: text === undefined,
-                        };
+                        return toolResult(text, "Stopped waiting. Outcome unknown.");
                     },
                 }),
             ],

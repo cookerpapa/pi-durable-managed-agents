@@ -1,0 +1,73 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { Volume } from "./workspace-storage.ts";
+import type { ToolCommand } from "./tool-executor.ts";
+
+export type Instance = { allocation: string; instance: string };
+export type Result = { text: string; isError: boolean };
+export type GuestProcess = { args: string[]; timeout: number };
+export type SandboxProvider = {
+    create(allocation: string, volume: Volume): Promise<string>;
+    find(allocation: string): Promise<string | undefined>;
+    inspect(target: Instance): Promise<"running" | "stopped" | "unknown">;
+    execute(target: Instance, process: GuestProcess): Promise<string>;
+    destroy(target: Instance): Promise<void>;
+    close(): Promise<void>;
+};
+
+export function label(allocation: string) {
+    return "pma-" + allocation;
+}
+export function sessionLabel(id: string) {
+    return createHash("sha256").update(id).digest("hex").slice(0, 12);
+}
+export function guestProcess(source: string, data: unknown, timeout: number): GuestProcess {
+    const encoded = Buffer.from(JSON.stringify(data)).toString("base64");
+    if (encoded.length > 120_000) throw Error("Guest input too large");
+    return { args: ["--input-type=module", "-e", source, encoded], timeout };
+}
+
+// Probe an unpredictable file created exclusively by the storage owner. Never adopt by name alone.
+export async function verifyMount(provider: SandboxProvider, target: Instance, volume: Volume) {
+    const name = ".pma-check-" + randomUUID();
+    const value = randomUUID();
+    const file = join(volume.path, name);
+    await writeFile(file, value, { flag: "wx", mode: 0o644 });
+    try {
+        const output = await provider.execute(
+            target,
+            guestProcess(
+                "import {readFileSync} from 'node:fs';const name=JSON.parse(Buffer.from(process.argv[1],'base64'));process.stdout.write(readFileSync('/workspace/'+name))",
+                name,
+                10000,
+            ),
+        );
+        if (output !== value) throw Error("Workspace identity not confirmed");
+    } finally {
+        await unlink(file);
+    }
+}
+
+let program: Promise<string> | undefined;
+export async function runGuest(
+    provider: SandboxProvider,
+    target: Instance,
+    cwd: string,
+    command: ToolCommand,
+    deadline: number,
+): Promise<Result> {
+    const source = await (program ??= readFile(new URL("./guest.mjs", import.meta.url), "utf8"));
+    const remaining = deadline - Date.now() - 500;
+    if (remaining <= 500) return { text: "Deadline expired before dispatch.", isError: true };
+    const timeoutMs = Math.min(remaining - 300, Number(command.arguments.timeout ?? 120) * 1000);
+    const raw = await provider.execute(target, guestProcess(source, { cwd, command, timeoutMs }, remaining));
+    const result = JSON.parse(raw);
+    if (
+        typeof result?.text !== "string" ||
+        typeof result.isError !== "boolean" ||
+        Buffer.byteLength(result.text) > 34000
+    )
+        throw Error("Invalid tool reply");
+    return { text: result.text, isError: result.isError };
+}

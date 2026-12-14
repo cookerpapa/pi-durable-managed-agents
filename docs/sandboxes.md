@@ -1,0 +1,74 @@
+# Running managed tools
+
+The existing Worker talks to a private `sandbox` process. That process owns a backend, prepares volumes, admits requests through PostgreSQL, and sends a fixed Node program to the guest. It never evaluates a model command using a host shell. A Worker without `PMA_SANDBOX_URL` does not register these tools. All Workers sharing a scheduler must agree on the tool catalog.
+
+## Single-host BoxLite quick start
+
+Use a trusted Linux x86_64 host with KVM, a user account with UID/GID 1000, Node.js 24, Python 3 with pidfd support, Git, Bash, GNU coreutils, basic Unix utilities and a dedicated PostgreSQL database. Run as the service account. The Worker Docker image does not need access to KVM. Install the separate native runtime package **only on the sandbox host**.
+
+```sh
+npm ci
+npm ci --prefix runtimes --ignore-scripts
+export PMA_DATABASE_URL='postgresql:///managed'
+base="$(mktemp -d "$HOME/.cache/pma-local.XXXXXXXX")"
+mkdir -m 700 "$base/pool" "$base/runtime"
+python3 scripts/build-guest.py "$base/image-v1"
+umask 077
+openssl rand -hex 32 > "$base/sandbox.secret"
+export PMA_STORAGE_TYPE=directory PMA_STORAGE_ROOT="$base/pool"
+export PMA_STORAGE_POOL_ID="$(cat /proc/sys/kernel/random/uuid)"
+export PMA_SANDBOX_BACKEND=boxlite-node-1 PMA_SANDBOX_RUNTIME=boxlite
+export PMA_BOXLITE_HOME="$base/runtime" PMA_BOXLITE_IMAGE="$base/image-v1"
+export PMA_SANDBOX_SECRET_FILE="$base/sandbox.secret"
+node src/main.ts init-storage
+node src/main.ts sandbox
+```
+
+Keep the pool ID, paths and backend name stable across restarts. Run init-storage once on an empty dedicated pool. It refuses to overwrite an existing identity. The directory backend is for a single host. Do not put the runtime home or credentials inside a workspace. The example builds a small OCI directory from trusted local executables for development. Use versioned, immutable images with `/usr/bin/node`, `/bin/bash`, `/bin/sleep` and the required development tools in a deployment. Default VM size is 2 CPUs and 1024 MiB. Set `PMA_BOXLITE_CPUS` and `PMA_BOXLITE_MEMORY_MIB` to change future allocations.
+
+On the Worker, supply `PMA_SANDBOX_URL=http://127.0.0.1:8321` and the same `PMA_SANDBOX_SECRET_FILE` via a dedicated secret mount in addition to the regular Worker settings. Use an authenticated private network and TLS proxy between hosts. The service binds `PMA_SANDBOX_HOST` and `PMA_SANDBOX_PORT`, defaulting to loopback and 8321. The private POST /tools endpoint requires a separate bearer secret of at least 32 characters. Never expose it to the browser, the model, a workspace, or Guest. The service validates command size, arguments, operation hash, deadline and the current Turn authorization. A rolled-back admission for another backend can be forwarded once to the URL in the trusted JSON map `PMA_SANDBOX_PEERS`. All peers must use the same storage pool, DB and service secret. Run one BoxLite service per dedicated runtime home.
+
+## Shared CephFS
+
+Provision a filesystem and a dedicated subvolume group. Mount its root at the same absolute path on all eligible nodes. Restrict infrastructure access to the mount. Supply an installed `ceph` CLI with narrowly scoped subvolume management credentials to the sandbox service. Set `PMA_STORAGE_TYPE=cephfs`, `PMA_STORAGE_ROOT`, `PMA_STORAGE_POOL_ID`, `PMA_CEPH_FS`, and `PMA_CEPH_GROUP`. Ensure the service UID can create the pool marker and access the data directories. Initialize once before starting the first service. Nodes must verify that the mount is available before accepting placement. Never fall back to a local directory if a network mount is lost.
+
+Each workspace gets a distinct CephFS subvolume on demand. Management uses the pool marker, a private volume receipt and the data directory inode. Mount only the data directory in the VM. An initial probe checks that the intended directory really reached the guest. A storage migration must preserve or explicitly reconcile identities with writers drained. Deleting a non-default workspace closes admission first. The service waits for all physical writers to be confirmed closed before removing data. History edits never remove volumes.
+
+## CubeSandbox 0.9.0
+
+Use the same CephFS mount on the manager and every eligible Cubelet. Explicitly allow the storage prefix for Cube's host-mount facility. Restrict the CubeAPI endpoint to the trusted service. Provide a pinned template with a non-root guest user and Node 24 at /usr/bin/node. Enable private ingress and the native envd Process API. The adapter requests no outbound access, no automatic restart and no native idle expiry. It requires the corresponding runtime detail and private traffic credential before use.
+
+| Setting | Meaning |
+|---|---|
+| PMA_SANDBOX_RUNTIME | cube |
+| PMA_SANDBOX_BACKEND | Stable ID for this cluster and management scope |
+| PMA_CUBE_API | HTTPS CubeAPI origin |
+| PMA_CUBE_KEY_FILE | Private API key file |
+| PMA_CUBE_TEMPLATE | Pinned template identifier for new sandboxes |
+| PMA_CUBE_USER | Non-root envd execution user |
+| PMA_CUBE_ENVD_URL | Trusted URL template such as `https://49983-{id}.sandbox.example.org/` |
+| PMA_CUBE_RECEIPTS | Persistent service-owned 0700 directory outside all workspaces for 0600 private ingress receipts |
+
+The API key goes only to the management endpoint. The [Cube envd Process API](https://github.com/TencentCloud/CubeSandbox/blob/v0.9.0/cube-envd/doc/cube-envd-api.md) carries the fixed tool and its bounded result. Incomplete Connect framing or a dropped reply produces an unknown outcome. An ambiguous create without its private receipt stays blocked. Reconcile it with the cluster operator. A list or HTTP 404 alone cannot prove that the old sandbox stopped writing.
+
+## Lifecycle and failures
+
+- A signed-in user's first sandbox call reserves one allocation and one Turn use. Repeated calls reuse that use. The Worker and sandbox never share provider credentials. Tool replies flow back through the execution service's existing ToolReplies port. They can wake a sleeping Turn even if its original Worker has gone away.
+- `bash` has an optional 1–600 second timeout, default 120. The request deadline includes another 60 seconds for setup and transport. `read` accepts a path and optional one-based offset and line limit. `write` takes path and content. `edit` replaces one exact oldText with newText. Inputs are bounded to 80,000 encoded command bytes, text reads and edits to 2 MiB and ordinary outputs to 32 KiB plus status. Shell timeout targets that process group. Stop ends the Agent's wait and does not guarantee physical cancellation. Never automatically repeat an uncertain command.
+- The frozen cwd is the initial working directory. The VM filesystem outside /workspace is temporary. A short allocation label on each result makes changes visible. Missing directories and failed commands return tool errors. Use the workspace selection endpoint to change cwd while idle.
+- When a Turn completes, a PG trigger sets its use's release time to 30 minutes later. An indexed sweep retires an instance only after its last use expires. The scheduler is unchanged. Notifications accelerate handoff. Polling covers time passing and missed notifications. Use a session-capable PG connection pool for this service, including LISTEN and advisory locks.
+- Unavailable instances retain ownership. A stale check cannot clear a newer outage. The BoxLite adapter checks the exact native identity before stopping it. On Linux it verifies exit of the dedicated BoxLite PID namespace, including detached bubblewrap supervisors left alive by the SDK. It uses a pidfd, matching box sockets, supervisor identity and log inode. Run with visibility of its own child processes. A cleanup failure keeps the allocation blocked.
+- Monitor reserved, starting, retiring, upload, non-null recheck_id and soft-deleted workspaces with a pool ID. On an unresolved outage isolate the old host and positively verify the physical instance, pending create requests, and all remaining writers before operator repair. Never repoint a backend ID to a different runtime home or drop an ownership row on timeout. A crashed file service must establish closure before calling finishUpload. reserveUpload and finishUpload are trusted internal coordination APIs only.
+- For upgrades, drain all Workers and existing jobs before migrating. Apply the same revision to all roles. The migration replaces the tool admission function and installs workspace ownership. Before removing an execution backend, retire its allocations while the service and management credentials are still available.
+
+## Acceptance
+
+```sh
+npm run typecheck
+PMA_TEST_DATABASE_URL="$DISPOSABLE_DATABASE_URL" \
+PMA_TEST_BOXLITE_IMAGE="$PMA_BOXLITE_IMAGE" \
+PMA_TEST_KAFKA_BROKERS="$TEST_BROKERS" \
+npm test -- --maxWorkers=2
+```
+
+Without test brokers the VM test uses direct PG. To test CephFS supply PMA_TEST_CEPH_ROOT, PMA_TEST_CEPH_POOL, PMA_TEST_CEPH_FS and PMA_TEST_CEPH_GROUP for a dedicated initialized test pool. PMA_TEST_CEPH_SECOND selects an independent mount of that same filesystem for the second VM. The Cube protocol test uses a local fixture. It does not certify a live Cube deployment.

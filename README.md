@@ -2,6 +2,10 @@
 
 This prototype runs Pi Durable 1.10.0 with direct PostgreSQL and Kafka-backed implementations of its public `Storage` interface. The PostgreSQL schema follows Pi's SQLite model. Entries are appended, task and submission records hold their latest values, and documents retain bases and deltas according to Pi's document policy. A fork keeps its parent's entry IDs and cutoff.
 
+## Managed sandbox tools
+
+Use the [sandbox runbook](docs/sandboxes.md) to start the private execution service and enable Bash, read, write and edit on Workers. [Workspace ownership](docs/adr/0004-workspace-sandboxes.md) covers shared compute, persistence, handoff and idle expiry. Pure conversation does not allocate a VM.
+
 ## Accounts and private workspaces
 
 The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/docs/plugins/username) with PostgreSQL. Keep the authentication secret on this role and the provisioning console. No separate identity service is required. Set the following environment variables.
@@ -34,6 +38,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 |---|---|
 | POST `/members/{userId}/add`, `/disable`, `/enable` | Enterprise admin only. Add an existing user or change their membership. Send an empty JSON object |
 | GET or POST `/workspaces` | List private workspaces or create one with a name |
+| POST `/workspaces/{id}/delete` | Retire an owned non-default workspace. Send an empty JSON object. Physical cleanup follows asynchronously |
 | GET `/sessions` | List assigned Sessions and their active Turns |
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId and cwd |
 | POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content |
@@ -213,7 +218,7 @@ A live Pi Task keeps the first committed value for each `api.memo()` key. On ret
 
 The execution service returns the admission decision to the Worker. PG checks the Session epoch, pending fence, live Turn lease, Stop and deadline under the same lock used by handoff. It synchronously reserves one operation per Task and returns the Turn's frozen workspace only to the winner. No Session-log projection wait is needed. The dispatch callback runs after commit and should return on Guest admission. A duplicate waits for the original result. A lost response may mean the effect already happened. Never retry a non-idempotent downstream action after an uncertain send. A crash after reservation can also leave an operation undispatched. Use a finite deadline and bound transport waits. A null deadline is only suitable for signal-only jobs that have another completion or cancellation path.
 
-The trusted callback receiver uses `new ToolReplies(pool)`, passes the original address and result text to `accept()`, and calls `close()` on shutdown. The first valid reply fills `tool_operations.result` synchronously and sends coalesced hints on a separate connection every 5 ms. Only a result can signal the sleeping tool. PG admission time decides timeliness even when the Worker starts after the deadline. The projected terminal Task removes the operation row and rejects later dispatch. The library supplies the admission and callback logic. The embedding service supplies authenticated transport and the Guest integration.
+The trusted callback receiver uses `new ToolReplies(pool)`, passes the original address and result text to `accept()`, and calls `close()` on shutdown. The first valid reply fills `tool_operations.result` synchronously and sends coalesced hints on a separate connection every 5 ms. Only a result can signal the sleeping tool. PG admission time decides timeliness even when the Worker starts after the deadline. The projected terminal Task removes the operation row and rejects later dispatch. The library supplies the admission and callback logic. The sandbox role supplies authenticated transport and the guest integration for managed tools. Embedders can supply their own trusted dispatch callbacks.
 
 For a remote wrapper with `replay: "safe"`, the Worker observes the committed Task memo before submission. After admission, `jobs.wait` allows up to 500 ms for a saved result to reach the current invocation, bounded by the original deadline. Fast replies skip Pi sleep and signal commits. Use this replay policy only when resubmitting the same operation to the execution service is safe. Other wrappers request Pi sleep immediately.
 
@@ -270,7 +275,7 @@ For each projected partition the first retained offset is the lesser of its PG n
 
 ### Matched upgrade
 
-Drain writers, pending fences and edits before migrating the workspace contract. Upgrade all roles together. Migration removes the old backend field from Session defaults and saved Turn snapshots in one transaction, preserving workspace IDs and directories. Physical sandbox allocation remains outside this library.
+Drain writers, pending fences and edits before migrating the workspace contract. Upgrade all roles together. Migration removes the old backend field from Session defaults and saved Turn snapshots in one transaction, preserving workspace IDs and directories. The sandbox role owns physical allocation. Drain existing tools before upgrading the admission function.
 
 History ranges require PostgreSQL 14 or newer. Drain writers and pending fences before migrating. The migration expands existing inheritance chains and checks their endpoints in one transaction. Upgrade readers and writers together. Rolling back after editing requires a matching backup taken before cutover.
 

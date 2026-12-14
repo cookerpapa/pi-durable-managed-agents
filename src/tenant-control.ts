@@ -185,6 +185,15 @@ export class TenantControl {
                 } else throw new ControlError(404);
                 return { ok: true };
             }
+            if (resource === "workspaces" && method === "POST" && operation === "delete" && parts.length === 3) {
+                const result = await db.query(
+                    `UPDATE pma_platform.workspaces SET deleted_at=coalesce(deleted_at,clock_timestamp())
+                     WHERE tenant_id=$1 AND assigned_user_id=$2 AND workspace_id=$3 AND name<>'Default'`,
+                    [tenantId, userId, uuid(target)],
+                );
+                if (!result.rowCount) throw new ControlError(404);
+                return { ok:true };
+            }
             if (resource === "workspaces" && parts.length === 1) {
                 if (method === "GET")
                     return (

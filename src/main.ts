@@ -37,6 +37,7 @@ function onShutdown(stop: () => Promise<void>): void {
 
 const mode = process.argv[2] ?? "worker";
 const databaseUrl = required("PMA_DATABASE_URL");
+const sandboxSecret = async () => (await readFile(required("PMA_SANDBOX_SECRET_FILE"), "utf8")).trim();
 const workerSecret = async () => (await readFile(required("PMA_WORKER_SECRET_FILE"), "utf8")).trim();
 const pool = new Pool({
     connectionString: databaseUrl, connectionTimeoutMillis: 3000,
@@ -85,6 +86,44 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
             console.error("Provisioning failed. Check input, configuration and existing accounts.");
             process.exitCode=1;
         }finally{await pool.end();}
+    }
+} else if (mode === "sandbox" || mode === "init-storage") {
+    const { WorkspaceStorage } = await import("./workspace-storage.ts");
+    const kind=required("PMA_STORAGE_TYPE");
+    if (kind!=="cephfs" && kind!=="directory") throw Error("Unknown storage type");
+    const storage=new WorkspaceStorage({
+        root:required("PMA_STORAGE_ROOT"), poolId:required("PMA_STORAGE_POOL_ID"),
+        ceph:kind==="cephfs"?{filesystem:required("PMA_CEPH_FS"),group:required("PMA_CEPH_GROUP")}:undefined,
+    });
+    if(mode==="init-storage") {
+        await storage.initialize();
+        await pool.end();
+    } else {
+        await migratePostgres(pool);
+        const { startSandboxService }=await import("./sandbox-service.ts");
+        const backend=required("PMA_SANDBOX_BACKEND");
+        const runtime=required("PMA_SANDBOX_RUNTIME");
+        if(runtime!=="boxlite" && runtime!=="cube")throw Error("Unknown sandbox runtime");
+        if(runtime==="cube" && kind!=="cephfs")throw Error("Cube requires a shared CephFS mount");
+        const provider=runtime==="boxlite"?
+            await (await import("./boxlite.ts")).boxliteProvider({
+                home:required("PMA_BOXLITE_HOME"), image:required("PMA_BOXLITE_IMAGE"),
+                cpus:positiveInteger("PMA_BOXLITE_CPUS",2),memoryMib:positiveInteger("PMA_BOXLITE_MEMORY_MIB",1024)
+            }):
+            await (await import("./cube.ts")).cubeProvider({
+                api:required("PMA_CUBE_API"),envd:required("PMA_CUBE_ENVD_URL"),
+                template:required("PMA_CUBE_TEMPLATE"),user:required("PMA_CUBE_USER"),
+                apiKey:(await readFile(required("PMA_CUBE_KEY_FILE"),"utf8")).trim(),
+                receipts:required("PMA_CUBE_RECEIPTS"),
+            });
+        const service=await startSandboxService({
+            pool,storage,provider,backend,secret:await sandboxSecret(),
+            host:process.env.PMA_SANDBOX_HOST??"127.0.0.1",port:positiveInteger("PMA_SANDBOX_PORT",8321),
+            peers:process.env.PMA_SANDBOX_PEERS?JSON.parse(process.env.PMA_SANDBOX_PEERS):undefined,
+            onError:message=>console.error(message)
+        });
+        console.log("Sandbox execution service listening on port "+service.port);
+        onShutdown(async()=>{await service.close();await pool.end();});
     }
 } else if (mode === "history-gc") {
     const { historyGcPlan, collectHistory } = await import("./history-gc.ts");
@@ -198,7 +237,12 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     }
     const memoryLimit = process.env.PMA_WORKER_MEMORY_MIB
         ? positiveInteger("PMA_WORKER_MEMORY_MIB", 1) * 1024 * 1024 : undefined;
+    const sandbox=process.env.PMA_SANDBOX_URL
+        ? (await import("./sandbox-service.ts")).sandboxClient(process.env.PMA_SANDBOX_URL, await sandboxSecret())
+        : undefined;
+    const { sandboxTools }=await import("./sandbox-tools.ts");
     const worker = startSessionWorker({
+        sessionExtensions:sandbox ? jobs=>[sandboxTools(jobs,sandbox)] : undefined,
         pool,
         models,
         kafka,
@@ -225,5 +269,5 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         clearTimeout(deadline);
     });
 } else {
-    throw new Error("Expected accounts, create-user, create-organization, worker, scheduler, fences, projector, retention or history-gc");
+    throw new Error("Expected accounts, sandbox, init-storage, create-user, create-organization, worker, scheduler, fences, projector, retention or history-gc");
 }

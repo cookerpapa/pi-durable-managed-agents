@@ -1,0 +1,301 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { randomUUID as id } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Pool } from "pg";
+import type { TaskId } from "@earendil-works/pi-durable";
+import { provisionUser } from "../src/authentication.ts";
+import { TenantControl } from "../src/tenant-control.ts";
+import { commandHash, ToolExecutor } from "../src/tool-executor.ts";
+import { ResourceManager } from "../src/resource-manager.ts";
+import { WorkspaceStorage } from "../src/workspace-storage.ts";
+import type { SandboxProvider } from "../src/sandbox-provider.ts";
+import { SessionLeases, migratePostgres, type TurnClaim } from "../src/index.ts";
+import { sandboxClient, startSandboxService } from "../src/sandbox-service.ts";
+
+const db = process.env.PMA_TEST_DATABASE_URL;
+describe.skipIf(!db)("workspace ownership", () => {
+    let pool: Pool,
+        admin: Pool,
+        name: string,
+        dir: string,
+        w: string,
+        storage: WorkspaceStorage,
+        service: ResourceManager;
+    let createCount: number, sent: number, deleted: number, disk: string, state: "running" | "unknown" | "stopped";
+    let provider: SandboxProvider;
+    const sql = async (text: string, ...args: unknown[]) => (await pool.query(text, args)).rows;
+    const current = async () =>
+        (await sql("SELECT * FROM pma_platform.workspace_allocations WHERE workspace_id=$1", w))[0];
+    const uses = () => sql("SELECT * FROM pma_platform.sandbox_turn_uses");
+    const binding = async (turn: string, backend = "local") =>
+        (await sql("SELECT * FROM pma_platform.bind_workspace($1,$2,$3,$4)", w, turn, backend, storage.poolId))[0];
+    const finish = async (l: TurnClaim) =>
+        sql(
+            "UPDATE pma_platform.turns SET state='completed',lease_id=NULL,lease_until=NULL,finished_at=clock_timestamp() WHERE id=$1",
+            l.turn.id,
+        );
+    const expire = () => sql("UPDATE pma_platform.sandbox_turn_uses SET release_at=now() WHERE release_at IS NOT NULL");
+    const executor = (backend = "local") =>
+        new ToolExecutor(
+            pool,
+            async () => {
+                sent++;
+            },
+            { backend, storage: storage.poolId },
+        );
+    function request(l: TurnClaim, task = 17) {
+        const command = { name: "bash", arguments: { command: "pwd" } };
+        return {
+            address: {
+                sessionId: l.sessionId,
+                id: id(),
+                taskId: task as TaskId,
+                epoch: l.epoch,
+                deadline: Date.now() + 60000,
+                commandHash: commandHash(command),
+            },
+            epoch: l.epoch,
+            leaseId: l.leaseId,
+            command,
+        };
+    }
+    let start: () => Promise<TurnClaim>;
+    beforeEach(async () => {
+        const url = new URL(db!);
+        admin = new Pool({ connectionString: db });
+        name = "manager_" + id().replaceAll("-", "");
+        await admin.query("CREATE DATABASE " + name);
+        url.pathname = "/" + name;
+        pool = new Pool({ connectionString: url.href, max: 18 });
+        await migratePostgres(pool);
+        const { userId } = await provisionUser(
+            { pool, secret: id(), origin: "https://test.invalid" },
+            { username: "tester", password: id() },
+        );
+        const [workspace] = await sql(
+            "SELECT workspace_id,tenant_id FROM pma_platform.workspaces WHERE assigned_user_id=$1",
+            userId,
+        );
+        w = workspace.workspace_id;
+        const tc = new TenantControl(pool, { agent: { model: { provider: "fake", modelId: "faux-1" } } });
+        const leases = new SessionLeases(pool, 30000);
+        start = async () => {
+            const sessionId = id();
+            await tc.request({ tenantId: workspace.tenant_id, userId }, "POST", ["sessions"], {
+                sessionId,
+                requestKey: id(),
+                workspaceId: w,
+                content: "test",
+                mode: "steer",
+            });
+            const [a] = await leases.claimBatch(1, [], sessionId);
+            return a;
+        };
+        state = "running";
+        sent = 0;
+        createCount = 0;
+        deleted = 0;
+        dir = await mkdtemp(join(tmpdir(), "manager-"));
+        storage = new WorkspaceStorage({ root: dir, poolId: id() });
+        await storage.initialize();
+        provider = {
+            async create(_, v) {
+                createCount++;
+                disk = v.path;
+                return "box";
+            },
+            async inspect() {
+                return state;
+            },
+            async find() {
+                return undefined;
+            },
+            async destroy() {
+                deleted++;
+            },
+            async execute(_, p) {
+                const payload = JSON.parse(Buffer.from(p.args.at(-1)!, "base64").toString());
+                if (typeof payload === "string") return readFile(join(disk, payload), "utf8");
+                sent++;
+                return JSON.stringify({ text: "ok", isError: false });
+            },
+            async close() {},
+        };
+        service = new ResourceManager({ pool, storage, provider, backend: "local" });
+    });
+    afterEach(async () => {
+        await service.close();
+        await pool.end();
+        await admin.query("DROP DATABASE " + name);
+        await admin.end();
+        await rm(dir, { recursive: true, force: true });
+    });
+    it("excludes first boot during an authorized direct upload, then routes writes through the Guest", async () => {
+        const [account] = await sql(
+            "SELECT tenant_id,assigned_user_id FROM pma_platform.workspaces WHERE workspace_id=$1",
+            w,
+        );
+        const actor = { workspaceId: w, tenantId: account.tenant_id, userId: account.assigned_user_id };
+        await expect(service.reserveUpload({ ...actor, userId: id() })).rejects.toThrow();
+        const reservation = await service.reserveUpload(actor);
+        if (reservation.route !== "direct") throw Error("Expected upload reservation");
+        expect(createCount).toBe(0);
+        expect((await service.reserveUpload(actor)).route).toBe("wait");
+        const a = await start(),
+            req = request(a);
+        await expect(executor().submit(req)).rejects.toMatchObject({ code: "PMA90" });
+        expect(await sql("SELECT FROM pma_platform.tool_operations")).toHaveLength(0);
+        expect(await service.finishUpload(id())).toBe(false);
+        expect(await service.finishUpload(reservation.allocation)).toBe(true);
+        expect(await executor().submit(req)).toBe("accepted");
+        await service.sweep();
+        expect((await service.reserveUpload(actor)).route).toBe("guest");
+        expect(await service.finishUpload(reservation.allocation)).toBe(false);
+        expect((await current()).phase).toBe("ready");
+    });
+    it("shares concurrent first use, keeps the other Turn, and retires only once", async () => {
+        const [a, b] = [await start(), await start()];
+        const [l, r] = await Promise.all([binding(a.turn.id), binding(b.turn.id)]);
+        expect(r.target).toBe(l.target);
+        const second = new ResourceManager(service.options);
+        await Promise.all([service.reconcile(l.target), second.reconcile(r.target)]);
+        expect(createCount).toBe(1);
+        expect((await current()).phase).toBe("ready");
+        expect((await binding(a.turn.id)).target).toBe(l.target);
+        expect(await uses()).toHaveLength(2);
+        await finish(a);
+        expect(
+            (
+                await sql(
+                    "SELECT u.release_at-t.finished_at=interval '30 minutes' AS ok FROM pma_platform.sandbox_turn_uses u JOIN pma_platform.turns t ON t.id=u.turn_id WHERE t.id=$1",
+                    a.turn.id,
+                )
+            )[0].ok,
+        ).toBe(true);
+        await expire();
+        await service.sweep();
+        expect(await uses()).toHaveLength(1);
+        expect(deleted).toBe(0);
+        await finish(b);
+        await expire();
+        await Promise.all([service.sweep(), second.sweep()]);
+        expect(deleted).toBe(1);
+        expect(await current()).toBeUndefined();
+        await second.close();
+    });
+    it("settles overlapping completions and blocks direct uploads on an unreachable host", async () => {
+        const [a, b] = [await start(), await start()];
+        const { target } = await binding(a.turn.id);
+        await binding(b.turn.id);
+        const live = (await service.reconcile(target))!;
+        state = "unknown";
+        await service.unavailable(live);
+        const old = (await current()).recheck_id;
+        await service.unavailable(live);
+        await sql("update pma_platform.workspace_allocations set recheck_id=null where recheck_id=$1", old);
+        expect((await current()).recheck_id).toBeTruthy();
+        expect(
+            (await sql("select route from pma_platform.bind_workspace($1,null,'local',$2)", w, storage.poolId))[0]
+                .route,
+        ).toBe("unavailable");
+        await Promise.all([finish(a), finish(b)]);
+        await expire();
+        await service.sweep();
+        expect((await current()).phase).toBe("retiring");
+        expect(deleted).toBe(0);
+        state = "running";
+        await service.sweep();
+        expect(deleted).toBe(1);
+    });
+    it("does not retry an uncertain create or turn an empty lookup into physical absence", async () => {
+        const a = await start();
+        provider.create = async () => {
+            createCount++;
+            throw Error("response lost");
+        };
+        await binding(a.turn.id);
+        await service.sweep();
+        await service.sweep();
+        expect(createCount).toBe(1);
+        expect((await current()).phase).toBe("starting");
+        await finish(a);
+        await expire();
+        await service.sweep();
+        expect((await current()).phase).toBe("retiring");
+        expect(deleted).toBe(0);
+    });
+    it("never reopens a deleted workspace when creation completes late", async () => {
+        const { target } = await binding((await start()).turn.id);
+        provider.create = async () => {
+            await sql("UPDATE pma_platform.workspaces SET deleted_at=now() WHERE workspace_id=$1", w);
+            return "late";
+        };
+        expect(await service.reconcile(target)).toBeUndefined();
+        expect(deleted).toBe(1);
+        expect(await current()).toBeUndefined();
+        await service.sweep();
+        expect(
+            (await sql("SELECT storage_receipt FROM pma_platform.workspaces WHERE workspace_id=$1", w))[0]
+                .storage_receipt,
+        ).toBeNull();
+    });
+    it("never sends a duplicate operation, an expired lease or a call waiting past its deadline", async () => {
+        const a = await start();
+        const x = executor();
+        const first = request(a);
+        expect(await x.submit(first)).toBe("accepted");
+        expect(await x.submit(first)).toBe("duplicate");
+        expect(await x.submit({ ...first, leaseId: id() })).toBe("fenced");
+        await service.sweep();
+        const lock = await pool.connect();
+        try {
+            await lock.query("BEGIN");
+            await lock.query("SELECT FROM pma_platform.workspace_allocations FOR UPDATE");
+            const late = request(a, 18);
+            late.address.deadline = Date.now() + 180;
+            const result = x.submit(late).catch((e) => e.code);
+            await lock.query("select pg_sleep(0.25)");
+            await lock.query("commit");
+            expect(["PMA91", "expired"]).toContain(await result);
+        } finally {
+            await lock.query("ROLLBACK");
+            lock.release();
+        }
+        expect(sent).toBe(1);
+        expect(await sql("select from pma_platform.tool_operations")).toHaveLength(1);
+    });
+    it("routes to the existing owner before admission and leaves an ambiguous send unknown", async () => {
+        const a = await start(),
+            secret = id();
+        const server = await startSandboxService({ ...service.options, secret });
+        const other = await startSandboxService({
+            ...service.options,
+            backend: "other",
+            secret,
+            peers: { local: "http://127.0.0.1:" + server.port },
+        });
+        try {
+            const { target } = await binding(a.turn.id);
+            await server.manager.reconcile(target);
+            const client = sandboxClient("http://127.0.0.1:" + other.port, secret);
+            const r = request(a);
+            provider.execute = async () => {
+                sent++;
+                state = "unknown";
+                throw Error("guest response lost");
+            };
+            expect(await client(r)).toBe("accepted");
+            expect(await client(r)).toBe("duplicate");
+            await expect.poll(async () => (await current()).recheck_id).toBeTruthy();
+            await expect
+                .poll(async () => JSON.parse((await sql("select result from pma_platform.tool_operations"))[0].result))
+                .toMatchObject({ isError: true, text: expect.stringContaining("Outcome unknown") });
+            expect(sent).toBe(1);
+        } finally {
+            await other.close();
+            await server.close();
+        }
+    });
+});

@@ -1,0 +1,7 @@
+{
+  "name": "pma-sandbox-backends",
+  "private": true,
+  "dependencies": {
+    "@boxlite-ai/boxlite": "0.16.4"
+  }
+}
