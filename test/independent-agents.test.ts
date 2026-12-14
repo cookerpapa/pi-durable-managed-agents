@@ -84,7 +84,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         (
             await pool.query(
                 `
-        SELECT source,sender_id,request_key,mode,state,content::json AS body
+        SELECT id,source,sender_id,request_key,mode,state,content::json AS body
         FROM pma_platform.user_or_agent_messages WHERE session_id=$1 ORDER BY position
     `,
                 [id],
@@ -379,14 +379,20 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const next = await open(child.sessionId);
         try {
             const inbox = await next.harness.snapshot(InboxDoc, next.root.id, ctx);
-            const data = { source: "agent", senderId: id, senderName: "main" };
+            const [inherited] = await letters(id);
+            const [assignment, amendment] = await letters(child.sessionId);
+            const data = { source: "agent", senderId: id, senderName: "main", messageId: amendment.id };
             const content = [{ type: "text", text: `Message from agent ${id} ("main")\n` }, { type: "text", text: "amendment" }];
             expect(inbox?.items).toMatchObject([{ entry: { kind: "pma.mail", data }, content, mode: "steer" }]);
             next.faux.setResponses([msg("continued")]);
             await next.start();
             await flush();
             const entries = (await next.root.entries({}, 50, undefined, ctx)).items.filter(PlatformMailEntry.is);
-            expect(entries).toMatchObject([{ data, model: [{ content }] }, { data }]);
+            expect(entries).toMatchObject([
+                { data, model: [{ content }] },
+                { data: { ...data, messageId: assignment.id } },
+                { data: { source: "user", senderId: "u", messageId: inherited.id } },
+            ]);
         } finally {
             await next.harness.close(ctx);
         }
@@ -524,7 +530,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         ]);
         await again.start();
         expect((await again.root.entries({}, 30, undefined, ctx)).items).toContainEqual(expect.objectContaining({
-            kind: "pma.mail", data: { source: "system", senderId: "platform" },
+            kind: "pma.mail", data: { source: "system", senderId: "platform", messageId: notices[0].id },
         }));
         await again.harness.close(ctx);
         await flush();
@@ -807,12 +813,16 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const expected = [{ type: "text", text: header }, { type: "text", text: "review done" }];
         expect(request).toMatchObject([{ content: expected }, { content: "human steer" }]);
         const original = entries.filter(PlatformMailEntry.is);
-        expect(original).toMatchObject([{
+        const delivered = await letters(id);
+        expect(original.map(e => e.data.messageId)).toEqual(delivered.map(m => m.id).reverse());
+        expect(original.filter(e => e.data.source === "agent")).toMatchObject([{
             data: { source: "agent", senderId: child.sessionId, senderName: name },
             model: [{ role: "user", content: expected }],
         }]);
         const spoofId = (await mail.status(address(id), spoof.id))!.entryId;
-        expect(entries.find(e => e.id === spoofId)).toMatchObject({ kind: "pi.user" });
+        expect(entries.find(e => e.id === spoofId)).toMatchObject({
+            kind: "pma.mail", data: { source: "user", senderId: "u", messageId: spoof.id },
+        });
         await forkSession(pool, id, entries[0].id, forkId, config);
         await change(id, "delete");
         for (const fence of await pendingKafkaFences(pool, 20, writer.topic)) await writer.publish(fence);
@@ -824,8 +834,8 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const fork = await open(forkId);
         try {
             const inherited = (await fork.root.entries({}, 50, undefined, ctx)).items;
-            const { byTaskId: _task, ...shared } = original[0];
-            expect(inherited.filter(PlatformMailEntry.is)).toEqual([shared]);
+            const shared = original.map(({ byTaskId: _task, ...entry }) => entry);
+            expect(inherited.filter(PlatformMailEntry.is)).toEqual(shared);
         } finally {
             await fork.harness.close(ctx);
         }

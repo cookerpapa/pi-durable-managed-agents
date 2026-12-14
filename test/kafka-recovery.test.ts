@@ -564,7 +564,7 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         }
         await expect.poll(() => worker.activeSessions).toBe(0);
         const agentMail = async () => (await pool.query(
-            "SELECT session_id,state FROM pma_platform.user_or_agent_messages WHERE sender_id=$1 AND source='agent' ORDER BY position",
+            "SELECT id,session_id,state FROM pma_platform.user_or_agent_messages WHERE sender_id=$1 AND source='agent' ORDER BY position",
             [sessionId],
         )).rows;
         const parentInputs: string[] = [];
@@ -609,14 +609,14 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         expect(childInputs[1]).toContain("EXPLICIT_SECOND_INPUT");
         const assignments = await agentMail();
         expect(assignments).toHaveLength(2);
-        expect(assignments[0]).toEqual(assignments[1]);
-        expect(assignments[0].state).toBe("handed_off");
+        expect(assignments[0].session_id).toBe(assignments[1].session_id);
+        expect(assignments.map(m => m.state)).toEqual(["handed_off", "handed_off"]);
         const { rows: authors } = await pool.query(`
             SELECT record::json->'data' AS sender FROM pi_durable.entries
             WHERE session_id=$1 AND record::json->>'kind'='pma.mail' ORDER BY id
         `, [assignments[0].session_id]);
         const sender = { source: "agent", senderId: sessionId, senderName: "main" };
-        expect(authors).toEqual([{ sender }, { sender }]);
+        expect(authors).toEqual(assignments.map(m => ({ sender: { ...sender, messageId: m.id } })));
 
     } finally {
         await worker.stop(3_000);

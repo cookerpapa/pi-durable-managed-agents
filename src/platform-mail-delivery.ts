@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import {
-    ROOT_CONVERSATION_ID, configure, defineEntry, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, UserEntry,
+    ROOT_CONVERSATION_ID, configure, defineEntry, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc,
     type AgentChange, type CommitPublication, type Conversation, type ConversationId, type Harness, type InputSubmissionDraft, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import { platformMailRequestId, type PlatformMailbox } from "./platform-mailbox.ts";
@@ -8,19 +8,21 @@ import type { SessionLease } from "./session-leases.ts";
 import type { MailHints } from "./mail-hints.ts";
 
 type Reservation = Awaited<ReturnType<PlatformMailbox["reserveBatch"]>>[number];
-type Selected = InputSubmissionDraft & { requestId: string };
+type MailData =
+    | { source: "agent"; messageId: string; senderId: string; senderName: string }
+    | { source: "user" | "schedule" | "system"; messageId: string; senderId: string };
+type Selected = InputSubmissionDraft & { requestId: string; entry: { kind: string; data: MailData } };
 
-export const PlatformMailEntry = defineEntry<
-    | { source: "agent"; senderId: string; senderName: string }
-    | { source: "schedule" | "system"; senderId: string }
->("pma.mail");
+export const PlatformMailEntry = defineEntry<MailData>("pma.mail");
 
 function input(mail: Reservation): Selected {
-    const { source, senderId, senderName, content } = mail;
-    const draft = { type: "input" as const, requestId: platformMailRequestId(mail.id), content };
-    if (source === "user") return draft;
+    const { id: messageId, source, senderId, senderName, content } = mail;
+    const draft = { type: "input" as const, requestId: platformMailRequestId(messageId), content };
     const kind = PlatformMailEntry.kind;
-    if (source !== "agent") return { ...draft, onAbort: "keep", entry: { kind, data: { source, senderId } } };
+    if (source !== "agent") return {
+        ...draft, onAbort: source === "user" ? "withdraw" : "keep",
+        entry: { kind, data: { source, messageId, senderId } },
+    };
     if (!senderName) throw new Error("Missing agent sender name");
 
     // send_message already carries a routing header. Delegated tasks arrive as plain text.
@@ -30,7 +32,7 @@ function input(mail: Reservation): Selected {
     return {
         ...draft, onAbort: "keep",
         content: [{ type: "text", text: `${from} (${JSON.stringify(senderName)})\n` }, ...body],
-        entry: { kind, data: { source, senderId, senderName } },
+        entry: { kind, data: { source, messageId, senderId, senderName } },
     };
 }
 
@@ -59,8 +61,7 @@ async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[],
             if (existing) continue;
             const receipt = await tx.createSubmission({ type: "input", conversationId: id, requestId, status: "queued" });
             inbox.items.push({
-                id: receipt.id, mode: "steer", content,
-                ...(mail.entry && { entry: mail.entry }),
+                id: receipt.id, mode: "steer", content, entry: mail.entry,
                 ...(mail.onAbort === "keep" && { onAbort: "keep" as const }),
             });
             continue;
@@ -68,10 +69,9 @@ async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[],
         const at = existing ? inbox.items.findIndex(item => item.id === existing.id) : -1;
         const queued = at < 0 ? undefined : inbox.items[at];
         if (queued?.mode === "write" || (existing && !queued)) throw new Error("Missing queued platform input");
-        const placed = queued ?? mail;
         const entry = await tx.appendEntry(id, {
-            ...(placed.entry ?? { kind: UserEntry.kind }),
-            model: [{ role: "user", content: placed.content, timestamp: now }],
+            ...(queued?.entry ?? mail.entry),
+            model: [{ role: "user", content: queued?.content ?? content, timestamp: now }],
         });
         first ??= entry.id;
         if (existing) {

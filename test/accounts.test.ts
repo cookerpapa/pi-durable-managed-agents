@@ -284,13 +284,24 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
             onError: (e) => errors.push(e),
         });
         try {
-            expect((await call(prefix + "sessions", a.cookie, source)).status).toBe(200);
+            const spoofedId = randomUUID();
+            const response = await call(prefix + "sessions", a.cookie, { ...source, senderId: b.userId, messageId: spoofedId });
+            expect(response.status).toBe(200);
+            const accepted = await response.json();
+            expect(accepted).toEqual({ sessionId: source.sessionId, messageId: expect.any(String) });
+            expect(accepted.messageId).not.toBe(spoofedId);
+            expect(await (await call(prefix + "sessions", a.cookie, source)).json()).toEqual(accepted);
             await expect
                 .poll(
                     async () => (await pool.query("SELECT FROM pma_platform.turns WHERE state='completed'")).rowCount,
                     { timeout: 5000 },
                 )
                 .toBe(2);
+            const { rows: inputs } = await pool.query(`
+                SELECT record::json->'data' AS mail FROM pi_durable.entries
+                WHERE session_id=$1 AND record::json->>'kind'='pma.mail'
+            `, [source.sessionId]);
+            expect(inputs).toEqual([{ mail: { source: "user", senderId: a.userId, messageId: accepted.messageId } }]);
             const [child] = await listAgents(pool, source.sessionId);
             expect(child.parentSessionId).toBe(source.sessionId);
             const answer = Number(

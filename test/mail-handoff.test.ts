@@ -4,7 +4,7 @@ import { ROOT_CONVERSATION_ID, type Harness } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-    createPlatformMailDelivery, listAgents, migratePostgres, PlatformMailbox, PlatformTurns,
+    createPlatformMailDelivery, listAgents, migratePostgres, PlatformMailbox, PlatformMailEntry, PlatformTurns,
     SessionLeases, type TurnClaim,
 } from "../src/index.ts";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
@@ -323,7 +323,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
     });
 
     it.each(["reserved", "queued", "placed"])("takes over a %s steer batch without repeating the tool or inputs", async (cut) => {
-        const { initial, start, send, status, claims, records, turn, takeover, flush, executions } = await scenario();
+        const { first, initial, start, send, status, claims, records, turn, takeover, flush, executions } = await scenario();
         const second = await send("M2", "steer");
         const paired = await send("M2b", "steer");
         initial.faux.setResponses([tool(), fauxAssistantMessage("Done")]);
@@ -348,6 +348,9 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             await replacement.harness.waitForIdle(context);
             await flush();
             expect(requests).toEqual([["M1","M2","M2b"], ["M1","M2","M2b","M3"]]);
+            const history = await replacement.root.entries({ order: "ascending" }, 50, undefined, context);
+            expect(history.items.filter(PlatformMailEntry.is).map(e => e.data.messageId))
+                .toEqual([first.id, second.id, paired.id, third.id]);
             expect(executions()).toBe(1);
             expect((await status(paired))?.submissionStatus).toBe("done");
             expect((await status(second))?.submissionStatus).toBe("done");

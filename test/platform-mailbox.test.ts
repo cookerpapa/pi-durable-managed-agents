@@ -7,6 +7,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/provid
 import {
     createPlatformMailDelivery,
     migratePostgres,
+    PlatformMailEntry,
     PlatformMailbox,
     platformMailRequestId,
     PostgresStorage,
@@ -104,6 +105,38 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
             expect((await mailbox.pendingUser(address, "alice"))).toEqual([]);
             expect(inputs).toEqual([["Reordered first"], ["Reordered first", "Original first"]]);
         } finally {
+            await harness.close(context);
+        }
+    });
+
+    it("matches identical inputs to their own delivery IDs as each leaves the pending view", async () => {
+        const address = target();
+        const first = await mailbox.accept(address, user("one", "same"));
+        const second = await mailbox.accept(address, user("two", "same"));
+        expect(second.id).not.toBe(first.id);
+        const { root, harness, delivery, faux } = await openWorker(address);
+        const pending = async () => (await mailbox.pendingUser(address, "alice")).map(m => m.id);
+        const adopted = async () => (await root.entries({ order: "ascending" }, 50, undefined, context)).items
+            .filter(PlatformMailEntry.is).map(e => e.data.messageId);
+        let release!: (answer: AssistantMessage) => void;
+        const held = new Promise<AssistantMessage>(resolve => { release = resolve; });
+        try {
+            faux.setResponses([() => held, fauxAssistantMessage("ok")]);
+            expect(await pending()).toEqual([first.id, second.id]);
+            await delivery.deliverIdle(root.id, context);
+            expect(await mailbox.status(address, first.id)).toMatchObject({ submissionStatus: "placed" });
+            expect(await pending()).toEqual([second.id]);
+            expect(await adopted()).toEqual([first.id]);
+            release(fauxAssistantMessage("ok"));
+            await root.waitForIdle(context);
+            await delivery.deliverReserved(context);
+            await root.waitForIdle(context);
+            expect(await pending()).toEqual([]);
+            expect(await adopted()).toEqual([first.id, second.id]);
+            const inputs = (await root.context(context)).messages.filter(m => m.role === "user");
+            expect(inputs).toEqual([first, second].map(() => ({ role: "user", content: "same", timestamp: expect.any(Number) })));
+        } finally {
+            release(fauxAssistantMessage("ok"));
             await harness.close(context);
         }
     });
@@ -283,7 +316,7 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
             await worker.root.waitForIdle(context);
             expect(await mailbox.status(address, scheduled.id)).toMatchObject({ state: "handed_off", submissionStatus: "done" });
             expect((await worker.root.entries({}, 10, undefined, context)).items).toContainEqual(expect.objectContaining({
-                kind: "pma.mail", data: { source: "schedule", senderId: "daily-plan" },
+                kind: "pma.mail", data: { source: "schedule", senderId: "daily-plan", messageId: scheduled.id },
             }));
         } finally {
             await worker.harness.close(context);
