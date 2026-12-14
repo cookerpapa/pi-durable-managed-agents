@@ -164,6 +164,8 @@ The root Conversation takes a batch at each input boundary.
 
 Each input keeps a separate request ID, Submission and Entry. The Worker tracks reservations through `harness.observeCommits`. A replacement reuses the projected receipts and outstanding reservations. If a failed run left inputs queued, one Pi transaction places those inputs and starts their generation.
 
+Human input keeps Pi's `pi.user` kind. Agent, schedule and system inputs use Pi's custom input Entry `pma.mail`. Its `data` holds `source` and `senderId`. Agent mail also records the sender's family name as `senderName`, with `main` for the root. Assignments and explicit messages put the name and Session UUID in a separate leading text block for the model. The transcript can use the structured fields for attribution and the remaining blocks for the body. Treat these fields as historical labels only. A fork retains them even after collection of the original mailbox. Earlier Entries are unchanged.
+
 Use `PlatformTurns.configure` with the Session address to set the desired model, thinking level and instructions. Each managed agent sets its workspace through its own Session's root. Each new run applies its Conversation's settings to `pi.agent` in the input commit. A steer during a run and a resumed generation retain the settings already in use. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
 
 Native `Submission.entry` determines whether a message has been placed in history. `status()` returns the platform message ID and the native receipt and Entry ID if available. `pendingUser()` omits messages once Pi has placed them. A combined history loader can pass its PostgreSQL snapshot client to `pendingUser()` so both parts of the page use the same snapshot.

@@ -282,6 +282,9 @@ describe.skipIf(!connectionString)("platform mail admission", () => {
             await worker.delivery.deliverIdle(worker.root.id, context);
             await worker.root.waitForIdle(context);
             expect(await mailbox.status(address, scheduled.id)).toMatchObject({ state: "handed_off", submissionStatus: "done" });
+            expect((await worker.root.entries({}, 10, undefined, context)).items).toContainEqual(expect.objectContaining({
+                kind: "pma.mail", data: { source: "schedule", senderId: "daily-plan" },
+            }));
         } finally {
             await worker.harness.close(context);
         }

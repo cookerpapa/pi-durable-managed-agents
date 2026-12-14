@@ -8,7 +8,7 @@ export { PostgresStorage } from "./storage.ts";
 export { createSubagentExtension } from "./subagent.ts";
 export { createUserMailbox, type UserMailMode } from "./user-mailbox.ts";
 export { PlatformMailbox, platformMailRequestId, type MailTarget, type MailDraft } from "./platform-mailbox.ts";
-export { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
+export { createPlatformMailDelivery, PlatformMailEntry } from "./platform-mail-delivery.ts";
 export { PlatformTurns } from "./platform-turns.ts";
 export type { PlatformTurn, AgentSettings, TurnConfiguration, WorkspaceChoice } from "./turn-record.ts";
 export { SessionLeases, SessionLeaseLost, type SessionLease, type TurnClaim } from "./session-leases.ts";

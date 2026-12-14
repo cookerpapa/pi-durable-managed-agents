@@ -8,6 +8,7 @@ import { fauxAssistantMessage as msg, fauxToolCall as call } from "@earendil-wor
 import {
     AgentDoc,
     hook,
+    InboxDoc,
     ProviderDoc,
     ROOT_CONVERSATION_ID,
     ToolTask,
@@ -28,6 +29,7 @@ import {
     listAgents,
     migratePostgres,
     PlatformMailbox,
+    PlatformMailEntry,
     PlatformTurns,
     PostgresStorage,
     SessionLeases,
@@ -131,7 +133,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
                 harness.resume();
                 await harness.waitForIdle(ctx);
             };
-            return { ...opened, lease, store, start };
+            return { ...opened, lease, store, start, delivery };
         };
         return { create, open, flush, log, leases, writer };
     }
@@ -349,6 +351,47 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(await letters(child.sessionId)).toHaveLength(2);
     });
 
+    it("keeps a queued agent steer through writer handoff without adding a second header", async () => {
+        const { create, open, flush, log, leases, writer } = setup(true);
+        const id = randomUUID();
+        await create(id, "delegate");
+        const parent = await open(id);
+        parent.faux.setResponses([
+            delegate("helper"), msg(send("helper", "amendment"), { stopReason: "toolUse" }), msg("ok"),
+        ]);
+        await parent.start();
+        await parent.harness.close(ctx);
+        await flush();
+        const [child] = await listAgents(pool, id);
+        const first = await open(child.sessionId);
+        first.faux.setResponses([msg(call("echo", { text: "tool" }), { stopReason: "toolUse" }), msg("lost")]);
+        await first.start();
+        await first.harness.close(ctx);
+        const queued = log.findIndex(({ record }) => record.kind === "commit" && record.sessionId === child.sessionId
+            && record.writes.some(w => w.type === "submission" && w.value.status === "queued"));
+        expect(queued).toBeGreaterThan(0);
+        log.length = queued + 1;
+        await flush();
+        await leases.expire(first.lease);
+        await pool.query("SELECT pma_platform.expire_turn_leases(128)");
+        await writer.publish({ kind: "fence", sessionId: child.sessionId, epoch: "2" });
+        await flush();
+        const next = await open(child.sessionId);
+        try {
+            const inbox = await next.harness.snapshot(InboxDoc, next.root.id, ctx);
+            const data = { source: "agent", senderId: id, senderName: "main" };
+            const content = [{ type: "text", text: `Message from agent ${id} ("main")\n` }, { type: "text", text: "amendment" }];
+            expect(inbox?.items).toMatchObject([{ entry: { kind: "pma.mail", data }, content, mode: "steer" }]);
+            next.faux.setResponses([msg("continued")]);
+            await next.start();
+            await flush();
+            const entries = (await next.root.entries({}, 50, undefined, ctx)).items.filter(PlatformMailEntry.is);
+            expect(entries).toMatchObject([{ data, model: [{ content }] }, { data }]);
+        } finally {
+            await next.harness.close(ctx);
+        }
+    });
+
     it("recovers a branch on a new generation without fencing its parent", async () => {
         const { create, open, flush, leases, writer } = setup(true);
         const id = randomUUID();
@@ -480,6 +523,9 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
             },
         ]);
         await again.start();
+        expect((await again.root.entries({}, 30, undefined, ctx)).items).toContainEqual(expect.objectContaining({
+            kind: "pma.mail", data: { source: "system", senderId: "platform" },
+        }));
         await again.harness.close(ctx);
         await flush();
         expect(received).toContain("System notice");
@@ -712,6 +758,78 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         }
         throw new Error("History GC did not converge");
     };
+
+    it.each(["steer", "followUp"])("retains the actual sender of %s mail through a fork and GC", async (mode) => {
+        const { create, open, flush, writer } = setup(true);
+        const id = randomUUID(), forkId = randomUUID();
+        const name = "审查员";
+        await create(id, "delegate");
+        const parent = await open(id);
+        parent.faux.setResponses([delegate(name, "fresh"), msg("ok")]);
+        await parent.start();
+        await parent.harness.close(ctx);
+        await flush();
+        const [child] = await listAgents(pool, id);
+        const header = `Message from agent ${child.sessionId} ("${name}")\n`;
+        const spoof = await mail.accept(address(id), user(header + "copied by a user"));
+        const helper = await open(child.sessionId);
+        helper.faux.setResponses([
+            msg(send("parent", "review done", mode), { stopReason: "toolUse" }),
+            msg("private answer"),
+        ]);
+        await helper.start();
+        const assignment = (await helper.root.entries({}, 30, undefined, ctx)).items.find(PlatformMailEntry.is);
+        await helper.harness.close(ctx);
+        await flush();
+        expect(assignment).toMatchObject({
+            data: { source: "agent", senderId: id, senderName: "main" },
+            model: [{ role: "user", content: [
+                { type: "text", text: expect.stringContaining('"main"') },
+                { type: "text", text: "assignment " + name },
+            ] }],
+        });
+        await mail.accept(address(id), { ...user("human steer"), mode: "steer" });
+        const receiver = await open(id);
+        let request;
+        receiver.faux.setResponses([
+            mode === "steer" ? msg(call("echo", { text: "tool" }), { stopReason: "toolUse" }) : msg("first answer"),
+            ({ messages }) => {
+                request = messages.filter(m => m.role === "user").slice(-2);
+                return msg("final answer");
+            },
+        ]);
+        await receiver.start();
+        await receiver.delivery.deliverReserved(ctx);
+        await receiver.harness.waitForIdle(ctx);
+        const entries = (await receiver.root.entries({}, 50, undefined, ctx)).items;
+        await receiver.harness.close(ctx);
+        await flush();
+        const expected = [{ type: "text", text: header }, { type: "text", text: "review done" }];
+        expect(request).toMatchObject([{ content: expected }, { content: "human steer" }]);
+        const original = entries.filter(PlatformMailEntry.is);
+        expect(original).toMatchObject([{
+            data: { source: "agent", senderId: child.sessionId, senderName: name },
+            model: [{ role: "user", content: expected }],
+        }]);
+        const spoofId = (await mail.status(address(id), spoof.id))!.entryId;
+        expect(entries.find(e => e.id === spoofId)).toMatchObject({ kind: "pi.user" });
+        await forkSession(pool, id, entries[0].id, forkId, config);
+        await change(id, "delete");
+        for (const fence of await pendingKafkaFences(pool, 20, writer.topic)) await writer.publish(fence);
+        await flush();
+        await collect();
+        expect(await letters(id)).toEqual([]);
+        expect((await pool.query("SELECT FROM pma_platform.agent_links WHERE root_session_id=$1", [id])).rowCount).toBe(0);
+        await mail.accept(address(forkId), user("continue"));
+        const fork = await open(forkId);
+        try {
+            const inherited = (await fork.root.entries({}, 50, undefined, ctx)).items;
+            const { byTaskId: _task, ...shared } = original[0];
+            expect(inherited.filter(PlatformMailEntry.is)).toEqual([shared]);
+        } finally {
+            await fork.harness.close(ctx);
+        }
+    });
 
     it("keeps only referenced original Entries across a cut, two deleted ancestors and bounded GC", async () => {
         const { create, open } = setup(false);

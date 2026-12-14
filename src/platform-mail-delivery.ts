@@ -1,14 +1,38 @@
 import type { Context } from "@earendil-works/chord/context";
 import {
-    ROOT_CONVERSATION_ID, configure, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, UserEntry,
-    type AgentChange, type CommitPublication, type Conversation, type ConversationId, type Harness, type SubmissionId, type Tx,
+    ROOT_CONVERSATION_ID, configure, defineEntry, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, UserEntry,
+    type AgentChange, type CommitPublication, type Conversation, type ConversationId, type Harness, type InputSubmissionDraft, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
-import { platformMailRequestId, type MailDraft, type MailSource, type PlatformMailbox } from "./platform-mailbox.ts";
+import { platformMailRequestId, type PlatformMailbox } from "./platform-mailbox.ts";
 import type { SessionLease } from "./session-leases.ts";
 import type { MailHints } from "./mail-hints.ts";
 
-type Reservation = { id: string; source: MailSource } & Pick<MailDraft, "mode" | "content">;
-type Selected = Reservation & { requestId: string };
+type Reservation = Awaited<ReturnType<PlatformMailbox["reserveBatch"]>>[number];
+type Selected = InputSubmissionDraft & { requestId: string };
+
+export const PlatformMailEntry = defineEntry<
+    | { source: "agent"; senderId: string; senderName: string }
+    | { source: "schedule" | "system"; senderId: string }
+>("pma.mail");
+
+function input(mail: Reservation): Selected {
+    const { source, senderId, senderName, content } = mail;
+    const draft = { type: "input" as const, requestId: platformMailRequestId(mail.id), content };
+    if (source === "user") return draft;
+    const kind = PlatformMailEntry.kind;
+    if (source !== "agent") return { ...draft, onAbort: "keep", entry: { kind, data: { source, senderId } } };
+    if (!senderName) throw new Error("Missing agent sender name");
+
+    // send_message already carries a routing header. Delegated tasks arrive as plain text.
+    const from = "Message from agent " + senderId;
+    const blocks = typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+    const body = blocks.length === 2 && blocks[0].type === "text" && blocks[0].text === from ? blocks.slice(1) : blocks;
+    return {
+        ...draft, onAbort: "keep",
+        content: [{ type: "text", text: `${from} (${JSON.stringify(senderName)})\n` }, ...body],
+        entry: { kind, data: { source, senderId, senderName } },
+    };
+}
 
 async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[], steer: boolean, change?: AgentChange) {
     const id = recipient.id;
@@ -17,8 +41,8 @@ async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[],
     const inbox = await tx.doc(InboxDoc, id);
     if (change) await configure(tx, id, change);
     if (selected.length === 1 && !inbox.items.length) {
-        const { content, requestId } = selected[0];
-        return recipient.admit(tx, { type: "input", content, requestId, onAbort: selected[0].source === "user" ? "withdraw" : "keep", whenBusy: steer ? "steer" : "reject" });
+        const draft: InputSubmissionDraft = { ...selected[0], whenBusy: steer ? "steer" : "reject" };
+        return recipient.admit(tx, draft);
     }
 
     // Pi allows one admit per transaction. Stage the whole selection with its public Tx primitives.
@@ -34,16 +58,23 @@ async function admitBatch(tx: Tx, recipient: Conversation, selected: Selected[],
         if (steer) {
             if (existing) continue;
             const receipt = await tx.createSubmission({ type: "input", conversationId: id, requestId, status: "queued" });
-            inbox.items.push({ id: receipt.id, mode: "steer", content, ...(mail.source === "user" ? {} : { onAbort: "keep" as const }) });
+            inbox.items.push({
+                id: receipt.id, mode: "steer", content,
+                ...(mail.entry && { entry: mail.entry }),
+                ...(mail.onAbort === "keep" && { onAbort: "keep" as const }),
+            });
             continue;
         }
-        const entry = await tx.appendEntry(UserEntry, id, {
-            model: [{ role: "user", content, timestamp: now }],
+        const at = existing ? inbox.items.findIndex(item => item.id === existing.id) : -1;
+        const queued = at < 0 ? undefined : inbox.items[at];
+        if (queued?.mode === "write" || (existing && !queued)) throw new Error("Missing queued platform input");
+        const placed = queued ?? mail;
+        const entry = await tx.appendEntry(id, {
+            ...(placed.entry ?? { kind: UserEntry.kind }),
+            model: [{ role: "user", content: placed.content, timestamp: now }],
         });
         first ??= entry.id;
         if (existing) {
-            const at = inbox.items.findIndex(item => item.id === existing.id && item.mode !== "write");
-            if (at < 0) throw new Error("Missing queued platform input");
             inbox.items.splice(at, 1);
             tx.placeSubmission(existing.id, entry.id);
             inputs.push(existing.id);
@@ -114,7 +145,7 @@ export function createPlatformMailDelivery(
         if (!steer && (await harness.snapshot(LiveDoc, id, context))?.run) return;
         const recipient = await harness.conversation(id, context);
         if (!recipient) throw new Error("Missing recipient Conversation");
-        const selected = batch.map(mail => ({ ...mail, requestId: platformMailRequestId(mail.id) }));
+        const selected = batch.map(input);
         const change = steer ? undefined : await settings?.(id);
         const end: (() => void)[] = [];
         try {

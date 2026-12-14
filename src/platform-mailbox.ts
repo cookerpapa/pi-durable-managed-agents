@@ -28,6 +28,11 @@ type MailRow = {
     created_at: Date;
 };
 type MailReceiptRow = MailRow & { native_record: string | null };
+type ReservationRow = MailRow & { sender_name: string | null };
+
+const reservationFields = `m.*, CASE WHEN m.source='agent' THEN coalesce(
+    (SELECT a.name FROM pma_platform.agent_links a WHERE a.child_session_id=m.sender_id::uuid), 'main'
+) END AS sender_name`;
 type EditResult = "updated" | "unchanged" | "unavailable" | "not_pending";
 
 const nativePrefix = "platform-mail:";
@@ -56,6 +61,10 @@ function receipt(row: MailReceiptRow) {
     const native = row.native_record === null ? undefined : JSON.parse(row.native_record) as SubmissionRecord;
     return { ...message(row), submissionId: native?.id,
         submissionStatus: native?.status, entryId: native?.entry };
+}
+
+function reservation(row: ReservationRow) {
+    return { ...message(row), senderName: row.sender_name };
 }
 
 function checkMode(mode: unknown): void {
@@ -197,7 +206,7 @@ export class PlatformMailbox {
     reserveSession(sessionId: string, lease: SessionLease | undefined, busy: boolean) {
         return inTransaction(this.pool, "write", async (client) => {
             await assertSessionWrite(client, sessionId, lease);
-            const { rows } = await client.query<MailRow>(`
+            const { rows } = await client.query<ReservationRow>(`
                 WITH stopped AS (
                     SELECT FROM pma_platform.turns WHERE session_id=$1 AND state='running' AND stop_requested
                 ), held AS MATERIALIZED (
@@ -210,16 +219,16 @@ export class PlatformMailbox {
                         WHERE session_id=$1 AND state='pending' ORDER BY position LIMIT 1
                     ) RETURNING *
                 )
-                SELECT * FROM held UNION ALL SELECT * FROM first_mail ORDER BY position
+                SELECT ${reservationFields} FROM (SELECT * FROM held UNION ALL SELECT * FROM first_mail) m ORDER BY position
             `, [sessionId, busy]);
-            return rows.map((row) => ({ ...message(row), conversationId: ROOT_CONVERSATION_ID }));
+            return rows.map((row) => ({ ...reservation(row), conversationId: ROOT_CONVERSATION_ID }));
         });
     }
 
     /** Select one stable batch in mailbox order while the same lock excludes edits and new admissions. */
     reserveBatch(target: MailTarget, boundary: "steer" | "yield" | "idle", lease?: SessionLease) {
         return this.write(target, async (client) => {
-            const { rows } = await client.query<MailRow>(`
+            const { rows } = await client.query<ReservationRow>(`
                 WITH selected AS MATERIALIZED (
                     SELECT id FROM pma_platform.user_or_agent_messages
                     WHERE session_id=$1 AND state='pending'
@@ -232,9 +241,9 @@ export class PlatformMailbox {
                 ), held AS (
                     UPDATE pma_platform.user_or_agent_messages SET state='sending'
                     WHERE session_id=$1 AND id IN (SELECT id FROM selected) RETURNING *
-                ) SELECT * FROM held ORDER BY position
+                ) SELECT ${reservationFields} FROM held m ORDER BY position
             `, [target.sessionId, boundary]);
-            return rows.map(message);
+            return rows.map(reservation);
         }, { lease });
     }
 

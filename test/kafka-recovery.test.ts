@@ -611,6 +611,12 @@ async function runManagedTurn(pool: Pool, writer: Awaited<ReturnType<typeof conn
         expect(assignments).toHaveLength(2);
         expect(assignments[0]).toEqual(assignments[1]);
         expect(assignments[0].state).toBe("handed_off");
+        const { rows: authors } = await pool.query(`
+            SELECT record::json->'data' AS sender FROM pi_durable.entries
+            WHERE session_id=$1 AND record::json->>'kind'='pma.mail' ORDER BY id
+        `, [assignments[0].session_id]);
+        const sender = { source: "agent", senderId: sessionId, senderName: "main" };
+        expect(authors).toEqual([{ sender }, { sender }]);
 
     } finally {
         await worker.stop(3_000);
