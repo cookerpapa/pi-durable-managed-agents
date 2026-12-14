@@ -7,7 +7,7 @@ BEGIN
     IF NOT FOUND THEN RETURN 'stale'; END IF;
     IF old.stop_requested THEN RETURN 'already_requested'; END IF;
     IF old.state='completed' THEN RETURN 'stale'; END IF;
-    UPDATE pma_platform.session_settings SET auto_wake_paused=true WHERE session_id=s;
+    UPDATE pma_platform.sessions SET auto_wake_paused=true WHERE session_id=s;
     UPDATE pma_platform.turns SET stop_requested=true,
         state=CASE WHEN state='sleeping' THEN 'queued' ELSE state END, wake_at=NULL WHERE id=target;
     UPDATE pma_platform.user_or_agent_messages SET state='withdrawn'

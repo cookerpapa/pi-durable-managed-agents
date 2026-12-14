@@ -1,17 +1,17 @@
-CREATE FUNCTION pma_platform.history_members(root uuid,anchor bigint) RETURNS SETOF uuid LANGUAGE sql STABLE AS $$
+CREATE OR REPLACE FUNCTION pma_platform.history_members(root uuid,anchor bigint) RETURNS SETOF uuid LANGUAGE sql STABLE AS $$
     WITH RECURSIVE members(id) AS (
         SELECT root
         UNION ALL
         SELECT a.child_session_id FROM members m
         JOIN pma_platform.agent_links a ON a.parent_session_id=m.id
-        JOIN pma_platform.session_settings c ON c.session_id=a.child_session_id
+        JOIN pma_platform.sessions c ON c.session_id=a.child_session_id
         LEFT JOIN pi_durable.tasks t ON t.session_id=m.id AND t.id=a.creation_task_id
         WHERE m.id<>root OR coalesce(anchor,0)=0
            OR (t.record::json#>>'{state,outcome,result,entryId}')::bigint>anchor
     ) SELECT id FROM members
 $$;
 
-CREATE FUNCTION pma_platform.trim_history(s uuid,anchor bigint) RETURNS void LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION pma_platform.trim_history(s uuid,anchor bigint) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     prefix int8multirange := int8multirange(int8range(1,anchor+1));
     resume bigint := coalesce((SELECT next_id FROM pi_durable.sessions WHERE session_id=s),2);
@@ -31,7 +31,7 @@ BEGIN
           AND (r.record::json->>'entry')::bigint>anchor;
 END $$;
 
-CREATE FUNCTION pma_platform.finish_history_edit(op uuid) RETURNS void LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION pma_platform.finish_history_edit(op uuid) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     member record;
     changed boolean;
@@ -59,7 +59,7 @@ BEGIN
         FOR member IN SELECT * FROM pma_platform.history_edits WHERE request_id=op ORDER BY session_id LOOP
             IF member.keep_through IS NULL THEN
                 UPDATE pma_platform.session_fencing SET retired_at=clock_timestamp() WHERE session_id=member.session_id;
-                DELETE FROM pma_platform.session_settings WHERE session_id=member.session_id;
+                DELETE FROM pma_platform.sessions WHERE session_id=member.session_id;
             ELSE
                 PERFORM pma_platform.trim_history(member.session_id,member.keep_through);
             END IF;
@@ -71,7 +71,7 @@ BEGIN
     END LOOP;
 END $$;
 
-CREATE FUNCTION pma_platform.observe_history_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION pma_platform.observe_history_fence() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE op uuid;
 BEGIN
     SELECT request_id INTO op FROM pma_platform.history_edits
@@ -79,6 +79,7 @@ BEGIN
     IF FOUND THEN PERFORM pma_platform.finish_history_edit(op); END IF;
     RETURN NULL;
 END $$;
+DROP TRIGGER IF EXISTS observe_history_fence ON pma_platform.session_fencing;
 CREATE CONSTRAINT TRIGGER observe_history_fence AFTER UPDATE OF epoch ON pma_platform.session_fencing
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
     WHEN (OLD.epoch_reserved AND NOT NEW.epoch_reserved AND NEW.epoch>OLD.epoch)

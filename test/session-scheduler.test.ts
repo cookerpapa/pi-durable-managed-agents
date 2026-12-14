@@ -1136,8 +1136,8 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         await mailbox.accept(address, input);
         const id = await activeTurnId(address.sessionId);
         await pool.query(`
-            ALTER TABLE pma_platform.session_settings RENAME COLUMN desired_agent TO desired_model;
-            UPDATE pma_platform.session_settings SET desired_model=desired_model->'model';
+            ALTER TABLE pma_platform.sessions RENAME COLUMN desired_agent TO desired_model;
+            UPDATE pma_platform.sessions SET desired_model=desired_model->'model';
             ALTER TABLE pma_platform.turns ADD COLUMN model_snapshot jsonb;
             UPDATE pma_platform.turns SET model_snapshot='{"provider":"old","modelId":"previous"}';
         `);

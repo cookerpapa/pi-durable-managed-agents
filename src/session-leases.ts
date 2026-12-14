@@ -6,7 +6,7 @@ import { turnFromRow, type PlatformTurn, type TurnRow } from "./turn-record.ts";
 
 export type SessionLease = Readonly<{ sessionId: string; epoch: string; leaseId: string }>;
 export type RenewedProjection = Readonly<{ lease: SessionLease; nextSeq: string; deadline: number }>;
-export type TurnClaim = SessionLease & { turn: PlatformTurn; projectedNextSeq?: string };
+export type TurnClaim = SessionLease & { turn: PlatformTurn; managed?: boolean; projectedNextSeq?: string };
 
 export class SessionLeaseLost extends Error {
     constructor(sessionId: string) {
@@ -171,10 +171,11 @@ export class SessionLeases {
                 ) SELECT set_config('pma.lease_ms',$1,true)
             `, [String(this.durationMs), sessions, binding]);
             const { rows } = await client.query<TurnRow & {
-                epoch: string; lease_id: string; projected_next_seq: string | null;
+                epoch: string; lease_id: string; projected_next_seq: string | null; managed: boolean;
             }>(`
                 WITH candidate AS MATERIALIZED (
-                    SELECT l.session_id,c.position,t.id,l.epoch,s.next_seq AS projected_next_seq
+                    SELECT l.session_id,c.position,t.id,l.epoch,s.next_seq AS projected_next_seq,
+                        EXISTS(SELECT FROM pma_platform.sessions a WHERE a.session_id=l.session_id AND a.tenant_id IS NOT NULL) AS managed
                     FROM unnest($1::uuid[]) WITH ORDINALITY c(session_id,position)
                     JOIN pma_platform.session_fencing l USING (session_id)
                     ${kafkaLeaseProjection}
@@ -183,13 +184,14 @@ export class SessionLeases {
                 ), started AS (
                     UPDATE pma_platform.turns t SET state='running'
                     FROM candidate c WHERE t.id=c.id
-                    RETURNING t.*,c.epoch,c.projected_next_seq
+                    RETURNING t.*,c.epoch,c.projected_next_seq,c.managed
                 )
                 SELECT t.* FROM started t JOIN candidate c USING (session_id)
                 ORDER BY c.position
             `, [sessions, binding]);
             return rows.map((claimed) => ({
                 sessionId: claimed.session_id,
+                ...(claimed.managed ? {managed:true} : {}),
                 epoch: claimed.epoch,
                 leaseId: claimed.lease_id,
                 projectedNextSeq: kafka ? claimed.projected_next_seq ?? undefined : undefined,

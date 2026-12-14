@@ -862,7 +862,7 @@ it.skipIf(!databaseUrl)("requeues the original Turn when a reserved Kafka epoch 
         try {
             await pool.query("DELETE FROM pma_platform.turns WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.user_or_agent_messages WHERE session_id=$1", [sessionId]);
-            await pool.query("DELETE FROM pma_platform.session_settings WHERE session_id=$1", [sessionId]);
+            await pool.query("DELETE FROM pma_platform.sessions WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.tasks WHERE session_id=$1", [sessionId]);
             await pool.query("DELETE FROM pi_durable.record_ids WHERE session_id=$1", [sessionId]);

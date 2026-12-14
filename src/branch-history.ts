@@ -1,6 +1,7 @@
 import { ROOT_CONVERSATION_ID, type AgentState, type EntryId, type EntryRecord } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { inTransaction, SessionQueries } from "./postgres.ts";
+import { lockMemberships } from "./agent-locks.ts";
 import { agentInstructions } from "./agent-harness.ts";
 import type { TurnConfiguration } from "./turn-record.ts";
 
@@ -18,7 +19,7 @@ export function initialAgent({ seed, child }: AgentMetadata) {
 export const agentMetadata = `
     SELECT s.next_id,s.next_seq,f.storage_binding,coalesce(h.spans<>'{[1,)}',false) AS has_ranges,
       CASE WHEN (a.child_session_id IS NOT NULL OR h.spans<>'{[1,)}') AND s.next_seq=1 THEN
-        (SELECT desired_agent FROM pma_platform.session_settings WHERE session_id=s.session_id)
+        (SELECT desired_agent FROM pma_platform.sessions WHERE session_id=s.session_id)
       END AS seed, a.child_session_id IS NOT NULL AS child
     FROM pi_durable.sessions s
     JOIN pma_platform.session_fencing f ON f.session_id=s.session_id
@@ -73,10 +74,11 @@ export async function forkSession(
         throw new Error("Invalid fork point");
     if (!config.model?.provider?.trim() || !config.model.modelId?.trim()) throw new Error("A model choice is required");
     return inTransaction(pool, "write", async (client) => {
+        await lockMemberships(client, [source]);
         const db = new SessionQueries(client, source);
         const parent = await db.get(`SELECT f.session_id FROM pma_platform.session_fencing f
-            JOIN pma_platform.session_settings USING (session_id)
-            WHERE f.session_id=$1 AND f.retired_at IS NULL AND NOT f.epoch_reserved FOR UPDATE OF f`);
+            JOIN pma_platform.sessions USING (session_id)
+            WHERE f.session_id=$1 AND pma_platform.available(sessions) AND f.retired_at IS NULL AND NOT f.epoch_reserved FOR UPDATE OF f`);
         if (!parent) throw new Error("Unknown or recovering source Session");
         if (await db.get("SELECT 1 WHERE pma_platform.edit_pending($1)")) throw new Error("History change pending");
         const origin = await visibleAnswer(db, through);
@@ -106,9 +108,11 @@ export async function forkSession(
         ]);
         await client.query("SELECT pma_platform.inherit_history($1,$2,$3)", [source, sessionId, through]);
         await client.query(
-            `INSERT INTO pma_platform.session_settings(session_id,desired_agent,desired_workspace)
-            VALUES($1,$2,$3)`,
-            [sessionId, { model, thinkingLevel, instructions }, workspace ?? null],
+            `INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd,sandbox_type)
+            SELECT $1,tenant_id,assigned_user_id,$2,coalesce($3::jsonb->>'workspaceId',workspace_id),
+                   coalesce($3::jsonb->>'cwd',cwd),coalesce($3::jsonb->>'sandboxType',sandbox_type)
+            FROM pma_platform.sessions WHERE session_id=$4`,
+            [sessionId, { model, thinkingLevel, instructions }, workspace ?? null, source],
         );
         return sessionId;
     });

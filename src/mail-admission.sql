@@ -21,6 +21,10 @@ BEGIN
                     AND (mail_source='user' OR keep_through IS NULL)) THEN
         RAISE EXCEPTION 'Session retired or changing history' USING ERRCODE='PMA05';
     END IF;
+    IF EXISTS (SELECT FROM pma_platform.sessions s WHERE session_id=target_session AND s.tenant_id IS NOT NULL
+        AND (NOT pma_platform.available(s) OR (mail_source='user' AND sender IS DISTINCT FROM s.assigned_user_id::text))) THEN
+        RAISE EXCEPTION 'Access denied' USING ERRCODE='PMA07';
+    END IF;
     SELECT m.* INTO accepted
     FROM pma_platform.user_or_agent_messages m
     WHERE m.session_id = target_session
@@ -41,7 +45,7 @@ BEGIN
                   AND state IN ('queued','running','sleeping') AND stop_requested) THEN
             RAISE EXCEPTION 'Stop is still settling' USING ERRCODE='PMA03';
         END IF;
-        UPDATE pma_platform.session_settings SET auto_wake_paused=false
+        UPDATE pma_platform.sessions SET auto_wake_paused=false
             WHERE session_id=target_session AND auto_wake_paused;
     END IF;
     INSERT INTO pma_platform.user_or_agent_messages

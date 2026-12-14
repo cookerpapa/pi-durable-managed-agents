@@ -338,7 +338,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
             "outbound",
         ]);
 
-        await pool.query("DELETE FROM pma_platform.session_settings WHERE session_id=$1", [child.sessionId]);
+        await pool.query("DELETE FROM pma_platform.sessions WHERE session_id=$1", [child.sessionId]);
         expect(await listAgents(pool, id)).toEqual([]);
         await mail.accept(address(id), user("write again"));
         const again = await open(id);

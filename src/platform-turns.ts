@@ -22,11 +22,13 @@ export class PlatformTurns {
             await lockSessionFencing(client, target.sessionId, 1);
             const { model, instructions, thinkingLevel, workspace } = desired;
             await client.query(`
-                INSERT INTO pma_platform.session_settings AS c (session_id,desired_agent,desired_workspace)
-                VALUES ($1,$2::jsonb,$3::jsonb)
+                INSERT INTO pma_platform.sessions AS c (session_id,desired_agent,workspace_id,cwd,sandbox_type)
+                VALUES ($1,$2::jsonb,$3::jsonb->>'workspaceId',$3::jsonb->>'cwd',$3::jsonb->>'sandboxType')
                 ON CONFLICT (session_id) DO UPDATE
                 SET desired_agent=c.desired_agent || excluded.desired_agent,
-                    desired_workspace=CASE WHEN $4 THEN excluded.desired_workspace ELSE c.desired_workspace END
+                    workspace_id=CASE WHEN $4 THEN excluded.workspace_id ELSE c.workspace_id END,
+                    cwd=CASE WHEN $4 THEN excluded.cwd ELSE c.cwd END,
+                    sandbox_type=CASE WHEN $4 THEN excluded.sandbox_type ELSE c.sandbox_type END
             `, [target.sessionId, JSON.stringify({ model, instructions, thinkingLevel }),
                 workspace == null ? null : JSON.stringify(workspace), workspace !== undefined]);
             const { rows: [result] } = await client.query<{ id: string | null }>(
@@ -41,7 +43,7 @@ export class PlatformTurns {
         requireRoot(target);
         const result = await this.pool.query<{ desired_agent: AgentSettings; child: boolean }>(
             `SELECT desired_agent, EXISTS(SELECT 1 FROM pma_platform.agent_links WHERE child_session_id=$1) AS child
-             FROM pma_platform.session_settings WHERE session_id=$1`,
+             FROM pma_platform.sessions WHERE session_id=$1`,
             [target.sessionId],
         );
         const row = result.rows[0];
@@ -86,8 +88,8 @@ export class PlatformTurns {
         const opened = await inTransaction(this.pool, "write", async client => {
             await lockSessionFencing(client, sessionId);
             const changed = await client.query(`
-                UPDATE pma_platform.session_settings SET auto_wake_paused=false
-                WHERE session_id=$1 AND auto_wake_paused AND NOT pma_platform.edit_pending($1) AND NOT EXISTS
+                UPDATE pma_platform.sessions SET auto_wake_paused=false
+                WHERE session_id=$1 AND auto_wake_paused AND pma_platform.available(sessions) AND NOT pma_platform.edit_pending($1) AND NOT EXISTS
                   (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running','sleeping'))
             `, [sessionId]);
             if (!changed.rowCount) return false;

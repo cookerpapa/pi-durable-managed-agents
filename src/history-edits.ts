@@ -17,7 +17,7 @@ export type HistoryReceipt = {
 
 const versionQuery = `
     SELECT f.epoch::text || '/' || coalesce(p.next_seq,1)::text AS version
-    FROM pma_platform.session_settings c JOIN pma_platform.session_fencing f USING(session_id)
+    FROM pma_platform.sessions c JOIN pma_platform.session_fencing f USING(session_id)
     LEFT JOIN pi_durable.sessions p USING(session_id)
     WHERE c.session_id=$1 AND NOT f.epoch_reserved AND NOT pma_platform.edit_pending($1)`;
 

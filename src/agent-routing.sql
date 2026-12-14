@@ -44,7 +44,7 @@ BEGIN
     THEN RETURN NULL; END IF;
     meta := result->'details'->(CASE tool WHEN 'subagent' THEN 'agentChild' WHEN 'send_message' THEN 'agentMail' END);
     IF meta IS NULL OR NOT EXISTS (
-        SELECT 1 FROM pma_platform.session_settings WHERE session_id=sender
+        SELECT 1 FROM pma_platform.sessions WHERE session_id=sender AND pma_platform.available(sessions)
     ) THEN RETURN NULL; END IF;
 
     -- A committed, successful model tool and its own call must both agree with the receipt.
@@ -87,8 +87,9 @@ BEGIN
             INSERT INTO pi_durable.sessions(session_id,next_id) VALUES(target,coalesce(cut+1,2));
             INSERT INTO pma_platform.session_fencing(session_id) VALUES(target);
             IF cut IS NOT NULL THEN PERFORM pma_platform.inherit_history(sender,target,cut); END IF;
-            INSERT INTO pma_platform.session_settings(session_id,desired_agent,desired_workspace)
-            VALUES(target,config - 'cwd',workspace);
+            INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd,sandbox_type)
+            SELECT target,tenant_id,assigned_user_id,config - 'cwd',workspace->>'workspaceId',workspace->>'cwd',workspace->>'sandboxType'
+            FROM pma_platform.sessions WHERE session_id=sender;
         ELSIF EXISTS (SELECT 1 FROM pma_platform.agent_links WHERE parent_session_id=sender AND creation_task_id=task_id) THEN
             RETURN NULL;
         ELSE
@@ -101,8 +102,10 @@ BEGIN
         mode := meta->>'mode';
         body := coalesce(meta->'message',proposal->'message')::text;
         IF target IS NULL OR NOT EXISTS (
-            SELECT 1 FROM pma_platform.session_settings JOIN pma_platform.session_fencing USING (session_id)
-            WHERE session_id=target AND retired_at IS NULL
+            SELECT 1 FROM pma_platform.sessions JOIN pma_platform.session_fencing USING (session_id)
+            WHERE session_id=target AND retired_at IS NULL AND pma_platform.available(sessions)
+              AND EXISTS (SELECT FROM pma_platform.sessions a WHERE a.session_id=sender AND
+                 (a.tenant_id,a.assigned_user_id) IS NOT DISTINCT FROM (sessions.tenant_id,sessions.assigned_user_id))
               AND NOT EXISTS (SELECT FROM pma_platform.history_edits
                   WHERE session_id=target AND finished_at IS NULL AND keep_through IS NULL)
         ) THEN

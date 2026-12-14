@@ -15,8 +15,8 @@ RETURNS TABLE(stopped_turn uuid, action text) LANGUAGE sql STABLE AS $$
     END
     FROM pma_platform.turns t
     WHERE t.session_id=s AND t.stop_requested AND t.state='completed' AND NOT pma_platform.edit_pending(s)
-      AND EXISTS (SELECT FROM pma_platform.session_settings
-          WHERE session_id=s AND auto_wake_paused)
+      AND EXISTS (SELECT FROM pma_platform.sessions
+          WHERE session_id=s AND auto_wake_paused AND pma_platform.available(sessions))
       AND NOT EXISTS (SELECT FROM pma_platform.turns
           WHERE session_id=s AND state IN ('queued','running','sleeping'))
     ORDER BY t.finished_at DESC LIMIT 1
@@ -35,11 +35,11 @@ BEGIN
     SELECT * INTO offer FROM pma_platform.continuation_offer(s);
     IF NOT FOUND OR offer.stopped_turn IS DISTINCT FROM target THEN RETURN 'stale'; END IF;
     IF offer.action IS NULL THEN RETURN 'nothing_to_continue'; END IF;
-    UPDATE pma_platform.session_settings SET auto_wake_paused=false
+    UPDATE pma_platform.sessions SET auto_wake_paused=false
         WHERE session_id=s;
     INSERT INTO pma_platform.turns(session_id, id, workspace_snapshot, continued_from)
-        SELECT s, gen_random_uuid(), desired_workspace, target
-        FROM pma_platform.session_settings WHERE session_id=s;
+        SELECT s, gen_random_uuid(), pma_platform.workspace_choice(sessions), target
+        FROM pma_platform.sessions WHERE session_id=s;
     RETURN 'queued';
 END
 $$;

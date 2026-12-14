@@ -50,7 +50,45 @@ if (process.env.PMA_LIVENESS_PORT) {
         .listen(positiveInteger("PMA_LIVENESS_PORT", 8319), "127.0.0.1").unref();
 }
 
-if (mode === "history-gc") {
+if (mode === "accounts" || mode === "create-user" || mode === "create-organization") {
+    await migratePostgres(pool);
+    const login=async()=>({
+        pool,
+        origin:required("PMA_PUBLIC_ORIGIN"),
+        secret:(await readFile(required("PMA_AUTH_SECRET_FILE"),"utf8")).trim(),
+    });
+    if(mode==="accounts") {
+        const { createAccountServer }=await import("./account-api.ts");
+        const sandboxType=process.env.PMA_SANDBOX_TYPE??"cube";
+        if(sandboxType!=="cube"&&sandboxType!=="boxlite")throw new Error("Invalid PMA_SANDBOX_TYPE");
+        const api=createAccountServer({
+            ...await login(),allowRegistration:process.env.PMA_ALLOW_REGISTRATION==="true",
+            defaults:{sandboxType,agent:{model:{provider:"openai",modelId:required("PMA_MODEL_ID")}}},
+        });
+        api.server.listen(positiveInteger("PMA_API_PORT",8320),process.env.PMA_API_HOST??"127.0.0.1");
+        onShutdown(async()=>{await api.close();await pool.end();});
+    } else {
+        try {
+            let input="";
+            process.stdin.setEncoding("utf8");
+            for await (const chunk of process.stdin) {
+                input+=chunk;
+                if(input.length>4096)throw new Error("Invalid input");
+            }
+            const body=JSON.parse(input);
+            if(mode==="create-user"){
+                const { provisionUser }=await import("./authentication.ts");
+                console.log(JSON.stringify(await provisionUser(await login(),body)));
+            }else{
+                const { createOrganization }=await import("./tenant-control.ts");
+                console.log(JSON.stringify(await createOrganization(pool,body.ownerId,body.name)));
+            }
+        }catch{
+            console.error("Provisioning failed. Check input, configuration and existing accounts.");
+            process.exitCode=1;
+        }finally{await pool.end();}
+    }
+} else if (mode === "history-gc") {
     const { historyGcPlan, collectHistory } = await import("./history-gc.ts");
     try {
         const plan = await historyGcPlan(pool);
@@ -189,5 +227,5 @@ if (mode === "history-gc") {
         clearTimeout(deadline);
     });
 } else {
-    throw new Error("Expected worker, scheduler, fences, projector, retention or history-gc");
+    throw new Error("Expected accounts, create-user, create-organization, worker, scheduler, fences, projector, retention or history-gc");
 }

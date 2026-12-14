@@ -45,6 +45,7 @@ type WorkerOptions = {
 
 type OwnedSession = PressureSlot & {
     turnId: string;
+    leaseId: string;
     stop: boolean;
     reply: boolean;
     short?: ShortToolWaits;
@@ -335,7 +336,21 @@ export function startSessionWorker(options: WorkerOptions) {
             if (owner.stop) delivery.close();
             registry.install(delivery.extension);
             if (!harness) {
-                harness = await openAgentHarness(storage, { models, registry, onWake: onWake(lease.sessionId), settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
+                const sessionId = lease.sessionId;
+                const authorizedModels = lease.managed ? withCompleteToolCalls(options.models, true, async () => {
+                    // A warm Harness can be rebound to a later Turn. Check its current owner.
+                    const live = sessions.get(sessionId);
+                    if (!live || live.stop || live.abort.signal.aborted) return false;
+                    const result = await options.pool.query(`
+                        SELECT FROM pma_platform.sessions s JOIN pma_platform.turns t USING(session_id)
+                        WHERE s.session_id=$1 AND t.lease_id=$2 AND t.lease_until>clock_timestamp()
+                          AND t.state='running' AND NOT t.stop_requested AND pma_platform.available(s)
+                    `, [sessionId, live.leaseId]);
+                    if (result.rowCount && !live.stop && !live.abort.signal.aborted && sessions.get(sessionId) === live) return true;
+                    stopWork(live);
+                    return false;
+                }) : models;
+                harness = await openAgentHarness(storage, { models: authorizedModels, registry, onWake: onWake(lease.sessionId), settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
                 stats.harnessOpens++;
             }
             const current = harness;
@@ -523,7 +538,7 @@ export function startSessionWorker(options: WorkerOptions) {
             const events = new EventEmitter();
             const mailHints = hints.get(lease.sessionId)!;
             const owner: OwnedSession = {
-                epoch:lease.epoch,turnId:lease.turn.id,stop:!!lease.turn.stopRequested,reply:false,
+                epoch:lease.epoch,turnId:lease.turn.id,leaseId:lease.leaseId,stop:!!lease.turn.stopRequested,reply:false,
                 mailHints,abort,events,finished:Promise.resolve(),
             };
             sessions.set(lease.sessionId, owner);

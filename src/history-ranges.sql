@@ -68,23 +68,6 @@ SET CONSTRAINTS pma_platform.history_reader IMMEDIATE;
 SET CONSTRAINTS pma_platform.history_reader DEFERRED;
 CREATE INDEX history_links_by_source ON pma_platform.history_links(source_session_id);
 
-CREATE OR REPLACE FUNCTION pma_platform.guard_history_link() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_OP='UPDATE' AND OLD.session_id=OLD.source_session_id AND NEW.session_id=OLD.session_id
-       AND NEW.source_session_id=OLD.source_session_id AND NEW.spans=int8multirange(range_merge(OLD.spans))
-       AND NOT EXISTS (SELECT FROM pi_durable.entries e WHERE e.session_id=OLD.session_id
-           AND e.conversation_id=1 AND e.id <@ NEW.spans AND NOT e.id <@ OLD.spans)
-    THEN RETURN NEW; END IF;
-    IF EXISTS (SELECT FROM pma_platform.session_settings WHERE session_id=OLD.session_id)
-       AND NOT pma_platform.edit_pending(OLD.session_id) THEN
-        RAISE EXCEPTION 'Existing Session still uses this history' USING ERRCODE='23503';
-    END IF;
-    IF TG_OP='DELETE' THEN RETURN OLD; END IF;
-    RETURN NEW;
-END $$;
-CREATE TRIGGER guard_history_link BEFORE UPDATE OR DELETE ON pma_platform.history_links
-    FOR EACH ROW EXECUTE FUNCTION pma_platform.guard_history_link();
-
 CREATE OR REPLACE FUNCTION pma_platform.retain_branch_history() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF OLD.conversation_id=1 AND EXISTS (

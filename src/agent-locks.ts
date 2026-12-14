@@ -1,6 +1,15 @@
 import type { StorageWrite } from "@earendil-works/pi-durable";
 import type { PoolClient } from "pg";
 
+export async function lockMemberships(client: PoolClient, sessions: readonly string[]) {
+    await client.query(`
+        SELECT m.user_id FROM pma_platform.tenant_members m
+        JOIN pma_platform.sessions s ON (s.tenant_id,s.assigned_user_id)=(m.tenant_id,m.user_id)
+        WHERE s.session_id=ANY($1::uuid[])
+        ORDER BY m.tenant_id,m.user_id FOR SHARE OF m
+    `, [sessions]);
+}
+
 export async function lockAgentRoutes(
     client: PoolClient,
     groups: Iterable<{
@@ -23,6 +32,7 @@ export async function lockAgentRoutes(
         }
     }
     if (!targets.length) return;
+    await lockMemberships(client, [...sources]);
     // Acquire the whole batch's Session locks before a sender can hold A while another holds B.
     await client.query(
         `

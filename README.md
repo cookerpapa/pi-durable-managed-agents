@@ -2,6 +2,51 @@
 
 This prototype runs Pi Durable 1.10.0 with direct PostgreSQL and Kafka-backed implementations of its public `Storage` interface. The PostgreSQL schema follows Pi's SQLite model. Entries are appended, task and submission records hold their latest values, and documents retain bases and deltas according to Pi's document policy. A fork keeps its parent's entry IDs and cutoff.
 
+## Accounts and private workspaces
+
+The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/docs/plugins/username) with PostgreSQL. Keep the authentication secret on this role and the provisioning console. No separate identity service is required. Set the following environment variables.
+
+| Setting | Use |
+|---|---|
+| `PMA_DATABASE_URL` | The same migrated primary used by the Workers |
+| `PMA_PUBLIC_ORIGIN` | Exact browser origin with HTTPS, no path or trailing slash. HTTP is accepted on loopback for development |
+| `PMA_AUTH_SECRET_FILE` | Private file with a high-entropy random secret of at least 32 characters, shared across account replicas |
+| `PMA_MODEL_ID` | An OpenAI model present in the configured Worker's catalog |
+| `PMA_API_HOST`, `PMA_API_PORT` | HTTP listener, default `127.0.0.1:8320`. Terminate TLS at the trusted ingress |
+| `PMA_ALLOW_REGISTRATION` | Only the exact value `true` opens self-registration. Defaults to closed |
+| `PMA_SANDBOX_TYPE` | Initial workspace selection, `cube` (default) or `boxlite` |
+
+Run `node src/main.ts accounts`. The service exposes JSON. Each POST requires a matching Origin and Content-Type application/json. Use the same origin for the client and API. The authentication rate limiter uses the direct peer address. Configure per-client protection at the ingress if a reverse proxy shares one peer address.
+
+Operators can run `node src/main.ts create-user` with a single JSON object on standard input containing `username` and `password`, even when public registration is closed. Pipe it from a protected secret source. The command returns a user ID and username. Provisioning a user grants no system privileges. To create an organization, run `node src/main.ts create-organization` with `ownerId` and `name` on standard input. The named existing user becomes the first administrator.
+
+Usernames have 3–30 ASCII letters, digits or underscores and are case-insensitive. Passwords have 12–128 characters. The private authentication adapter supplies a synthetic address under accounts.invalid. Email login, recovery, external account linking and raw framework routes are unavailable. Each new user receives a personal tenant, an admin membership and a private `Default` workspace in the credential transaction. An organization membership gets its own `Default`. Creation registers metadata only.
+
+| Endpoint | Behavior |
+|---|---|
+| POST `/v1/auth/register` | Accepts username and password when open. Sign in separately |
+| POST `/v1/auth/login` | Accepts username and password, returns an HttpOnly cookie |
+| POST `/v1/auth/logout` | Send an empty JSON object to revoke this login |
+| GET `/v1/me` | Returns the authenticated user and enabled memberships |
+
+The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in user's assigned resources in the selected space are visible, including to organization admins.
+
+| Endpoint | Behavior |
+|---|---|
+| POST `/members/{userId}/add`, `/disable`, `/enable` | Enterprise admin only. Add an existing user or change their membership. Send an empty JSON object |
+| GET or POST `/workspaces` | List private workspaces or create one with a name |
+| GET `/sessions` | List assigned Sessions and their active Turns |
+| POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId and cwd |
+| POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content |
+| POST `/sessions/{id}/workspace` | Select workspaceId and cwd while idle. Omitting them selects Default and /workspace |
+| POST `/sessions/{id}/stop` or `/sessions/{id}/continue` | Supply the original turnId |
+
+First delivery commits the Session, ownership, inbox entry and queued Turn together. Retry the original request with both IDs. The service gets sender identity from the login. A child or manual fork inherits assignment. The chosen workspace must belong to the same tenant and user. The working directory is a starting directory inside the volume. This service does not provision a VM or check that the directory exists.
+
+Disabling a membership pauses that member's Sessions in this tenant and requests Stop on unfinished Turns. Cleanup and the projection of native facts can finish. Re-enabling restores access and preserves the pause until an explicit input or resume. Worker admission checks the live assignment and Turn at each managed model request. Tool admission checks the frozen workspace and membership in the existing transaction. Previously admitted remote effects may still complete.
+
+The existing low-level library APIs remain trusted host interfaces. Their callers must authorize access. Embedded Sessions with no account binding remain isolated from the account API. Drain active writers, reserved fences and pending history edits before the matched upgrade. Migration preserves existing workspace choices, leaves previously unassigned Sessions unassigned and never infers ownership from old mail.
+
 ## Open a Session
 
 Use Node.js 22.19 or later and an existing PostgreSQL database. Use a persistent UUID for each physical Pi Session.
@@ -260,7 +305,7 @@ npm run typecheck
 PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db npm test
 ```
 
-Use a disposable database for testing. The suite creates the `pi_durable` and `pma_platform` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, per-run agent settings, shared Turn workspaces, lease races and takeover with separate Worker processes.
+Use a disposable database for testing. The suite creates the `pi_durable`, `pma_platform` and `pma_auth` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, per-run agent settings, shared Turn workspaces, lease races and takeover with separate Worker processes.
 
 The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the parent sees only the assignment acknowledgment. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
 
