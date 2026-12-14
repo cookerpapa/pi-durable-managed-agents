@@ -4,7 +4,7 @@ The existing Worker talks to a private `sandbox` process. That process owns a ba
 
 ## Single-host BoxLite quick start
 
-Use a trusted Linux x86_64 host with KVM, a user account with UID/GID 1000, Node.js 24, Python 3 with pidfd support, Git, Bash, GNU coreutils, basic Unix utilities and a dedicated PostgreSQL database. Run as the service account. The Worker Docker image does not need access to KVM. Install the separate native runtime package **only on the sandbox host**.
+Use a trusted Linux x86_64 host with KVM, a user account with UID/GID 1000, Node.js 24, system CPython 3.10 or later with pidfd support and the standard library (including SQLite and SSL), Git, Bash, GNU coreutils, basic Unix utilities and a dedicated PostgreSQL database. Run as the service account. The Worker Docker image does not need access to KVM. Install the separate native runtime package **only on the sandbox host**.
 
 ```sh
 npm ci
@@ -12,7 +12,7 @@ npm ci --prefix runtimes --ignore-scripts
 export PMA_DATABASE_URL='postgresql:///managed'
 base="$(mktemp -d "$HOME/.cache/pma-local.XXXXXXXX")"
 mkdir -m 700 "$base/pool" "$base/runtime"
-python3 scripts/build-guest.py "$base/image-v1"
+python3 -I scripts/build-guest.py "$base/image-v1"
 umask 077
 openssl rand -hex 32 > "$base/sandbox.secret"
 export PMA_STORAGE_TYPE=directory PMA_STORAGE_ROOT="$base/pool"
@@ -24,7 +24,11 @@ node src/main.ts init-storage
 node src/main.ts sandbox
 ```
 
-Keep the pool ID, paths and backend name stable across restarts. Run init-storage once on an empty dedicated pool. It refuses to overwrite an existing identity. The directory backend is for a single host. Do not put the runtime home or credentials inside a workspace. The example builds a small OCI directory from trusted local executables for development. Use versioned, immutable images with `/usr/bin/node`, `/bin/bash`, `/bin/sleep` and the required development tools in a deployment. Default VM size is 2 CPUs and 1024 MiB. Set `PMA_BOXLITE_CPUS` and `PMA_BOXLITE_MEMORY_MIB` to change future allocations.
+Keep the pool ID, paths and backend name stable across restarts. Run init-storage once on an empty dedicated pool. It refuses to overwrite an existing identity. The directory backend is for a single host. Do not put the runtime home or credentials inside a workspace.
+
+The development image includes `/usr/bin/node`, `/bin/bash`, `/bin/sleep`, Git, basic Unix utilities and the build interpreter as `/usr/bin/python3`. Use the system interpreter. The script includes its standard library and native dependencies, excluding host site packages and user configuration. Supply additional packages in a custom image if needed.
+
+Build each image at a new immutable path. Set `PMA_BOXLITE_IMAGE` for future allocations and restart the sandbox service after draining tool calls. Existing guests retain their image until the resource manager releases them. Default VM size is 2 CPUs and 1024 MiB. Set `PMA_BOXLITE_CPUS` and `PMA_BOXLITE_MEMORY_MIB` to change future allocations.
 
 On the Worker, supply `PMA_SANDBOX_URL=http://127.0.0.1:8321` and the same `PMA_SANDBOX_SECRET_FILE` via a dedicated secret mount in addition to the regular Worker settings. Use an authenticated private network and TLS proxy between hosts. The service binds `PMA_SANDBOX_HOST` and `PMA_SANDBOX_PORT`, defaulting to loopback and 8321. The private POST /tools endpoint requires a separate bearer secret of at least 32 characters. Never expose it to the browser, the model, a workspace, or Guest. The service validates command size, arguments, operation hash, deadline and the current Turn authorization. A rolled-back admission for another backend can be forwarded once to the URL in the trusted JSON map `PMA_SANDBOX_PEERS`. All peers must use the same storage pool, DB and service secret. Run one BoxLite service per dedicated runtime home.
 

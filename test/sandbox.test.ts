@@ -192,6 +192,17 @@ describe.skipIf(!base || !image)("real managed sandbox", () => {
                 use("edit", { path: "app.js", oldText: "2+2", newText: "3+4" }),
                 use("bash", { command: "node app.js; echo temp > /tmp/pma-test; echo ran-tests" }),
                 use("read", { path: "app.js" }),
+                use("bash", {
+                    command: `python3 - <<'PY'
+import json, pathlib, sqlite3, ssl, sysconfig
+assert sysconfig.get_paths()["stdlib"]
+assert ssl.OPENSSL_VERSION
+db = sqlite3.connect(":memory:")
+value = db.execute("SELECT 6 * 7").fetchone()[0]
+pathlib.Path("value.json").write_text(json.dumps(value))
+print("python-ready", value)
+PY`,
+                }),
                 use("edit", { path: "app.js", oldText: "missing", newText: "wrong" }),
                 use("bash", { command: "echo stderr-marker >&2; exit 17" }),
                 use("bash", { command: "node -e \"process.stdout.write('x'.repeat(60000))\"" }),
@@ -204,6 +215,7 @@ describe.skipIf(!base || !image)("real managed sandbox", () => {
             await send("build");
             await expect.poll(completed, { timeout: 20000 }).toBe(2);
             expect(history).toContain("ran-tests");
+            expect(history).toContain("python-ready 42");
             expect(history).toContain("7\\n");
             expect(history).toContain("console.log(3+4)");
             expect(history).toContain("match exactly once");
@@ -247,7 +259,10 @@ describe.skipIf(!base || !image)("real managed sandbox", () => {
                 transport = sandboxClient("http://127.0.0.1:" + service.port, secret);
             }
             faux.setResponses([
-                use("bash", { command: "test ! -e /tmp/pma-test && test $(node app.js) = 7 && echo preserved" }),
+                use("bash", {
+                    command: `test ! -e /tmp/pma-test && test "$(node app.js)" = 7 &&
+                        python3 -c 'import json; assert json.load(open("value.json")) == 42' && echo preserved`,
+                }),
                 ({ messages }) => {
                     history = JSON.stringify(messages.filter((m) => m.role === "toolResult"));
                     return msg("verified");

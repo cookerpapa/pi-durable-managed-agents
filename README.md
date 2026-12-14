@@ -369,7 +369,7 @@ The live subagent smoke test uses an OpenAI Responses-compatible proxy and a rea
 ```sh
 PMA_PROXY_BASE_URL=http://127.0.0.1:8317/v1 \
 PMA_PROXY_API_KEY_FILE=/path/to/local-proxy-key \
-PMA_MODEL_ID=gpt-5.6-luna \
+PMA_MODEL_ID=gpt-6-luna \
 PMA_TEST_DATABASE_URL=postgresql://user:password@localhost:5432/test_db \
 npm run test:subagent:live
 ```
