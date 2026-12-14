@@ -1,7 +1,8 @@
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { accountAuthentication, type AccountOptions } from "./authentication.ts";
 import { ControlError, TenantControl, uuid, type SessionDefaults } from "./tenant-control.ts";
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
+import { SessionEvents } from "./session-events.ts";
 
 async function parseBody(req: IncomingMessage) {
     if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
@@ -27,7 +28,8 @@ export function createAccountServer(options: AccountOptions & { defaults: Sessio
     const auth = accountAuthentication(options);
     const wake = new SessionWakeNotifier(options.pool.options);
     const control = new TenantControl(options.pool, options.defaults, wake);
-    async function handle(req: IncomingMessage) {
+    const events = new SessionEvents(options.pool);
+    async function handle(req: IncomingMessage, res: ServerResponse) {
         const method = req.method;
         if (method !== "GET" && method !== "POST") throw new ControlError(405);
         if ((method === "POST" || req.headers.origin !== undefined) && req.headers.origin !== options.origin)
@@ -36,27 +38,39 @@ export function createAccountServer(options: AccountOptions & { defaults: Sessio
         if (path[0] !== "v1") throw new ControlError(404);
         const cookie = req.headers.cookie ?? "";
         if (path[1] === "auth" && path.length === 3 && method === "POST") {
-            return auth.handle(path[2], await parseBody(req), cookie, req.socket.remoteAddress ?? "127.0.0.1");
+            const body = await parseBody(req);
+            const logout = path[2] === "logout" ? await auth.authenticate(cookie) : undefined;
+            const reply = await auth.handle(path[2], body, cookie, req.socket.remoteAddress ?? "127.0.0.1");
+            if (reply.ok && logout) await events.revoke(logout.loginId);
+            return reply;
         }
         const identity = await auth.authenticate(cookie);
         if (!identity) throw new ControlError(401);
         if (method === "GET" && path.length === 2 && path[1] === "me")
-            return Response.json({ ...identity, spaces: await control.spaces(identity.userId) });
+            return Response.json({ userId: identity.userId, username: identity.username, spaces: await control.spaces(identity.userId) });
         if (path[1] !== "tenants" || path.length < 4) throw new ControlError(404);
         const actor = { tenantId: uuid(path[2]), userId: identity.userId };
+        if (method === "GET" && path.length === 6 && path[3] === "sessions" && path[5] === "events") {
+            const query = new URLSearchParams(req.url?.split("?")[1]);
+            const pending = query.getAll("pending");
+            if (pending.length > 128) throw new ControlError(400);
+            return events.subscribe(res, { ...identity, ...actor }, uuid(path[4]), pending.map(uuid));
+        }
         const data = await control.request(actor, method, path.slice(3), method === "POST" ? await parseBody(req) : {});
         return Response.json(data);
     }
     const server = createServer(async (req, res) => {
         res.setHeader("Cache-Control", "no-store");
         try {
-            const reply = await handle(req);
+            const reply = await handle(req, res);
+            if (!reply) return;
             res.statusCode = reply.status;
             const cookies = reply.headers.getSetCookie();
             if (cookies.length) res.setHeader("Set-Cookie", cookies);
             if (reply.headers.has("content-type")) res.setHeader("Content-Type", reply.headers.get("content-type")!);
             res.end(Buffer.from(await reply.arrayBuffer()));
         } catch (error) {
+            if (res.headersSent || res.destroyed) return res.destroy();
             const code = (error as { code?: string })?.code;
             res.statusCode =
                 error instanceof ControlError
@@ -72,6 +86,7 @@ export function createAccountServer(options: AccountOptions & { defaults: Sessio
     return {
         server,
         async close() {
+            await events.close();
             if (server.listening)
                 await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
             await wake.close();

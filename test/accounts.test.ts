@@ -1,5 +1,5 @@
 import { commandHash, ToolExecutor } from "../src/tool-executor.ts";
-import type { TaskId } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type EntryId, type Seq, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
     fauxProvider,
@@ -15,7 +15,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createAccountServer } from "../src/account-api.ts";
 import { provisionUser, accountAuthentication } from "../src/authentication.ts";
 import { createOrganization } from "../src/tenant-control.ts";
+import { PartitionProjection, type ProjectionRecord } from "../src/postgres-projector.ts";
+import { KafkaSessionStorage } from "../src/kafka-storage.ts";
+import { context, openHarness } from "./fixtures/harness.ts";
 import {
+    createPlatformMailDelivery,
     startWakeScheduler,
     startSessionWorker,
     forkSession,
@@ -89,6 +93,327 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         expect(me.spaces).toHaveLength(1);
         return { cookie, userId, tenant: me.spaces[0].tenantId };
     }
+    async function stream(path: string, cookie: string) {
+        const response = await call(path, cookie);
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toContain("text/event-stream");
+        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = "";
+        return {
+            async next() {
+                while (true) {
+                    const end = buffer.indexOf("\n\n");
+                    if (end < 0) {
+                        const chunk = await reader.read();
+                        if (chunk.done) return;
+                        buffer += chunk.value;
+                        continue;
+                    }
+                    const frame = buffer.slice(0, end);
+                    buffer = buffer.slice(end + 2);
+                    if (frame.startsWith(":")) continue;
+                    const [event, data] = frame.split("\n");
+                    return { event: event.slice(7), data: JSON.parse(data.slice(6)) };
+                }
+            },
+            close: () => reader.cancel(),
+        };
+    }
+
+    it("shares a listener and reconciles only the viewer's own missed read receipts", async () => {
+        await listen();
+        const a = await account("reader1"),
+            b = await account("reader2");
+        const prefix = "tenants/" + a.tenant + "/sessions";
+        const input = letter("private");
+        const { sessionId } = input;
+        const { messageId } = await (await call(prefix, a.cookie, input)).json();
+        const path = prefix + "/" + sessionId + "/events";
+        expect((await call(path)).status).toBe(401);
+        expect((await call(path, b.cookie)).status).toBe(404);
+        expect((await call(path.replace(a.tenant, b.tenant), b.cookie)).status).toBe(404);
+        expect((await call(path, a.cookie, undefined, "https://foreign.example")).status).toBe(403);
+        expect((await call(path + "?pending=invalid", a.cookie)).status).toBe(400);
+        const watchers = await Promise.all([stream(path, a.cookie), stream(path, a.cookie)]);
+        const state = (state: string) => ({
+            event: "session.state",
+            data: { sessionId, state, paused: false, stopRequested: false },
+        });
+        for (const watcher of watchers) expect(await watcher.next()).toEqual(state("queued"));
+        const listeners = async () =>
+            (
+                await pool.query(`
+            SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name='pma-session-events'
+        `)
+            ).rows;
+        const clients = await listeners();
+        expect(clients).toHaveLength(1);
+        const leases = new SessionLeases(pool, 30_000);
+        const lease = (await leases.claimNext())!;
+        for (const watcher of watchers) expect(await watcher.next()).toEqual(state("running"));
+        await leases.renew(lease);
+        const mailbox = new PlatformMailbox(pool);
+        await mailbox.reserveSession(sessionId, lease, false);
+        const receipt = async (id: string, object: number, record: Record<string, unknown>) => {
+            await pool.query(
+                `
+                INSERT INTO pi_durable.submissions(session_id,id,conversation_id,request_id,status,record)
+                VALUES ($1,$2,1,$3,$4,$5)
+                ON CONFLICT (session_id,id) DO UPDATE SET status=excluded.status,record=excluded.record
+            `,
+                [sessionId, object, JSON.stringify("platform-mail:" + id), record.status, JSON.stringify(record)],
+            );
+        };
+        await receipt(messageId, 8, { status: "queued" });
+        const before = await pool.connect();
+        try {
+            await before.query("BEGIN");
+            await before.query(`UPDATE pi_durable.submissions SET status='placed',record='{"entry":77}' WHERE id=8`);
+            await before.query("SET CONSTRAINTS ALL IMMEDIATE");
+            expect((await before.query("SELECT state FROM pma_platform.user_or_agent_messages")).rows[0].state).toBe(
+                "handed_off",
+            );
+            await before.query("ROLLBACK");
+        } finally {
+            before.release();
+        }
+        await receipt(messageId, 8, { status: "placed", entry: 7 });
+        const read = { event: "mail.read", data: { sessionId, messageId, entryId: 7 } };
+        for (const watcher of watchers) expect(await watcher.next()).toEqual(read);
+        await receipt(messageId, 8, { status: "done", entry: 7, answer: 11 });
+        for (const watcher of watchers) expect(await watcher.next()).toEqual(state("idle"));
+        await pool.query("SELECT pg_terminate_backend($1)", [clients[0].pid]);
+        for (const watcher of watchers) expect(await watcher.next()).toBeUndefined();
+        const url = prefix + "/" + sessionId + "/messages";
+        const second = await (await call(url, a.cookie, letter("missed"))).json();
+        await receipt(second.messageId, 15, { status: "unanswered", entry: 14, detail: "error\u0000text" });
+        const missing = randomUUID();
+        const resumed = await stream(
+            path + "?pending=" + [second.messageId, missing, second.messageId].join("&pending="),
+            a.cookie,
+        );
+        expect(await resumed.next()).toEqual(state("queued"));
+        expect(await resumed.next()).toEqual({ event: "mail.read", data: { ...second, entryId: 14 } });
+        expect(await listeners()).toHaveLength(1);
+        const other = createAccountServer(settings());
+        try {
+            other.server.listen(0, "127.0.0.1");
+            await once(other.server, "listening");
+            const port = (other.server.address() as AddressInfo).port;
+            const result = await fetch("http://127.0.0.1:" + port + "/v1/auth/logout", {
+                method: "POST",
+                headers: { origin, cookie: a.cookie, "content-type": "application/json" },
+                body: "{}",
+            });
+            expect(result.ok).toBe(true);
+            expect(await resumed.next()).toBeUndefined();
+        } finally {
+            await other.close();
+        }
+    }, 12_000);
+
+    it("keeps the first state ahead of racing receipts and skips withdrawn and scheduled inputs", async () => {
+        await listen();
+        const a = await account("race");
+        const prefix = "tenants/" + a.tenant + "/sessions";
+        const { sessionId, messageId } = await (await call(prefix, a.cookie, letter("race"))).json();
+        const withdrawn = await (
+            await call(prefix + "/" + sessionId + "/messages", a.cookie, letter("cancelled"))
+        ).json();
+        const plan = await new PlatformMailbox(pool).accept(
+            { sessionId },
+            {
+                source: "schedule",
+                senderId: "daily",
+                requestKey: "today",
+                mode: "steer",
+                content: "report",
+            },
+        );
+        const lock = await pool.connect();
+        const path =
+            prefix + "/" + sessionId + "/events?pending=" + [messageId, withdrawn.messageId, plan.id].join("&pending=");
+        try {
+            await lock.query("BEGIN");
+            await lock.query("LOCK TABLE pi_durable.submissions IN ACCESS EXCLUSIVE MODE");
+            const opening = stream(path, a.cookie);
+            await expect
+                .poll(
+                    async () =>
+                        (
+                            await pool.query(`
+                SELECT FROM pg_locks WHERE relation='pi_durable.submissions'::regclass
+                  AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                  AND NOT granted`)
+                        ).rowCount,
+                )
+                .toBeGreaterThan(0);
+            await lock.query(
+                `
+                INSERT INTO pi_durable.submissions(session_id,id,conversation_id,request_id,status,record)
+                VALUES ($1,8,1,$2,'placed','{"entry":7}'),
+                       ($1,10,1,$3,'unanswered','{"reason":"aborted","detail":{"entry":999}}'),
+                       ($1,12,1,$4,'placed','{"entry":11}')
+            `,
+                [
+                    sessionId,
+                    ...[messageId, withdrawn.messageId, plan.id].map((id) => JSON.stringify("platform-mail:" + id)),
+                ],
+            );
+            await lock.query("COMMIT");
+            const viewer = await opening;
+            expect((await viewer.next())?.data.state).toBe("queued");
+            expect(await viewer.next()).toEqual({ event: "mail.read", data: { sessionId, messageId, entryId: 7 } });
+            await new SessionLeases(pool, 30000).claimNext();
+            expect((await viewer.next())?.data.state).toBe("running");
+            await service.close();
+            expect(await viewer.next()).toBeUndefined();
+        } finally {
+            await lock.query("ROLLBACK");
+            lock.release();
+        }
+    }, 12_000);
+
+    it("publishes one read after projection, including when Pi placed and answered in the same batch", async () => {
+        await listen();
+        const a = await account("projected");
+        const prefix = "tenants/" + a.tenant + "/sessions";
+        const { sessionId, messageId } = await (await call(prefix, a.cookie, letter("question"))).json();
+        const viewer = await stream(prefix + "/" + sessionId + "/events", a.cookie);
+        expect((await viewer.next())?.data.state).toBe("queued");
+        const topic = randomUUID();
+        const log: ProjectionRecord[] = [];
+        const writer = {
+            topic,
+            async disconnect() {},
+            async *readSession(): AsyncGenerator<ProjectionRecord> {
+                throw Error("Unexpected replay");
+            },
+            async publish(record: ProjectionRecord["record"]) {
+                const offset = BigInt(log.length);
+                log.push({ record, offset });
+                return { partition: 0, offset };
+            },
+        };
+        const lease = (await new SessionLeases(pool, 30_000, undefined, topic).claimNext())!;
+        expect((await viewer.next())?.data.state).toBe("running");
+        const mailbox = new PlatformMailbox(pool);
+        const storage = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
+        const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease);
+        const { harness, faux } = await openHarness(storage, { extensions: [delivery.extension] });
+        harness.observeCommits({ advance: delivery.observe, end() {} });
+        try {
+            faux.setResponses([message(tool("echo", { text: "test" }), { stopReason: "toolUse" }), message("answer")]);
+            await delivery.start(context, false);
+            await harness.waitForIdle(context);
+            expect(await mailbox.status({ sessionId }, messageId)).toMatchObject({
+                state: "sending",
+                entryId: undefined,
+            });
+            const projector = new PartitionProjection(pool, topic, 0, 0n);
+            await projector.apply(log);
+            const receipt = await mailbox.status({ sessionId }, messageId);
+            expect(receipt?.submissionStatus).toBe("done");
+            expect(await viewer.next()).toEqual({
+                event: "mail.read",
+                data: { sessionId, messageId, entryId: receipt?.entryId },
+            });
+            expect((await viewer.next())?.data.state).toBe("idle");
+            expect(
+                (
+                    await pool.query(
+                        "SELECT record::json#>>'{data,messageId}' AS id FROM pi_durable.entries WHERE session_id=$1 AND id=$2",
+                        [sessionId, receipt!.entryId],
+                    )
+                ).rows,
+            ).toEqual([{ id: messageId }]);
+        } finally {
+            await harness.close(context);
+            await viewer.close();
+        }
+    }, 12_000);
+
+    it("follows lease recovery, parking, stop and resumption, and ends access on disable", async () => {
+        await listen();
+        const owner = await account("teamowner"),
+            a = await account("teamreader");
+        const { tenantId } = await createOrganization(pool, owner.userId, "team");
+        const prefix = "tenants/" + tenantId + "/";
+        const membership = prefix + "members/" + a.userId;
+        await call(membership + "/add", owner.cookie, {});
+        const { sessionId, messageId } = await (await call(prefix + "sessions", a.cookie, letter("job"))).json();
+        const path = prefix + "sessions/" + sessionId;
+        expect((await call(path + "/events", owner.cookie)).status).toBe(404);
+        const viewer = await stream(path + "/events", a.cookie);
+        const state = async (state: string, paused = false, stopRequested = false) => {
+            expect(await viewer.next()).toEqual({
+                event: "session.state",
+                data: { sessionId, state, paused, stopRequested },
+            });
+        };
+        await state("queued");
+        const topic = randomUUID(),
+            leases = new SessionLeases(pool, 30000, undefined, topic);
+        const a1 = (await leases.claimNext())!;
+        await state("running");
+        await leases.expire(a1);
+        await pool.query("SELECT pma_platform.expire_turn_leases(1)");
+        const projector = new PartitionProjection(pool, topic, 0, 0n);
+        await projector.apply([
+            { offset: 0n, record: { sessionId, kind: "fence", epoch: "2" } },
+            {
+                offset: 1n,
+                record: {
+                    sessionId,
+                    kind: "commit",
+                    epoch: "1",
+                    seq: 1 as Seq,
+                    nextId: 9,
+                    writes: [
+                        {
+                            type: "submission",
+                            value: {
+                                type: "input",
+                                id: 8 as SubmissionId,
+                                conversationId: ROOT_CONVERSATION_ID,
+                                requestId: "platform-mail:" + messageId,
+                                status: "placed",
+                                entry: 7 as EntryId,
+                            },
+                        },
+                    ],
+                },
+            },
+        ]);
+        await state("queued");
+        const a2 = (await leases.claimNext())!;
+        await state("running");
+        const turns = new PlatformTurns(pool);
+        const mailbox = new PlatformMailbox(pool);
+        await mailbox.reserveSession(sessionId, a2, false);
+        await pool.query(
+            `
+            INSERT INTO pi_durable.tasks(session_id,id,conversation_id,kind,status,abort_requested,background,record)
+            VALUES($1,9,1,'"pi.generation"','sleeping',false,false,'{}')
+        `,
+            [sessionId],
+        );
+        expect(await turns.park(a2, Date.now() + 30000)).toBe(true);
+        await state("sleeping");
+        await call(path + "/stop", a.cookie, { turnId: a2.turn.id });
+        await state("queued", true, true);
+        const a3 = (await leases.claimNext())!;
+        await state("running", true, true);
+        await pool.query("DELETE FROM pi_durable.tasks WHERE session_id=$1", [sessionId]);
+        expect(await turns.finishEmpty(a3, a3.turn.id)).toBe(true);
+        await state("idle", true);
+        expect(await turns.resumeMail(sessionId)).toBe(false);
+        await state("idle");
+        expect((await call(membership + "/disable", owner.cookie, {})).status).toBe(200);
+        expect(await viewer.next()).toBeUndefined();
+        expect((await call(path + "/events", a.cookie)).status).toBe(404);
+    }, 12_000);
+
     it("keeps registration closed by default and provisions a personal space with the operator command", async () => {
         await accountAuthentication(settings()).checkSchema();
         await listen();

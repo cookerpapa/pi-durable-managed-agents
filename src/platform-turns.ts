@@ -90,6 +90,7 @@ export class PlatformTurns {
                 UPDATE pma_platform.sessions SET auto_wake_paused=false
                 WHERE session_id=$1 AND auto_wake_paused AND pma_platform.available(sessions) AND NOT pma_platform.edit_pending($1) AND NOT EXISTS
                   (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running','sleeping'))
+                RETURNING pg_notify('pma_session_changed',session_id::text)
             `, [sessionId]);
             if (!changed.rowCount) return false;
             return (await client.query("SELECT pma_platform.open_next_turn($1) AS id",[sessionId])).rows[0].id !== null;

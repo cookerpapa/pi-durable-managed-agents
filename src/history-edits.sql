@@ -60,6 +60,7 @@ BEGIN
             IF member.keep_through IS NULL THEN
                 UPDATE pma_platform.session_fencing SET retired_at=clock_timestamp() WHERE session_id=member.session_id;
                 DELETE FROM pma_platform.sessions WHERE session_id=member.session_id;
+                PERFORM pg_notify('pma_session_changed',member.session_id::text);
             ELSE
                 PERFORM pma_platform.trim_history(member.session_id,member.keep_through);
             END IF;

@@ -52,19 +52,35 @@ FOR EACH ROW WHEN (NEW.conversation_id=1 AND NEW.status='unanswered'
      (strpos(NEW.record,'"type":"input"')>0 AND strpos(NEW.record,'"entry":')>0)))
 EXECUTE FUNCTION pma_platform.record_interruption();
 
+-- Neutralize Unicode escapes in opaque error details before PG decodes the numeric field.
+CREATE OR REPLACE FUNCTION pma_platform.mail_entry_id(receipt text) RETURNS bigint
+LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT (replace(receipt, '\u', '\u005Cu')::json->>'entry')::bigint
+$$;
+
 CREATE OR REPLACE FUNCTION pma_platform.observe_mail_submission()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    message_id uuid;
+    origin text;
+    entry_id bigint;
 BEGIN
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id = NEW.session_id FOR UPDATE;
     IF NEW.request_id LIKE '"platform-mail:%' THEN
+        entry_id := pma_platform.mail_entry_id(NEW.record);
         UPDATE pma_platform.user_or_agent_messages
-        SET state = CASE WHEN NEW.status='unanswered' AND strpos(NEW.record,'"entry":')=0
+        SET state = CASE WHEN NEW.status='unanswered' AND entry_id IS NULL
                     AND strpos(NEW.record,'"reason":"aborted"')>0 AND source='user'
                     THEN 'withdrawn' ELSE 'handed_off' END
         WHERE id = split_part(NEW.request_id::jsonb #>> '{}', ':', 2)::uuid
-          AND session_id = NEW.session_id AND state IN ('pending','sending');
+          AND session_id = NEW.session_id AND state IN ('pending','sending')
+        RETURNING id,source INTO message_id,origin;
+        IF FOUND AND origin='user' AND entry_id IS NOT NULL THEN
+            PERFORM pg_notify('pma_mail_read',json_build_object(
+                'sessionId',NEW.session_id,'messageId',message_id,'entryId',entry_id)::text);
+        END IF;
     END IF;
     IF NEW.status IN ('done','unanswered')
        AND EXISTS (SELECT FROM pma_platform.turns WHERE session_id=NEW.session_id AND state='running') THEN

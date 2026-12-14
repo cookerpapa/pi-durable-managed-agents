@@ -83,7 +83,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.workspace_allocations') IS NOT NULL AS sandboxes,
                 to_regclass('pma_platform.turns') IS NOT NULL AS base,
@@ -106,6 +106,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=to_regclass('pi_durable.tasks')
                     AND conname='tasks_status_check' AND strpos(pg_get_constraintdef(oid), '''sleeping''')>0) AS sleeping,
                 to_regprocedure('pma_platform.settle_on_terminal_task()') IS NOT NULL AS turn_task_settlement,
+                to_regprocedure('pma_platform.mail_entry_id(text)') IS NOT NULL AS session_events,
                 to_regprocedure('pma_platform.requeue_on_projected_fence()') IS NOT NULL AS turn_recovery,
                 to_regprocedure('pma_platform.turn_writer_is_live(uuid,uuid)') IS NOT NULL AS turn_leases,
                 to_regprocedure('pi_durable.append_document_delta(uuid,bigint,bigint,bigint,integer,text)')
@@ -162,6 +163,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.tenants) {
             await install("auth-schema");
             await install("tenants");
+        }
+        if (!schema.tenants || !schema.session_events) {
             await install("turn-stop");
             await install("history-edits");
         }
@@ -246,7 +249,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                   AND s.request_id=to_json('platform-mail:' || m.id::text)::text
             `);
         }
-        if (!schema.session_settings || !schema.continuation || !schema.sleeping || !schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
+        if (!schema.session_events || !schema.session_settings || !schema.continuation || !schema.sleeping || !schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
             await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         }
         if (!schema.session_turns || schema.single_reservation) {

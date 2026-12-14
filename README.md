@@ -42,6 +42,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | GET `/sessions` | List assigned Sessions and their active Turns |
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId and cwd |
 | POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content |
+| GET `/sessions/{id}/events` | Authenticated server-sent events for session state and read receipts. Repeat `pending` for unresolved message UUIDs |
 | POST `/sessions/{id}/workspace` | Select workspaceId and cwd while idle. Omitting them selects Default and /workspace |
 | POST `/sessions/{id}/stop` or `/sessions/{id}/continue` | Supply the original turnId |
 
@@ -50,6 +51,19 @@ First delivery commits the Session, ownership, inbox entry and queued Turn toget
 Disabling a membership pauses that member's Sessions in this tenant and requests Stop on unfinished Turns. Cleanup and the projection of native facts can finish. Re-enabling restores access and preserves the pause until an explicit input or resume. Worker admission checks the live assignment and Turn at each managed model request. Tool admission checks the frozen workspace and membership in the existing transaction. Previously admitted remote effects may still complete.
 
 The existing low-level library APIs remain trusted host interfaces. Their callers must authorize access. Embedded Sessions with no account binding remain isolated from the account API. Drain active writers, reserved fences and pending history edits before the matched upgrade. Migration preserves existing workspace choices, leaves previously unassigned Sessions unassigned and never infers ownership from old mail.
+
+### Session events
+
+Use the same signed-in browser origin for `GET /v1/tenants/{tenantId}/sessions/{sessionId}/events`. Each accounts replica shares one dedicated PostgreSQL listener across its streams. The API registers the listener before taking the opening snapshot. Keep response buffering disabled on the ingress. Idle connections receive a comment every 15 seconds.
+
+| Event | Data |
+|---|---|
+| `session.state` | `sessionId`, `state` (idle, queued, running or sleeping), `paused` and `stopRequested`. The first event gives the current state. A paused Session holds automatic mail. Stop can still be settling while paused. |
+| `mail.read` | `sessionId`, `messageId` and numeric `entryId` for a user input first placed in history. An input withdrawn before placement produces no read receipt. |
+
+Match by Session and message ID, including when a receipt arrives before the send response. A Kafka acknowledgment or temporary preview alone leaves the item delivered. A projected receipt includes an Entry even when adoption and completion share one transaction. PostgreSQL delivers notifications after commit. The Projector still uses asynchronous WAL flush, so a database crash can require replay before the same state is visible again.
+
+On disconnect, close the old EventSource and open a new one with the current unresolved IDs, for example `events?pending={id1}&pending={id2}` (up to 128 IDs per request). A reconnect returns the current state and existing read receipts for those IDs. Merge receipts idempotently. A missing receipt alone cannot distinguish a pending input from a withdrawal. On loss of its database listener the API ends affected streams so clients can reconnect. There is no event log or Last-Event-ID replay. Logout, expiry and membership revocation end access. The feed carries no message content, model tokens or tool output.
 
 ## Open a Session
 

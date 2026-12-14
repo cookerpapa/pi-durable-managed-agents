@@ -100,7 +100,10 @@ export function accountAuthentication(options: AccountOptions) {
                 headers: new Headers({ cookie }),
                 query: { disableCookieCache: true, disableRefresh: true },
             });
-            if (session) return { userId: session.user.id, username: session.user.username };
+            if (session) return {
+                userId: session.user.id, username: session.user.username,
+                loginId: session.session.id, expiresAt: session.session.expiresAt.getTime(),
+            };
         },
         async handle(action: string, input: unknown, cookie: string, peer: string) {
             if (action === "register" && !open) return new Response(null, { status: 403 });
