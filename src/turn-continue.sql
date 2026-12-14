@@ -14,7 +14,7 @@ RETURNS TABLE(stopped_turn uuid, action text) LANGUAGE sql STABLE AS $$
                 AND strpos(record,'"reason":"aborted"')>0) THEN 'continue'
     END
     FROM pma_platform.turns t
-    WHERE t.session_id=s AND t.stop_requested AND t.state='completed'
+    WHERE t.session_id=s AND t.stop_requested AND t.state='completed' AND NOT pma_platform.edit_pending(s)
       AND EXISTS (SELECT FROM pma_platform.session_settings
           WHERE session_id=s AND auto_wake_paused)
       AND NOT EXISTS (SELECT FROM pma_platform.turns

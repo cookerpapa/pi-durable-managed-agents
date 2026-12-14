@@ -93,7 +93,8 @@ export class PlatformMailbox {
         const { rows } = await this.pool.query<MailReceiptRow>(`
             SELECT m.*, s.record AS native_record FROM pma_platform.user_or_agent_messages m
             LEFT JOIN pi_durable.submissions s ON ${matchNativeSubmission}
-            WHERE m.session_id=$1 AND m.id=$2
+            WHERE m.session_id=$1 AND m.id=$2 AND m.content IS NOT NULL
+              AND NOT EXISTS (SELECT FROM pma_platform.session_fencing WHERE session_id=$1 AND retired_at IS NOT NULL)
         `, [target.sessionId, id]);
         return rows[0] && receipt(rows[0]);
     }
@@ -104,7 +105,8 @@ export class PlatformMailbox {
         const { rows } = await snapshot.query<MailReceiptRow>(`
             SELECT m.*, s.record AS native_record FROM pma_platform.user_or_agent_messages m
             LEFT JOIN pi_durable.submissions s ON ${matchNativeSubmission}
-            WHERE m.session_id=$1 AND m.source='user' AND m.sender_id=$2
+            WHERE m.session_id=$1 AND m.source='user' AND m.sender_id=$2 AND m.content IS NOT NULL
+              AND NOT EXISTS (SELECT FROM pma_platform.session_fencing WHERE session_id=$1 AND retired_at IS NOT NULL)
               AND m.state IN ('pending', 'sending', 'handed_off')
               AND (s.status IS NULL OR s.status='queued')
             ORDER BY m.position
@@ -240,6 +242,8 @@ export class PlatformMailbox {
         return (await client.query<MailRow>(`
             SELECT m.* FROM pma_platform.user_or_agent_messages m
             WHERE session_id=$1 AND id=$2 AND source='user' AND sender_id=$3
+              AND NOT pma_platform.edit_pending($1)
+              AND NOT EXISTS (SELECT FROM pma_platform.session_fencing WHERE session_id=$1 AND retired_at IS NOT NULL)
         `, [target.sessionId, id, userId])).rows[0];
     }
 

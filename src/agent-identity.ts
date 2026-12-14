@@ -14,8 +14,12 @@ export async function listAgents(pool: Pool, sessionId: string): Promise<AgentId
         SELECT a.child_session_id, a.parent_session_id, a.creation_task_id, h.through_entry_id AS fork_entry_id, a.name
         FROM pma_platform.agent_links a
         JOIN pma_platform.session_settings c ON c.session_id=a.child_session_id
-        LEFT JOIN pma_platform.history_links h ON h.session_id=a.child_session_id
-        WHERE a.root_session_id=coalesce(
+        LEFT JOIN LATERAL (
+            SELECT max(upper(spans))-1 AS through_entry_id FROM pma_platform.history_links
+            WHERE session_id=a.child_session_id AND source_session_id<>session_id
+        ) h ON true
+        WHERE EXISTS(SELECT FROM pma_platform.session_settings WHERE session_id=$1)
+          AND a.root_session_id=coalesce(
           (SELECT root_session_id FROM pma_platform.agent_links WHERE child_session_id=$1), $1::uuid)
         ORDER BY a.name
     `,

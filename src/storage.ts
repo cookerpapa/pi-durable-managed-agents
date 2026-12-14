@@ -212,11 +212,15 @@ export class PostgresEntries {
 	private readonly sessionId: string;
 	private readonly ceiling: number;
 	private readonly options: EntryReadOptions;
+	private readonly own: readonly Segment[];
+	private readonly inherited: readonly Segment[];
 
 	constructor(db: SessionQueries, sessionId: string, options: EntryReadOptions) {
 		this.db = db;
 		this.sessionId = sessionId;
 		this.options = options;
+		this.own = options.branch?.filter(s => s.source === sessionId) ?? [];
+		this.inherited = options.branch?.filter(s => s.source !== sessionId) ?? [];
 		this.ceiling = options.firstLocalId === undefined ? Number.MAX_SAFE_INTEGER : options.firstLocalId - 1;
 	}
 
@@ -250,8 +254,8 @@ export class PostgresEntries {
 			conversation = await this.readConversation(conversationId);
 			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		}
-		const branch = this.options.branch;
-		if (branch?.length && id <= branch[0].hi) {
+		const branch = this.inherited;
+		if (branch.length && id <= branch[0].hi) {
 			while (conversation?.parent) {
 				if (id > conversation.parent.at) return undefined;
 				conversation = await this.readConversation(conversation.parent.conversationId);
@@ -263,6 +267,7 @@ export class PostgresEntries {
 		const row = await this.db.get<EntryJsonRow>("SELECT record, commit_seq FROM pi_durable.entries WHERE session_id = $1 AND id = $2", id);
 		if (row === undefined) return undefined;
 		const entry = parseJson<EntryRecord>(row.record);
+		if (entry.conversationId === ROOT_CONVERSATION_ID && this.own.length && !this.own.some(s => s.lo <= id && id <= s.hi)) return undefined;
 		if (conversation !== undefined) {
 			let upperEntryId = Number.POSITIVE_INFINITY;
 			while (conversation.id !== entry.conversationId) {
@@ -276,6 +281,12 @@ export class PostgresEntries {
 		return { entry, commitSeq: readSequence(row.commit_seq) };
 	}
 
+	private ranges(id: ConversationId, lower: number, upper: number) {
+		if (id !== ROOT_CONVERSATION_ID || !this.own.length) return [{ id, lower, upper }];
+		return this.own.filter(s => s.hi >= lower && s.lo <= upper)
+			.map(s => ({ id, lower: Math.max(lower, s.lo), upper: Math.min(upper, s.hi) }));
+	}
+
 	async readLatestHeadMarker(
 		conversationId: ConversationId,
 		atOrBeforeEntryId: EntryId | undefined,
@@ -284,16 +295,17 @@ export class PostgresEntries {
 		if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		let upper = Math.min(atOrBeforeEntryId ?? this.ceiling, this.ceiling);
 		while (true) {
-			if (conversation.id <= this.ceiling) {
+			for (const range of this.ranges(conversation.id, 1, upper)) {
+				if (conversation.id > this.ceiling) break;
 				const row = await this.db.get<JsonRow>(
-					"SELECT record FROM pi_durable.entries WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL AND id <= $3 ORDER BY id DESC LIMIT 1",
-					conversation.id, upper,
+					"SELECT record FROM pi_durable.entries WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL AND id BETWEEN $3 AND $4 ORDER BY id DESC LIMIT 1",
+					conversation.id, range.lower, range.upper,
 				);
 				if (row) return this.decode(row.record) as EntryRecord & { readonly head: EntryId };
 			}
 			if (conversation.parent === undefined) {
-				if (conversation.id !== ROOT_CONVERSATION_ID || !this.options.branch?.length) return undefined;
-				const [marker] = await readBranch(this.db, this.options.branch, 1, upper, 1, "DESC", true, this.options.onRead);
+				if (conversation.id !== ROOT_CONVERSATION_ID || !this.inherited.length) return undefined;
+				const [marker] = await readBranch(this.db, this.inherited, 1, upper, 1, "DESC", true, this.options.onRead);
 				return marker?.head === undefined ? undefined : { ...marker, head: marker.head };
 			}
 			upper = Math.min(upper, conversation.parent.at);
@@ -316,12 +328,12 @@ export class PostgresEntries {
 		}
 		// A full descending page can lie entirely above the fixed PG range.
 		if (!ascending && local.length > limit) return page(local, limit, order);
-		const segments: { id: ConversationId; upper: number }[] = [];
+		const segments: { id: ConversationId; lower: number; upper: number }[] = [];
 		let conversation = await this.readConversation(query.conversationId);
 		if (!conversation) throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
 		if (lower > upper) return page(local, limit, order);
 		while (true) {
-			if (conversation.id <= this.ceiling) segments.push({ id: conversation.id, upper });
+			if (conversation.id <= this.ceiling) segments.push(...this.ranges(conversation.id, lower, upper));
 			if (!conversation.parent) break;
 			upper = Math.min(upper, conversation.parent.at);
 			if (upper < lower) break;
@@ -330,11 +342,11 @@ export class PostgresEntries {
 		if (ascending) segments.reverse();
 		const values: EntryRecord[] = ascending ? [] : [...local];
 		const readAncestors = async () => {
-			if (!this.options.branch?.length || conversation.id !== ROOT_CONVERSATION_ID || values.length > limit) return;
-			values.push(...await readBranch(this.db, this.options.branch, lower, upper, limit + 1 - values.length, direction, false, this.options.onRead));
+			if (!this.inherited.length || conversation.id !== ROOT_CONVERSATION_ID || values.length > limit) return;
+			values.push(...await readBranch(this.db, this.inherited, lower, upper, limit + 1 - values.length, direction, false, this.options.onRead));
 		};
 		if (ascending) await readAncestors();
-		for (const { id, upper } of segments) {
+		for (const { id, lower, upper } of segments) {
 			if (values.length > limit) break;
 			const remaining = limit + 1 - values.length;
 			const cached = this.options.history?.page(this.sessionId, id, lower, upper, remaining, ascending);
@@ -512,7 +524,7 @@ export class PostgresStorage implements Storage {
 			const row = await db.get<AgentMetadata>(agentMetadata);
 			if (!row) throw new Error("Durable Session metadata is missing");
 			if (row.storage_binding?.startsWith("kafka:")) throw new Error("Session writes belong to the Kafka Projector");
-			return row.fork_entry_id ? { ...row, branch: await branchSegments(db) } : row;
+			return row.has_ranges ? { ...row, branch: await branchSegments(db) } : row;
 		});
 		return new PostgresStorage(pool, sessionId, metadata, lease, history);
 	}

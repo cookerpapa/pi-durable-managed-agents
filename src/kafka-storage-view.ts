@@ -77,7 +77,7 @@ export class KafkaStorageView {
             if (expected && (expected.nextId !== nextId || expected.nextSeq !== nextSeq)) return;
             const before = grant.kafka_partition === null || grant.next_offset === null
                 ? undefined : { partition: grant.kafka_partition, offset: BigInt(grant.next_offset) };
-            return { nextId, nextSeq, seed: initialAgent(state), branch: state.fork_entry_id ? await branchSegments(db) : undefined, snapshot: await KafkaStorageView.readSnapshot(db, nextSeq - 1, signal), before };
+            return { nextId, nextSeq, seed: initialAgent(state), branch: state.has_ranges ? await branchSegments(db) : undefined, snapshot: await KafkaStorageView.readSnapshot(db, nextSeq - 1, signal), before };
         });
         if (!loaded) return;
         const { nextId, nextSeq, snapshot, before } = loaded;

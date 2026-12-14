@@ -87,7 +87,7 @@ export class PlatformTurns {
             await lockSessionFencing(client, sessionId);
             const changed = await client.query(`
                 UPDATE pma_platform.session_settings SET auto_wake_paused=false
-                WHERE session_id=$1 AND auto_wake_paused AND NOT EXISTS
+                WHERE session_id=$1 AND auto_wake_paused AND NOT pma_platform.edit_pending($1) AND NOT EXISTS
                   (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running','sleeping'))
             `, [sessionId]);
             if (!changed.rowCount) return false;

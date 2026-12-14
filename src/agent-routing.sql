@@ -86,12 +86,9 @@ BEGIN
         IF FOUND THEN
             INSERT INTO pi_durable.sessions(session_id,next_id) VALUES(target,coalesce(cut+1,2));
             INSERT INTO pma_platform.session_fencing(session_id) VALUES(target);
+            IF cut IS NOT NULL THEN PERFORM pma_platform.inherit_history(sender,target,cut); END IF;
             INSERT INTO pma_platform.session_settings(session_id,desired_agent,desired_workspace)
             VALUES(target,config - 'cwd',workspace);
-            IF cut IS NOT NULL THEN
-                INSERT INTO pma_platform.history_links(session_id,source_session_id,through_entry_id)
-                VALUES(target,sender,cut);
-            END IF;
         ELSIF EXISTS (SELECT 1 FROM pma_platform.agent_links WHERE parent_session_id=sender AND creation_task_id=task_id) THEN
             RETURN NULL;
         ELSE
@@ -105,7 +102,9 @@ BEGIN
         body := coalesce(meta->'message',proposal->'message')::text;
         IF target IS NULL OR NOT EXISTS (
             SELECT 1 FROM pma_platform.session_settings JOIN pma_platform.session_fencing USING (session_id)
-            WHERE session_id=target
+            WHERE session_id=target AND retired_at IS NULL
+              AND NOT EXISTS (SELECT FROM pma_platform.history_edits
+                  WHERE session_id=target AND finished_at IS NULL AND keep_through IS NULL)
         ) THEN
             failure := 'Delivery failed. The recipient is unavailable.';
         END IF;

@@ -49,7 +49,38 @@ A Tool Result acknowledges submission. The deferred PG trigger processes success
 
 A trusted caller can use `forkSession(pool, sourceSessionId, throughEntryId, newSessionId, configuration)` after authorizing both the source and the target workspace. Choose a visible assistant answer in an idle managed Session. The caller supplies a fresh UUID and the new family's own model and optional workspace. Retry with the same UUID and origin to recover an existing fork. The fork has no parent address, work, agent mailbox, leases or provider identity from its source. Send its first input through the platform mailbox.
 
-`agent_links` owns family membership. `history_links` retains a source Session and an inclusive cutoff independently of that membership. A fork on an inherited answer resolves the actual source row. All referenced root Entries through the cutoff stay immutable, including earlier pages hidden by compaction. The original submission, tool attribution and commit sequence belong to the source. A child's inherited Entry view uses local sequence 1. Physical deletion of a protected Entry or detachment of an active or inherited link is rejected. This library has no user-facing deletion or pruning endpoint.
+`agent_links` owns family membership. One `history_links` row per reader and physical source holds the visible root Entry ID ranges in a PostgreSQL multirange. The reader owns the only open-ended range. A fork copies the ranges through its chosen answer, preserving original Entry IDs and older pages hidden by compaction. The original submission, tool attribution and commit sequence belong to the source. The inherited view uses local sequence 1. A deep chain with a new answer at every level requires one reference per contributing source in each new fork.
+
+### Editing managed history
+
+These are trusted library calls. Authorize the target and the managed subtree before invoking them. Read `historyVersion` in the same repeatable-read snapshot as the displayed history and give the client that version. Use a new UUID per action and retry the same action with the original ID and version.
+
+```ts
+import { changeHistory, historyChangeStatus } from "./src/index.ts";
+
+const result = await changeHistory(pool, sessionId, {
+    requestId, version, kind: "prune", through: answer.id,
+});
+const status = await historyChangeStatus(pool, sessionId, requestId);
+```
+
+| Kind | Visible history after completion | Session address |
+|---|---|---|
+| `prune` | Through the selected visible assistant answer, inclusive | Kept |
+| `clear` | Empty | Kept with the current settings |
+| `delete` | Empty | Retired |
+
+Pruning retires managed children created in the discarded suffix and all their descendants. Clearing or deleting retires the entire managed subtree. Manual forks remain independent. Names of retired children remain reserved for the family's lifetime so in-flight mail cannot change recipients. New deliveries to retired recipients fail. Previously sent mail, actual usage and workspace changes stand.
+
+Every affected member must be idle, including sleeping work. Resolve pending user mail before editing. A retained Session keeps its pause setting and queued non-user mail. Retirement drops its inbox. A change invalidates the old interrupted-run continuation and any cached Harness. Native ID and sequence counters never rewind. Entry lookup, both page directions, compaction selection and new forks all respect the remaining ranges.
+
+A version mismatch at admission is rejected. A synchronous PG transaction records the request and freezes membership. Direct and unbound Sessions advance their epochs locally. The existing publisher sends reserved Kafka fences. User input, reconfiguration, Continue and another edit must wait. Agent and schedule mail to a surviving Session can queue. The last projected fence settles the group via a deferred PG trigger. A `pending` receipt confirms admission. Refresh the history after `completed`. If the native prefix advanced before a fence, `stale` preserves the history and requires a fresh selection. No Turn is created for the edit itself.
+
+### PostgreSQL history collection
+
+Run `node src/main.ts history-gc` to inspect candidates. Schedule `node src/main.ts history-gc --apply` against the migrated primary to collect them. Each invocation processes up to `PMA_GC_BATCHES` transactions (default 100), each targeting one idle source and up to 512 data rows. The grace period is seven days from the latest completed release affecting a source. Completion receipts are available until collection. Repeat the job for remaining work. No independent Kafka deletion runs here.
+
+Only Entries outside every retained range can be collected. Retired runtime state can be released independently of pinned Entries. A retired Session keeps its last fencing row to reject late writes and reuse of the address. On surviving Sessions, removed user inputs retain their request keys without content. Reusing a removed key fails with `PMA06`. An unavailable address or conflicting edit fails admission with `PMA05`. Collection conservatively retains active Session documents, allocated-ID guards and task records without a provably removed result. History editing provides conversation visibility and eventual reclamation, with no guarantee of immediate physical erasure.
 
 ## Platform mailbox
 
@@ -75,7 +106,7 @@ Platform ingress accepts user and schedule mail. Agent mail and system notices c
 
 External admission uses one PostgreSQL function call with synchronous commit. Projected mail shares the sender’s transaction and recovery boundary. A Session with pending mail can have one queued or running Turn, with its workspace, sandbox type and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for the root. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending user mail remains editable until reserved.
 
-The Session lock serializes user edits, receipt retirement and admission. A request key binds the original serialized input for a Session, source and sender. A different payload returns PostgreSQL error `PMA04`. Retries preserve later edits to mode and order and never reopen withdrawn mail. Keep the original payload with the mailbox record for retries, status and returns to the composer. Do not time-expire those records independently of the Session.
+The Session lock serializes user edits, receipt retirement and admission. A request key binds the original serialized input for a Session, source and sender. A different payload returns PostgreSQL error `PMA04`. Retries preserve later edits to mode and order and never reopen withdrawn mail. The original payload remains available for retries, status and returns to the composer until history removal. Do not time-expire those records independently of the Session.
 
 The root Conversation takes a batch at each input boundary.
 
@@ -194,6 +225,8 @@ Use the same image and PG, broker and topic configuration for a one-shot retenti
 For each projected partition the first retained offset is the lesser of its PG next offset and every live draft start on that topic and partition. A single PG snapshot selects all boundaries. In apply mode a synchronous logged update to an existing cursor flushes the preceding WAL before the admin call. An uncertain commit prevents deletion. [PostgreSQL commit ordering](https://www.postgresql.org/docs/17/wal-async-commit.html) protects the observed prefix. [Kafka DeleteRecords](https://kafka.apache.org/41/javadoc/org/apache/kafka/clients/admin/Admin.html) removes only earlier records. Running the job again recomputes the boundary after a partial failure. DeleteRecords cannot be undone. A backup restore needs matching Kafka history. The job never deletes PG history.
 
 ### Matched upgrade
+
+History ranges require PostgreSQL 14 or newer. Drain writers and pending fences before migrating. The migration expands existing inheritance chains and checks their endpoints in one transaction. Upgrade readers and writers together. Rolling back after editing requires a matching backup taken before cutover.
 
 Drain the old writers, jobs and pending fences and project every acknowledged record before upgrading all roles together. Take a consistent backup for rollback before enabling new writes or trimming Kafka. The migration refuses live leases, reserved fences, non-root platform settings or mail and ambiguous legacy Kafka topic mappings. Resolve these explicitly before retrying. It preserves native Conversations, moves branch references from agent links, removes duplicated cwd settings and converts platform mail and settings to one address per Session. Old Stops without evidence of an interrupted submission still allow new mail but do not authorize replay of an older run. Previously unbound Sessions need the intended Worker mode on first claim.
 

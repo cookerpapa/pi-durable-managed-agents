@@ -50,7 +50,26 @@ if (process.env.PMA_LIVENESS_PORT) {
         .listen(positiveInteger("PMA_LIVENESS_PORT", 8319), "127.0.0.1").unref();
 }
 
-if (mode === "retention") {
+if (mode === "history-gc") {
+    const { historyGcPlan, collectHistory } = await import("./history-gc.ts");
+    try {
+        const plan = await historyGcPlan(pool);
+        const apply = process.argv[3] === "--apply";
+        let removed = 0, receipts = 0;
+        if (apply) {
+            const batches = positiveInteger("PMA_GC_BATCHES", 100);
+            for (let i = 0; i < batches; ++i) {
+                const batch = await collectHistory(pool);
+                removed += batch.removed;
+                receipts += batch.receipts;
+                if (!batch.processed && !batch.receipts) break;
+            }
+        }
+        console.log(JSON.stringify({ plan, apply, removed, receipts }));
+    } finally {
+        await pool.end();
+    }
+} else if (mode === "retention") {
     const { KafkaJS } = await import("@confluentinc/kafka-javascript");
     const { retainSessionLog } = await import("./kafka-retention.ts");
     const topic = required("PMA_KAFKA_TOPIC");
@@ -170,5 +189,5 @@ if (mode === "retention") {
         clearTimeout(deadline);
     });
 } else {
-    throw new Error("Expected worker, scheduler, fences, projector or retention");
+    throw new Error("Expected worker, scheduler, fences, projector, retention or history-gc");
 }

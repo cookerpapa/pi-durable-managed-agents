@@ -1,3 +1,7 @@
+import { KafkaJS } from "@confluentinc/kafka-javascript";
+import { startFencePublisher } from "../src/fence-publisher.ts";
+import { runKafkaProjector } from "../src/kafka-projector.ts";
+import { connectKafkaWriter, waitForProjection } from "../src/kafka-writer.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { fauxAssistantMessage as msg, fauxToolCall as call } from "@earendil-works/pi-ai/providers/faux";
@@ -9,12 +13,18 @@ import {
     ToolTask,
     type Harness,
     type HookRegistration,
+    type Seq,
 } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
     createPlatformMailDelivery,
     forkSession,
+    changeHistory,
+    historyChangeStatus,
+    historyVersion,
+    collectHistory,
+    historyGcPlan,
     listAgents,
     migratePostgres,
     PlatformMailbox,
@@ -23,6 +33,7 @@ import {
     SessionLeases,
     type TurnClaim,
 } from "../src/index.ts";
+import { pendingKafkaFences } from "../src/session-leases.ts";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
 import { PartitionProjection, type ProjectionRecord } from "../src/postgres-projector.ts";
@@ -269,7 +280,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         for (let i = 0; i < 2; ++i) expect(await forkSession(pool, b.sessionId, through, target, config)).toBe(target);
         expect(await listAgents(pool, target)).toEqual([]);
         expect(await turns.active(target)).toBeUndefined();
-        expect((await pool.query("SELECT source_session_id FROM pma_platform.history_links WHERE session_id=$1", [target])).rows)
+        expect((await pool.query("SELECT source_session_id FROM pma_platform.history_links WHERE session_id=$1 AND source_session_id<>session_id", [target])).rows)
             .toEqual([{ source_session_id: id }]);
         await expect(pool.query("DELETE FROM pi_durable.entries WHERE session_id=$1 AND id<$2", [id, through]))
             .rejects.toMatchObject({ code: "23503" });
@@ -557,4 +568,496 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(await mail.pendingUser(address(id), "u")).toEqual([]);
         await expect(mail.accept(address(id), { ...user("spoof"), source: "system" as "user" })).rejects.toThrow("source");
     });
+
+    const version = async (id: string) => (await historyVersion(pool, id))!;
+    const change = async (id: string, kind: "delete" | "clear") =>
+        changeHistory(pool, id, { kind, version: await version(id), requestId: randomUUID() });
+
+    it.each([false, true])("prunes, clears and retires an independent history (Kafka %s)", async (kafka) => {
+        const { create, open, writer, flush } = setup(kafka);
+        const id = randomUUID(),
+            old = randomUUID(),
+            after = randomUUID();
+        const fences = async () => {
+            for (const fence of await pendingKafkaFences(pool, 20, writer.topic)) {
+                await writer.publish(fence);
+                await writer.publish(fence);
+            }
+            await flush();
+        };
+        async function answer(session: string, output: string, expected: string[]) {
+            const h = await open(session);
+            try {
+                const before = await h.root.entries({ order: "ascending" }, 100, undefined, ctx);
+                const answers = before.items.flatMap(
+                    (e) =>
+                        e.model
+                            ?.filter((m) => m.role === "assistant")
+                            .map((m) => (m.content[0].type === "text" ? m.content[0].text : "")) ?? [],
+                );
+                expect(answers).toEqual(expected);
+                if (session === id && output === "G") {
+                    expect(await h.store.entry(h.root.id, removed, ctx)).toBeUndefined();
+                    expect(JSON.stringify((await h.root.context(ctx)).messages)).not.toContain("discard");
+                }
+                h.faux.setResponses([msg(output)]);
+                await h.start();
+                return (await h.root.entries({}, 1, undefined, ctx)).items[0].id;
+            } finally {
+                await h.harness.close(ctx);
+                await flush();
+            }
+        }
+        await create(id, "start");
+        const first = await answer(id, "A", []);
+        const obsolete = await version(id);
+        const payload = user("discard");
+        const letter = await mail.accept(address(id), payload);
+        const removed = await answer(id, "B", ["A"]);
+        await forkSession(pool, id, removed, old, config);
+        const request = { kind: "prune" as const, through: first, requestId: randomUUID(), version: await version(id) };
+        await expect(changeHistory(pool, id, { ...request, version: obsolete })).rejects.toThrow("version");
+        const submitted = await changeHistory(pool, id, request);
+        expect(submitted.state).toBe(kafka ? "pending" : "completed");
+        if (kafka) await expect(mail.accept(address(id), user("late"))).rejects.toThrow("changing");
+        await fences();
+        expect(await changeHistory(pool, id, request)).toMatchObject({ state: "completed", sessions: 1 });
+        await expect(changeHistory(pool, id, { ...request, through: removed })).rejects.toThrow("already used");
+        await expect(forkSession(pool, id, removed, randomUUID(), config)).rejects.toThrow("visible");
+        expect(await mail.status(address(id), letter.id)).toBeUndefined();
+        expect(await mail.pendingUser(address(id), "u")).toEqual([]);
+        await expect(mail.accept(address(id), payload)).rejects.toThrow("removed");
+        await mail.accept(address(id), user("continue"));
+        const next = await answer(id, "G", ["A"]);
+        expect(next).toBeGreaterThan(removed);
+        await forkSession(pool, id, next, after, config);
+        await change(id, "clear");
+        await fences();
+        await mail.accept(address(id), user("reset"));
+        await answer(id, "H", []);
+        await change(id, "delete");
+        await fences();
+        await expect(mail.accept(address(id), user("late"))).rejects.toThrow("retired");
+        await expect(turns.configure(address(id), config)).rejects.toThrow("retired");
+        await mail.accept(address(old), user("start old"));
+        await answer(old, "old fork", ["A", "B"]);
+        await mail.accept(address(after), user("start new"));
+        await answer(after, "new fork", ["A", "G"]);
+    });
+
+    it("keeps an edit pending until both partitions fence and admits mail only on the surviving Session", async () => {
+        const { create, open, writer, flush, log, leases } = setup(true);
+        const id = randomUUID();
+        await create(id, "one");
+        const parent = await open(id);
+        parent.faux.setResponses([delegate("reader", "fresh"), msg("done")]);
+        await parent.start();
+        await parent.harness.close(ctx);
+        await flush();
+        const [child] = await listAgents(pool, id);
+        await expect(change(id, "clear")).rejects.toThrow("idle");
+        const start = log.length;
+        const b = await open(child.sessionId);
+        b.faux.setResponses([msg("read")]);
+        await b.start();
+        await b.harness.close(ctx);
+        const p = new PartitionProjection(pool, writer.topic, 1, 0n);
+        const other = log.splice(start).map(({ record }, i) => ({ record, offset: BigInt(i) }));
+        await p.apply(other);
+        const edit = await change(id, "clear");
+        const records = await pendingKafkaFences(pool, 10, writer.topic);
+        const childFence = records.find((r) => r.sessionId === child.sessionId)!;
+        await writer.publish(records.find((r) => r.sessionId === id)!);
+        await flush();
+        expect(await historyChangeStatus(pool, id, edit.requestId)).toMatchObject({ state: "pending", sessions: 2 });
+        await expect(mail.accept(address(id), user("wait"))).rejects.toThrow("changing");
+        const sender = await pool.connect();
+        try {
+            await sender.query("BEGIN");
+            const {
+                rows: [{ pid }],
+            } = await sender.query("SELECT pg_backend_pid() AS pid");
+            await sender.query(
+                `SELECT FROM pma_platform.accept_mail($1,'schedule','plan','occurrence','followUp','"later"',gen_random_uuid())`,
+                [id],
+            );
+            expect(await leases.claimNext()).toBeUndefined();
+            expect(await listAgents(pool, id)).toHaveLength(1);
+            const settlement = p.apply([{ offset: BigInt(other.length), record: childFence }]);
+            await expect
+                .poll(
+                    async () =>
+                        (await pool.query("SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))", [pid]))
+                            .rowCount,
+                )
+                .toBe(1);
+            await sender.query("COMMIT");
+            await settlement;
+        } finally {
+            await sender.query("ROLLBACK");
+            sender.release();
+        }
+        expect(await historyChangeStatus(pool, id, edit.requestId)).toMatchObject({ state: "completed" });
+        expect(await listAgents(pool, id)).toHaveLength(0);
+        expect((await leases.claimNext())?.sessionId).toBe(id);
+    });
+
+    const collect = async () => {
+        await pool.query(
+            "UPDATE pma_platform.history_edits SET finished_at=now()-interval '8 days' WHERE finished_at IS NOT NULL",
+        );
+        for (let i = 0; i < 100; ++i) {
+            const gc = await collectHistory(pool, 3);
+            if (!gc.processed && !gc.receipts) return;
+        }
+        throw new Error("History GC did not converge");
+    };
+
+    it("keeps only referenced original Entries across a cut, two deleted ancestors and bounded GC", async () => {
+        const { create, open } = setup(false);
+        const source = randomUUID(),
+            old = randomUUID(),
+            mid = randomUUID(),
+            end = randomUUID();
+        async function respond(id: string, answer: string, prior?: string[]) {
+            const a = await open(id);
+            try {
+                if (prior) {
+                    const view = await a.root.context(ctx);
+                    const answers = view.messages.flatMap((m) =>
+                        m.role === "assistant" && m.content[0].type === "text" ? [m.content[0].text] : [],
+                    );
+                    expect(answers).toEqual(prior);
+                    const forward: number[] = [];
+                    for (let cursor; ; ) {
+                        const page = await a.root.entries({ order: "ascending" }, 2, cursor, ctx);
+                        forward.push(...page.items.map((e) => e.id));
+                        if (!page.next) break;
+                        cursor = page.next;
+                    }
+                    expect(forward).toEqual(
+                        (await a.root.entries({}, 100, undefined, ctx)).items.map((e) => e.id).reverse(),
+                    );
+                }
+                a.faux.setResponses([msg(answer)]);
+                await a.start();
+                return (await a.root.entries({}, 1, undefined, ctx)).items[0].id;
+            } finally {
+                await a.harness.close(ctx);
+            }
+        }
+        await create(source, "Q1");
+        const first = await respond(source, "A");
+        const removedMail = user("Q2");
+        await mail.accept(address(source), removedMail);
+        const second = await respond(source, "B");
+        await forkSession(pool, source, second, old, config);
+        await changeHistory(pool, source, {
+            kind: "prune",
+            through: first,
+            version: await version(source),
+            requestId: randomUUID(),
+        });
+        expect((await historyGcPlan(pool)).sources).toBe(0);
+        expect((await collectHistory(pool)).processed).toBe(false);
+        await collect();
+        const has = async (entry: number) =>
+            (await pool.query("SELECT FROM pi_durable.entries WHERE session_id=$1 AND id=$2", [source, entry]))
+                .rowCount;
+        expect(await has(second)).toBe(1);
+        await mail.accept(address(source), user("Q3"));
+        const third = await respond(source, "C", ["A"]);
+        await forkSession(pool, source, third, mid, config);
+        await mail.accept(address(mid), user("Q4"));
+        const fourth = await respond(mid, "D", ["A", "C"]);
+        await forkSession(pool, mid, fourth, end, config);
+        await change(source, "delete");
+        await change(mid, "delete");
+        await collect();
+        expect(
+            (await pool.query("SELECT FROM pi_durable.sessions WHERE session_id IN ($1,$2)", [source, mid])).rowCount,
+        ).toBe(0);
+        await mail.accept(address(old), user("old"));
+        await respond(old, "X", ["A", "B"]);
+        await change(old, "delete");
+        await collect();
+        expect(await has(second)).toBe(0);
+        expect(await has(first)).toBe(1);
+        await mail.accept(address(end), user("continue"));
+        await respond(end, "E", ["A", "C", "D"]);
+        await changeHistory(pool, end, {
+            kind: "prune",
+            through: first,
+            version: await version(end),
+            requestId: randomUUID(),
+        });
+        await collect();
+        expect(await has(third)).toBe(0);
+        await mail.accept(address(end), user("after"));
+        await respond(end, "F", ["A"]);
+        await change(end, "delete");
+        await collect();
+        expect((await pool.query("SELECT FROM pi_durable.entries")).rowCount).toBe(0);
+        expect((await pool.query("SELECT FROM pma_platform.history_edits")).rowCount).toBe(0);
+        await expect(mail.accept(address(source), removedMail)).rejects.toThrow("retired");
+    });
+
+    it("never resurrects cleared mail and shrinks empty gaps without recycling Pi IDs", async () => {
+        const { create, open } = setup(false);
+        const s = randomUUID();
+        await create(s, "Q");
+        const first = await open(s);
+        first.faux.setResponses([msg("A")]);
+        await first.start();
+        const through = (await first.root.entries({}, 1, undefined, ctx)).items[0].id;
+        await first.harness.close(ctx);
+        const previous = user("remove");
+        const accepted = await mail.accept(address(s), previous);
+        const second = await open(s);
+        second.faux.setResponses([msg("B")]);
+        await second.start();
+        const removed = (await second.root.entries({}, 1, undefined, ctx)).items[0].id;
+        await second.harness.close(ctx);
+        await changeHistory(pool, s, { kind: "prune", through, requestId: randomUUID(), version: await version(s) });
+        await collect();
+        expect(
+            (await pool.query("SELECT spans::text FROM pma_platform.history_links WHERE session_id=$1", [s])).rows,
+        ).toEqual([{ spans: "{[1,)}" }]);
+        expect(await mail.status(address(s), accepted.id)).toBeUndefined();
+        expect(await mail.pendingUser(address(s), "u")).toEqual([]);
+        await expect(mail.accept(address(s), previous)).rejects.toThrow("removed");
+        expect(await turns.active(s)).toBeUndefined();
+        await mail.accept(address(s), user("another request"));
+        const last = await open(s);
+        last.faux.setResponses([msg("new")]);
+        await last.start();
+        expect((await last.root.entries({}, 1, undefined, ctx)).items[0].id).toBeGreaterThan(removed);
+        await last.harness.close(ctx);
+    });
+
+    it("cuts a cold fork across a compaction before its first Turn without touching the source", async () => {
+        const { create, open } = setup(false);
+        const id = randomUUID(),
+            fork = randomUUID();
+        const seed = await openHarness(await PostgresStorage.open(pool, id));
+        seed.faux.setResponses([msg("early answer"), msg("remove this answer"), msg("old summary")]);
+        for (const content of ["early ".repeat(120), "remove this ".repeat(120)]) {
+            await seed.root.submit({ type: "input", content }, ctx);
+            await seed.root.waitForIdle(ctx);
+        }
+        const through = (await seed.root.entries({ order: "ascending" }, 100, undefined, ctx)).items.find(
+            (e) => e.kind === "pi.assistant",
+        )!.id;
+        await seed.harness.waitForTask(await seed.root.compact("compress", ctx), ctx);
+        await seed.harness.close(ctx);
+        await create(id, "after compact");
+        const parent = await open(id);
+        parent.faux.setResponses([msg("after answer")]);
+        await parent.start();
+        const tail = (await parent.root.entries({}, 1, undefined, ctx)).items[0];
+        expect((await parent.root.context(ctx)).head?.kind).toBe("pi.compaction");
+        await parent.harness.close(ctx);
+        await forkSession(pool, id, tail.id, fork, config);
+        await changeHistory(pool, fork, {
+            kind: "prune",
+            through,
+            requestId: randomUUID(),
+            version: await version(fork),
+        });
+        expect((await pool.query("SELECT FROM pma_platform.turns WHERE session_id=$1", [fork])).rowCount).toBe(0);
+        await collect();
+        await mail.accept(address(fork), user("start"));
+        const child = await open(fork);
+        const history = await child.root.context(ctx);
+        expect(history.head).toBeUndefined();
+        expect(JSON.stringify(history.messages)).toContain("early answer");
+        expect(JSON.stringify(history.messages)).not.toMatch(/remove this|old summary|after compact/);
+        child.faux.setResponses([msg("ok")]);
+        await child.start();
+        await child.harness.close(ctx);
+        await mail.accept(address(id), user("source"));
+        const again = await open(id);
+        expect(JSON.stringify((await again.root.context(ctx)).messages)).toContain("old summary");
+        await again.harness.close(ctx);
+    });
+
+    it("aborts an edit if the prefix advances before its reserved fence", async () => {
+        const { create, open, writer, flush } = setup(true);
+        const id = randomUUID();
+        await create(id, "input");
+        const first = await open(id);
+        first.faux.setResponses([msg("A")]);
+        await first.start();
+        await first.harness.close(ctx);
+        await flush();
+        const request = await change(id, "delete");
+        const state = (await pool.query("SELECT next_seq,next_id FROM pi_durable.sessions WHERE session_id=$1", [id]))
+            .rows[0];
+        await writer.publish({
+            kind: "commit",
+            sessionId: id,
+            epoch: "1",
+            seq: Number(state.next_seq) as Seq,
+            nextId: Number(state.next_id),
+            writes: [],
+        });
+        await writer.publish((await pendingKafkaFences(pool, 1, writer.topic))[0]);
+        await flush();
+        expect((await historyChangeStatus(pool, id, request.requestId))?.state).toBe("stale");
+        expect(await historyVersion(pool, id)).toBeDefined();
+        await mail.accept(address(id), user("still here"));
+        expect((await turns.active(id))?.state).toBe("queued");
+    });
+
+    it("retires the exact creation subtree, reserves the removed name and leaves manual forks alone", async () => {
+        const { create, open } = setup(false);
+        const root = randomUUID(),
+            manual = randomUUID();
+        async function answer(id: string, responses: ReturnType<typeof msg>[]) {
+            const a = await open(id);
+            a.faux.setResponses(responses);
+            await a.start();
+            const end = (await a.root.entries({}, 1, undefined, ctx)).items[0].id;
+            await a.harness.close(ctx);
+            return end;
+        }
+        const named = async (name: string) => (await listAgents(pool, root)).find((a) => a.name === name)!.sessionId;
+        await create(root, "one");
+        const cut = await answer(root, [delegate("early"), msg("A")]);
+        await answer(await named("early"), [msg("early report")]);
+        await mail.accept(address(root), user("two"));
+        await answer(root, [delegate("later", "fresh"), msg("B")]);
+        const later = await named("later");
+        const point = await answer(later, [delegate("young"), msg("report")]);
+        const young = await named("young");
+        await forkSession(pool, later, point, manual, config);
+        const request = { kind: "prune" as const, through: cut, version: await version(root), requestId: randomUUID() };
+        await expect(changeHistory(pool, root, request)).rejects.toThrow("idle");
+        await answer(young, [msg("C")]);
+        expect(await changeHistory(pool, root, request)).toMatchObject({ sessions: 3, state: "completed" });
+        await collect();
+        expect((await listAgents(pool, root)).map((a) => a.name)).toEqual(["early"]);
+        expect(await listAgents(pool, later)).toEqual([]);
+        await expect(mail.accept(address(young), user("late"))).rejects.toThrow("retired");
+        await mail.accept(address(root), user("new request"));
+        await answer(root, [delegate("later", "fresh"), msg("done"), msg("notice")]);
+        expect(
+            (await letters(root)).some(
+                (m) => m.source === "system" && JSON.stringify(m.body).includes("already in use"),
+            ),
+        ).toBe(true);
+        if (await turns.active(root)) await answer(root, [msg("settled")]);
+        await change(root, "delete");
+        await collect();
+        await mail.accept(address(manual), user("read old fork"));
+        const h = await open(manual);
+        expect(JSON.stringify((await h.root.context(ctx)).messages)).toContain("report");
+        await h.harness.close(ctx);
+    });
+
+    it.skipIf(!process.env.PMA_TEST_KAFKA_BROKERS)(
+        "replays the history fence after a failed settlement against Kafka",
+        async () => {
+            const brokers = process.env.PMA_TEST_KAFKA_BROKERS!;
+            const topic = "pma-history-" + randomUUID();
+            const admin = new KafkaJS.Kafka({ kafkaJS: { brokers: brokers.split(",") } }).admin();
+            const abort = new AbortController();
+            const deadline = AbortSignal.timeout(35000);
+            await admin.connect();
+            await admin.createTopics({
+                topics: [
+                    {
+                        topic,
+                        numPartitions: 3,
+                        replicationFactor: 3,
+                        configEntries: [
+                            { name: "min.insync.replicas", value: "2" },
+                            { name: "retention.ms", value: "-1" },
+                            { name: "retention.bytes", value: "-1" },
+                        ],
+                    },
+                ],
+            });
+            const writer = await connectKafkaWriter(brokers, topic);
+            const errors: unknown[] = [];
+            const running = runKafkaProjector({
+                pool,
+                topic,
+                brokers,
+                signal: abort.signal,
+                onError: (e) => errors.push(e),
+            });
+            const publisher = startFencePublisher({ pool, kafka: writer, refreshMs: 150 });
+            const id = randomUUID();
+            const leases = new SessionLeases(pool, 60000, undefined, topic);
+            async function step(input: string, output: string) {
+                await mail.accept(address(id), user(input));
+                const [lease] = await leases.claimBatch(1, [], id);
+                const storage = await KafkaSessionStorage.open(pool, writer, lease, deadline);
+                let harness: Harness;
+                const delivery = createPlatformMailDelivery(mail, id, () => harness, lease);
+                const opened = await openHarness(storage, { extensions: [delivery.extension] });
+                harness = opened.harness;
+                harness.observeCommits({ advance: delivery.observe, end() {} });
+                try {
+                    opened.faux.setResponses([msg(output)]);
+                    await delivery.start(ctx, false);
+                    harness.resume();
+                    await harness.waitForIdle(ctx);
+                    await storage.waitUntilProjected(deadline);
+                    return (await opened.root.entries({}, 100, undefined, ctx)).items;
+                } finally {
+                    await harness.close(ctx);
+                }
+            }
+            try {
+                await turns.configure(address(id), config);
+                const first = (await step("first", "A"))[0];
+                await step("discarded", "B");
+                await pool.query(`
+                CREATE SEQUENCE reject_once;
+                CREATE FUNCTION reject_once() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF nextval('reject_once')=1 THEN RAISE EXCEPTION 'test interrupt settlement'; END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER reject_once BEFORE UPDATE OF finished_at ON pma_platform.history_edits
+                    FOR EACH ROW EXECUTE FUNCTION reject_once();
+            `);
+                const cut = {
+                    version: await version(id),
+                    requestId: randomUUID(),
+                    kind: "prune" as const,
+                    through: first.id,
+                };
+                expect((await changeHistory(pool, id, cut)).state).toBe("pending");
+                await expect
+                    .poll(() => historyChangeStatus(pool, id, cut.requestId), { timeout: 20000 })
+                    .toMatchObject({ state: "completed" });
+                expect(errors.length).toBeGreaterThan(0);
+                expect((await changeHistory(pool, id, cut)).state).toBe("completed");
+                const late = await writer.publish({
+                    kind: "commit",
+                    sessionId: id,
+                    epoch: "1",
+                    seq: 1 as Seq,
+                    nextId: 2,
+                    writes: [],
+                });
+                await waitForProjection(pool, topic, late, deadline);
+                const visible = JSON.stringify(await step("again", "C"));
+                expect(visible).not.toContain("discarded");
+                expect(visible).toContain('"text":"A"');
+                expect(visible).toContain('"text":"C"');
+            } finally {
+                await publisher.close();
+                abort.abort();
+                await running;
+                await writer.disconnect();
+                await admin.deleteTopics({ topics: [topic] });
+                await admin.disconnect();
+            }
+        },
+        50000,
+    );
 });

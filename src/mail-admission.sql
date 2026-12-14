@@ -16,11 +16,19 @@ BEGIN
     ON CONFLICT (session_id) DO NOTHING;
     PERFORM 1 FROM pma_platform.session_fencing WHERE session_id=target_session FOR UPDATE;
 
+    IF EXISTS (SELECT FROM pma_platform.session_fencing WHERE session_id=target_session AND retired_at IS NOT NULL)
+       OR EXISTS (SELECT FROM pma_platform.history_edits WHERE session_id=target_session AND finished_at IS NULL
+                    AND (mail_source='user' OR keep_through IS NULL)) THEN
+        RAISE EXCEPTION 'Session retired or changing history' USING ERRCODE='PMA05';
+    END IF;
     SELECT m.* INTO accepted
     FROM pma_platform.user_or_agent_messages m
     WHERE m.session_id = target_session
       AND m.source = mail_source AND m.sender_id = sender AND m.request_key = client_key;
     IF FOUND THEN
+        IF accepted.content IS NULL THEN
+            RAISE EXCEPTION 'Input removed from history' USING ERRCODE='PMA06';
+        END IF;
         IF accepted.content IS DISTINCT FROM mail_content THEN
             RAISE EXCEPTION 'Request key already used for a different input' USING ERRCODE='PMA04';
         END IF;

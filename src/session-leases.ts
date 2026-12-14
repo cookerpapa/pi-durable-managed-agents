@@ -72,7 +72,7 @@ export function claimableTurns(kafka: boolean, purpose: "poll" | "claim"): strin
         FROM (${kafka ? queuedTurns : directTurns}) t
         JOIN pma_platform.session_fencing l USING (session_id)
         ${checkStorage ? kafkaLeaseProjection : ""}
-        WHERE ${kafka ? claimableKafkaLease : claimableDirectLease}
+        WHERE l.retired_at IS NULL AND ${kafka ? claimableKafkaLease : claimableDirectLease}
           AND (l.storage_binding IS NULL OR l.storage_binding=${purpose === "poll" ? "$2" : "$3"})
     `;
 }

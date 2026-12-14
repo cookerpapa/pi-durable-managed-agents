@@ -11,6 +11,8 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
     migratePostgres,
+    historyVersion,
+    changeHistory,
     PlatformMailbox,
     PlatformTurns,
     SessionLeases,
@@ -828,6 +830,34 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         },
         10000,
     );
+
+    it("invalidates native Continue while keeping automatic wake paused across a clear", async () => {
+        const { addWorker, errors } = await lab(false);
+        const { worker, faux } = addWorker();
+        const a = target();
+        const seen: string[] = [];
+        faux.setResponses([runJob(), ({ messages }) => {
+            seen.push(JSON.stringify(messages));
+            return msg("new answer");
+        }]);
+        await start(a, "removed instruction");
+        await expect.poll(() => worker.reclaimableSlots).toBe(1);
+        const stopped = (await turns.active(a.sessionId))!;
+        await turns.requestStop(a.sessionId, stopped.id);
+        await expect.poll(() => turns.continuationOffer(a.sessionId)).toMatchObject({ action: "continue" });
+        await changeHistory(pool, a.sessionId, {
+            kind: "clear", requestId: randomUUID(), version: (await historyVersion(pool, a.sessionId))!,
+        });
+        expect(await turns.continuationOffer(a.sessionId)).toBeUndefined();
+        expect(await turns.continueAfterStop(a.sessionId, stopped.id)).toBe("nothing_to_continue");
+        await mail.accept(a, { ...user("new assignment"), source: "schedule" });
+        expect(await turns.active(a.sessionId)).toBeUndefined();
+        expect(await turns.resumeMail(a.sessionId)).toBe(true);
+        await expect.poll(() => turns.active(a.sessionId)).toBeUndefined();
+        expect(seen).toEqual([expect.stringContaining("new assignment")]);
+        expect(seen[0]).not.toContain("removed instruction");
+        expect(errors).toEqual([]);
+    });
 
     it.each([false, true])("does not continue an older interrupted run after stopping unclaimed mail (Kafka %s)", async kafka => {
         const { addWorker, errors } = await lab(kafka);

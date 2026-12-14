@@ -7,7 +7,7 @@ import type { TurnConfiguration } from "./turn-record.ts";
 export type AgentMetadata = {
     next_id: string;
     next_seq: string;
-    fork_entry_id: string | null;
+    has_ranges: boolean;
     storage_binding: string | null;
     seed: AgentState | null;
     child: boolean;
@@ -16,68 +16,100 @@ export function initialAgent({ seed, child }: AgentMetadata) {
     return seed && child ? { ...seed, instructions: agentInstructions(seed.instructions) } : seed;
 }
 export const agentMetadata = `
-    SELECT s.next_id,s.next_seq,f.storage_binding,h.through_entry_id AS fork_entry_id,
-      CASE WHEN (a.child_session_id IS NOT NULL OR h.session_id IS NOT NULL) AND s.next_seq=1 THEN
+    SELECT s.next_id,s.next_seq,f.storage_binding,coalesce(h.spans<>'{[1,)}',false) AS has_ranges,
+      CASE WHEN (a.child_session_id IS NOT NULL OR h.spans<>'{[1,)}') AND s.next_seq=1 THEN
         (SELECT desired_agent FROM pma_platform.session_settings WHERE session_id=s.session_id)
       END AS seed, a.child_session_id IS NOT NULL AS child
     FROM pi_durable.sessions s
     JOIN pma_platform.session_fencing f ON f.session_id=s.session_id
     LEFT JOIN pma_platform.agent_links a ON a.child_session_id=s.session_id
-    LEFT JOIN pma_platform.history_links h ON h.session_id=s.session_id
-    WHERE s.session_id=$1`;
+    LEFT JOIN pma_platform.history_links h ON h.session_id=s.session_id AND h.source_session_id=s.session_id
+    WHERE s.session_id=$1 AND f.retired_at IS NULL`;
 
 export type Segment = { source: string; lo: number; hi: number };
 
 export async function branchSegments(db: SessionQueries): Promise<Segment[]> {
-    const rows = await db.all<{ source: string; cut: string }>(`
-        WITH RECURSIVE origin AS (
-            SELECT source_session_id AS source, through_entry_id AS cut
-            FROM pma_platform.history_links WHERE session_id=$1
-            UNION ALL
-            SELECT a.source_session_id, a.through_entry_id
-            FROM origin o JOIN pma_platform.history_links a ON a.session_id=o.source
-            WHERE a.through_entry_id<o.cut
-        )
-        SELECT source,cut FROM origin ORDER BY cut DESC
+    const rows = await db.all<{ source: string; lo: string; hi: string | null }>(`
+        SELECT source_session_id AS source,lower(part) AS lo,upper(part)-1 AS hi
+        FROM pma_platform.history_links,unnest(spans) part
+        WHERE session_id=$1 ORDER BY lo DESC
     `);
-    return rows.map(({ source, cut }, i) => ({ source, hi: Number(cut), lo: Number(rows[i + 1]?.cut ?? 0) + 1 }));
+    return rows.map(({ source, lo, hi }) => ({
+        source,
+        lo: Number(lo),
+        hi: hi === null ? Number.MAX_SAFE_INTEGER : Number(hi),
+    }));
+}
+
+export async function visibleAnswer(db: SessionQueries, through: number) {
+    const entry = await db.get<{ source: string; record: string }>(
+        `
+        SELECT e.session_id AS source,e.record FROM pma_platform.history_links h
+        JOIN pi_durable.entries e ON e.session_id=h.source_session_id AND e.conversation_id=1 AND e.id=$2
+        WHERE h.session_id=$1 AND h.spans @> $2::bigint FOR SHARE OF e`,
+        through,
+    );
+    const answer = entry && (JSON.parse(entry.record) as EntryRecord).model?.[0];
+    if (
+        !entry ||
+        !answer ||
+        answer.role !== "assistant" ||
+        answer.stopReason === "toolUse" ||
+        answer.content.some((p) => p.type === "toolCall")
+    )
+        throw new Error("Select a visible assistant answer");
+    return entry.source;
 }
 
 /** Trusted caller authorizes the source and supplies the new family's own settings. */
-export async function forkSession(pool: Pool, source: string, through: EntryId, sessionId: string, config: TurnConfiguration) {
-    if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(through + 1)) throw new Error("Invalid fork point");
+export async function forkSession(
+    pool: Pool,
+    source: string,
+    through: EntryId,
+    sessionId: string,
+    config: TurnConfiguration,
+) {
+    if (!Number.isSafeInteger(through) || through < 1 || !Number.isSafeInteger(through + 1))
+        throw new Error("Invalid fork point");
     if (!config.model?.provider?.trim() || !config.model.modelId?.trim()) throw new Error("A model choice is required");
-    return inTransaction(pool, "write", async client => {
+    return inTransaction(pool, "write", async (client) => {
         const db = new SessionQueries(client, source);
         const parent = await db.get(`SELECT f.session_id FROM pma_platform.session_fencing f
             JOIN pma_platform.session_settings USING (session_id)
-            WHERE f.session_id=$1 AND NOT f.epoch_reserved FOR UPDATE OF f`);
+            WHERE f.session_id=$1 AND f.retired_at IS NULL AND NOT f.epoch_reserved FOR UPDATE OF f`);
         if (!parent) throw new Error("Unknown or recovering source Session");
-        const inherited = (await branchSegments(db)).find(s => s.lo <= through && through <= s.hi);
-        const origin = inherited?.source ?? source;
-        const [entry] = (await client.query<{ record: string }>(`SELECT record FROM pi_durable.entries
-            WHERE session_id=$1 AND conversation_id=1 AND id=$2 FOR SHARE`, [origin, through])).rows;
-        const answer = entry && (JSON.parse(entry.record) as EntryRecord).model?.[0];
-        if (answer?.role !== "assistant" || answer.stopReason === "toolUse" || answer.content.some(part => part.type === "toolCall"))
-            throw new Error("Select a visible assistant answer");
-        const created = await client.query(`INSERT INTO pma_platform.session_fencing(session_id)
-            VALUES ($1) ON CONFLICT DO NOTHING`, [sessionId]);
+        if (await db.get("SELECT 1 WHERE pma_platform.edit_pending($1)")) throw new Error("History change pending");
+        const origin = await visibleAnswer(db, through);
+        const created = await client.query(
+            `INSERT INTO pma_platform.session_fencing(session_id)
+            VALUES ($1) ON CONFLICT DO NOTHING`,
+            [sessionId],
+        );
         if (!created.rowCount) {
-            const existing = await client.query(`SELECT FROM pma_platform.history_links h
-                WHERE h.session_id=$1 AND source_session_id=$2 AND through_entry_id=$3
+            const existing = await client.query(
+                `SELECT FROM pma_platform.history_links h
+                WHERE h.session_id=$1 AND source_session_id=$2 AND upper(spans)-1=$3
+                AND NOT EXISTS (SELECT FROM pma_platform.history_links
+                    WHERE session_id=$1 AND source_session_id<>$1 AND upper(spans)-1>$3)
                 AND NOT EXISTS (SELECT FROM pma_platform.agent_links WHERE child_session_id=h.session_id)`,
-                [sessionId, origin, through]);
+                [sessionId, origin, through],
+            );
             if (!existing.rowCount) throw new Error("Fork target already exists");
             return sessionId;
         }
         if (await db.get("SELECT id FROM pma_platform.turns WHERE session_id=$1 AND state<>'completed'"))
             throw new Error("Fork requires an idle source Session");
         const { model, thinkingLevel, instructions, workspace } = config;
-        await client.query("INSERT INTO pi_durable.sessions(session_id,next_id) VALUES ($1,$2)", [sessionId, through + 1]);
-        await client.query(`INSERT INTO pma_platform.session_settings(session_id,desired_agent,desired_workspace)
-            VALUES($1,$2,$3)`, [sessionId, { model, thinkingLevel, instructions }, workspace ?? null]);
-        await client.query(`INSERT INTO pma_platform.history_links(session_id,source_session_id,through_entry_id)
-            VALUES ($1,$2,$3)`, [sessionId, origin, through]);
+        await client.query("INSERT INTO pi_durable.sessions(session_id,next_id) VALUES ($1,$2)", [
+            sessionId,
+            through + 1,
+        ]);
+        await client.query("SELECT pma_platform.inherit_history($1,$2,$3)", [source, sessionId, through]);
+        await client.query(
+            `INSERT INTO pma_platform.session_settings(session_id,desired_agent,desired_workspace)
+            VALUES($1,$2,$3)`,
+            [sessionId, { model, thinkingLevel, instructions }, workspace ?? null],
+        );
         return sessionId;
     });
 }
