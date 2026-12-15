@@ -23,7 +23,12 @@ export function exampleMcp(token: string, perform: (name: string) => Promise<str
                             description: "Create a GitLab issue",
                             inputSchema: {
                                 type: "object",
-                                properties: { title: { type: "string" } },
+                                properties: {
+                                    title: { type: "string" },
+                                    project: {
+                                        anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+                                    },
+                                },
                                 required: ["title"],
                             },
                         },
@@ -31,6 +36,10 @@ export function exampleMcp(token: string, perform: (name: string) => Promise<str
                             name: "list_projects",
                             description: "List projects",
                             inputSchema: { type: "object", properties: {} },
+                        },
+                        {
+                            name: "recursive",
+                            inputSchema: { type: "object", properties: { item: { anyOf: [{ $ref: "#" }] } } },
                         },
                     ],
                 });

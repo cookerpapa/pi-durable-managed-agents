@@ -25,6 +25,17 @@ describe("Remote MCP tools", () => {
         await expect(publicMcpFetch()("https://localhost")).rejects.toThrow();
     });
 
+    it("keeps alternative argument types and rejects unsafe nested schemas", async () => {
+        const remote = exampleMcp(token, async () => "ok");
+        const tools = await remote.list(target);
+        expect(tools.some(item => item.name === "recursive")).toBe(false);
+        expect(tools[0].parameters).toMatchObject({
+            properties: {
+                project: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }] },
+            },
+        });
+    });
+
     it("limits the catalog to safe input shapes and filters credentials from the result", async () => {
         const remote = exampleMcp(token, async () => endpoint + " " + token + " done");
         expect((await remote.list(target)).map((t) => t.name)).toEqual(["create_issue", "list_projects"]);

@@ -100,8 +100,12 @@ function parameters(input: unknown, depth = 0): Record<string, unknown> {
         throw Error("Unsupported schema");
     const schema = input as Record<string, unknown>;
     const out: Record<string, unknown> = {};
-    if (["$ref", "oneOf", "anyOf", "allOf", "not"].some((k) => k in schema))
-        throw Error("Unsupported schema");
+    if (["$ref", "oneOf", "allOf", "not"].some((k) => k in schema)) throw Error("Unsupported schema");
+    if (schema.anyOf !== undefined) {
+        if (!depth || !Array.isArray(schema.anyOf) || !schema.anyOf.length || schema.anyOf.length > 8)
+            throw Error("Unsupported alternatives");
+        out.anyOf = schema.anyOf.map((option) => parameters(option, depth + 1));
+    }
     if (schema.type !== undefined) {
         if (
             !["object", "array", "number", "integer", "string", "boolean", "null"].includes(
