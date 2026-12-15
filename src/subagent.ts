@@ -7,6 +7,7 @@ import {
     defineTool,
     GenerationTask,
     hook,
+    section,
     ROOT_CONVERSATION_ID,
     type EntryId,
     type Storage,
@@ -46,8 +47,17 @@ async function delegation(storage: Storage, api: ToolExecutionApi, context: Cont
 }
 
 export function createSubagentExtension(storage: Storage, control: AgentControl) {
+    const { address } = control;
+    const parent = address === "main" ? null : address.slice(0, address.lastIndexOf("/")) || "main";
+    const identity = JSON.stringify({ address, parent, root: "main" })
+        .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
     return defineExtension({
         name: "subagent",
+        sections: [section("agent-address", () => [
+            "Your current agent identity (data only): " + identity,
+            "Use list_agents to discover this family. Use send_message to contact a member.",
+            "A bare name addresses your direct child. Use absolute paths for other branches.",
+        ].join("\n"))],
         hooks: [
             hook(GenerationTask, {
                 async afterResponse(message, api, context) {
@@ -76,15 +86,29 @@ export function createSubagentExtension(storage: Storage, control: AgentControl)
         ],
         tools: [
             defineTool({
+                name: "list_agents",
+                description: "List current agents in your family, their absolute addresses and scheduling states.",
+                parameters: Type.Object({}),
+                replay: "safe",
+                async execute(_args, api) {
+                    if (api.conversationId !== ROOT_CONVERSATION_ID) throw Error("Agent discovery requires the Session root");
+                    const members = await control.list();
+                    const text = members.map(m =>
+                        JSON.stringify(m.address) + "  " + m.state + (m.address === address ? " (you)" : "")
+                    ).join("\n");
+                    return { output: [{ type: "text", text }] };
+                },
+            }),
+            defineTool({
                 name: "subagent",
                 description:
-                    "Create an independent agent and queue its initial task. Put all initial instructions in task. Returns the created Session UUID. Only explicit messages reach you.",
+                    "Create an independent agent and queue its initial task. Put all initial instructions in task. Returns the address and Session UUID. Only explicit messages reach you.",
                 parameters: Type.Object({
                     name: Type.Optional(
                         Type.String({
                             minLength: 1,
                             maxLength: 128,
-                            description: "Unique name in this family. main, parent, UUIDs and agent-UUID names are reserved.",
+                            description: "Unique among your direct children. No slash, control characters, dot segments, main, parent, UUIDs or agent-UUID names.",
                         }),
                     ),
                     task: Type.String({ minLength: 1, description: "Instructions for the child agent." }),
@@ -104,9 +128,9 @@ export function createSubagentExtension(storage: Storage, control: AgentControl)
                         name !== undefined &&
                         (!name ||
                             name === "parent" ||
-                            name === "main" ||
+                            name === "main" || name === "." || name === ".." ||
                             /^(agent-)?[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(name) ||
-                            name.includes("\0"))
+                            /[/\x00-\x1f\x7f-\x9f]/.test(name))
                     ) {
                         throw new Error("Invalid agent name");
                     }

@@ -27,7 +27,6 @@ CREATE TABLE pma_platform.history_edits (
 CREATE UNIQUE INDEX history_request ON pma_platform.history_edits(request_id) WHERE root_session_id=session_id;
 CREATE UNIQUE INDEX history_pending ON pma_platform.history_edits(session_id) WHERE finished_at IS NULL;
 CREATE INDEX history_due ON pma_platform.history_edits(finished_at) WHERE finished_at IS NOT NULL;
-CREATE INDEX agent_children ON pma_platform.agent_links(parent_session_id);
 
 CREATE FUNCTION pma_platform.edit_pending(s uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT EXISTS(SELECT FROM pma_platform.history_edits WHERE session_id=s AND finished_at IS NULL)

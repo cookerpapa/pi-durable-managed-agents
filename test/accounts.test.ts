@@ -789,6 +789,31 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
                 fork,
                 defaults.agent,
             );
+            const loadFamily = (id: string, cookie = a.cookie) =>
+                call(prefix + "sessions/" + id + "/family", cookie);
+            expect((await loadFamily(child.sessionId, b.cookie)).status).toBe(404);
+            expect((await loadFamily(randomUUID())).status).toBe(404);
+            const branch = await (await loadFamily(child.sessionId)).json();
+            expect(branch).toHaveLength(2);
+            expect(branch[0]).toMatchObject({ sessionId: source.sessionId, rootSessionId: source.sessionId });
+            expect(branch[1]).toMatchObject({
+                sessionId: child.sessionId,
+                rootSessionId: source.sessionId,
+                agentName: "helper",
+            });
+            expect(await (await loadFamily(source.sessionId)).json()).toEqual(branch);
+            expect(await (await loadFamily(fork)).json()).toMatchObject([
+                { sessionId: fork, rootSessionId: fork },
+            ]);
+            const transcript = async (id: string) =>
+                (await (await call(prefix + "sessions/" + id + "/messages", a.cookie)).json()).entries;
+            const creation = async (id: string) =>
+                (await transcript(id)).find((e: { type: string }) => e.type === "toolResult");
+            expect(await creation(source.sessionId)).toMatchObject({ agentSessionId: child.sessionId });
+            expect(await creation(fork)).not.toHaveProperty("agentSessionId");
+            expect(
+                (await transcript(child.sessionId)).find((e: { source: string }) => e.source === "agent"),
+            ).toMatchObject({ senderSessionId: source.sessionId, senderName: "main" });
             const rows = await (await call(prefix + "sessions", a.cookie)).json();
             expect(rows.map((s: { workspaceId: string }) => s.workspaceId)).toEqual(Array(3).fill(own.workspaceId));
             await expect(

@@ -5,7 +5,6 @@ CREATE TABLE IF NOT EXISTS pma_platform.agent_links (
     creation_task_id bigint NOT NULL,
     name text NOT NULL,
     UNIQUE (parent_session_id,creation_task_id),
-    UNIQUE (root_session_id,name),
     CHECK (child_session_id <> parent_session_id AND child_session_id <> root_session_id)
 );
 

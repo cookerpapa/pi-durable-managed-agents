@@ -4,6 +4,10 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
     ArrowDown,
+    ArrowUpRight,
+    Bot,
+    Send,
+    Network,
     Check,
     CheckCheck,
     ChevronRight,
@@ -14,6 +18,7 @@ import {
     SquareTerminal,
     Wrench,
 } from "lucide-react";
+import { agentLink, type Navigation } from "./agents.ts";
 import { navigators, timeline, type Feed, type Row } from "./model.ts";
 import type { useFeed } from "./feed.ts";
 
@@ -72,25 +77,53 @@ function CopyText({ text }: { text: string }) {
 }
 
 type ToolPart = Extract<Extract<Row, { type: "assistant" }>["parts"][number], { type: "toolCall" }>;
-function Tool({ call, running }: { call: ToolPart; running: boolean }) {
+function Tool({ call, running, nav }: { call: ToolPart; running: boolean; nav: Navigation }) {
     const [show, setShow] = useState(false);
     const { result, name } = call;
     const args = call.arguments as Record<string, unknown> | null;
-    const hint = args?.command ?? args?.path ?? args?.name ?? args?.target ?? args?.task;
-    const Icon =
-        name === "bash" ? SquareTerminal : ["read", "write", "edit"].includes(name) ? FileText : Wrench;
+    const created = name === "subagent";
+    const mail = name === "send_message";
+    const destination = agentLink(nav, result?.agentSessionId, created);
+    const verb = created ? "创建 Agent" : mail ? "发送消息" : name === "list_agents" ? "查看 Agent 列表" : name;
+    const hint =
+        destination?.address ?? args?.command ?? args?.path ?? args?.name ?? args?.target ?? args?.task;
+    const Icon = created
+        ? Bot
+        : mail
+          ? Send
+          : name === "list_agents"
+            ? Network
+            : name === "bash"
+              ? SquareTerminal
+              : ["read", "write", "edit"].includes(name)
+                ? FileText
+                : Wrench;
+    const success = created ? "已创建" : mail ? "已送达" : "已完成";
     return (
         <div className="work">
-            <button aria-expanded={show} onClick={() => setShow(!show)}>
-                <Icon />
-                <span className="summaryText">
-                    {name} {typeof hint === "string" && hint}
-                </span>
-                <span className={"duration " + (result ? (result.failed ? "error" : "ok") : "")}>
-                    {result ? (result.failed ? "失败" : "已完成") : running ? "等待结果" : "未收到结果"}
-                </span>
-                <ChevronRight className="go" />
-            </button>
+            <div className="tool-heading">
+                <button aria-expanded={show} onClick={() => setShow(!show)}>
+                    <Icon />
+                    <span className="summaryText">
+                        {verb} {typeof hint === "string" && hint}
+                    </span>
+                    <span className={"duration " + (result ? (result.failed ? "error" : "ok") : "")}>
+                        {result ? (result.failed ? "失败" : success) : running ? "等待结果" : "未收到结果"}
+                    </span>
+                    <ChevronRight className="go" />
+                </button>
+                {destination && (
+                    <button
+                        className="jump-agent"
+                        aria-label={"查看会话 " + destination.address}
+                        title={"查看会话 " + destination.address}
+                        onClick={destination.open}
+                    >
+                        <span>查看会话</span>
+                        <ArrowUpRight />
+                    </button>
+                )}
+            </div>
             {show && (
                 <div className="output">
                     <span>调用参数</span>
@@ -117,7 +150,19 @@ function Receipt({ read }: { read: boolean }) {
 }
 
 type Edit = (action: "fork" | "prune", position: number) => void;
-function EntryRow({ item, read, running, edit }: { item: Row; read: boolean; running: boolean; edit?: Edit }) {
+function EntryRow({
+    item,
+    read,
+    running,
+    edit,
+    nav,
+}: {
+    item: Row;
+    read: boolean;
+    running: boolean;
+    edit?: Edit;
+    nav: Navigation;
+}) {
     if (item.type === "input") {
         if (item.source === "user")
             return (
@@ -126,11 +171,19 @@ function EntryRow({ item, read, running, edit }: { item: Row; read: boolean; run
                     <Receipt read={read} />
                 </>
             );
+        const sender = agentLink(nav, item.senderSessionId);
+        const label =
+            item.senderName || { agent: "其他 Agent", schedule: "定时任务", system: "系统通知" }[item.source];
         return (
             <div className="mail-note">
                 <strong>
-                    {item.senderName ||
-                        { agent: "其他 Agent", schedule: "定时任务", system: "系统通知" }[item.source]}
+                    {sender ? (
+                        <button onClick={sender.open} title={"查看发信人 " + sender.address}>
+                            {label} <ArrowUpRight />
+                        </button>
+                    ) : (
+                        label
+                    )}
                 </strong>
                 {item.text}
             </div>
@@ -158,7 +211,7 @@ function EntryRow({ item, read, running, edit }: { item: Row; read: boolean; run
                 p.type === "text" ? (
                     <Body key={i} text={p.text} />
                 ) : (
-                    <Tool key={i} call={p} running={running} />
+                    <Tool key={i} call={p} running={running} nav={nav} />
                 ),
             )}
             {item.outcome === "interrupted" && <div className="muted">已中断</div>}
@@ -185,7 +238,17 @@ function EntryRow({ item, read, running, edit }: { item: Row; read: boolean; run
 }
 
 const initialIndex = 1_000_000;
-export function Thread({ live, feed, edit }: { live: ReturnType<typeof useFeed>; feed: Feed; edit?: Edit }) {
+export function Thread({
+    live,
+    feed,
+    edit,
+    nav,
+}: {
+    live: ReturnType<typeof useFeed>;
+    feed: Feed;
+    edit?: Edit;
+    nav: Navigation;
+}) {
     const { earlier, loading, olderError, status } = live;
     const { entries, preview, gap, draft, before } = feed;
     const result = useMemo(() => timeline({ entries, preview, gap }), [entries, preview, gap]);
@@ -266,6 +329,7 @@ export function Thread({ live, feed, edit }: { live: ReturnType<typeof useFeed>;
                                 </>
                             ) : (
                                 <EntryRow
+                                    nav={nav}
                                     item={item}
                                     running={status?.state !== "idle"}
                                     read={

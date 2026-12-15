@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
     ArrowDown,
+    ArrowUpLeft,
     ArrowUp,
     ChevronDown,
     CornerRightUp,
@@ -15,6 +16,7 @@ import {
     Square,
     X,
 } from "lucide-react";
+import type { SessionTree } from "./agents.ts";
 import { missingDirectory } from "./model.ts";
 import type { AgentSelection, AgentSettings, ModelChoice, Mail, Mode, Session, Workspace } from "./model.ts";
 import { api, explain, Refusal, useFeed } from "./feed.ts";
@@ -36,6 +38,8 @@ type Props = {
     title: string;
     filesEnabled: boolean;
     sessions: Session[];
+    tree: SessionTree;
+    family: (members: Session[]) => void;
     models: ModelChoice[];
     workspaces: Workspace[];
     drafts: Map<string, Draft>;
@@ -493,6 +497,8 @@ export function Chat({
     workspaces,
     filesEnabled,
     sessions,
+    tree,
+    family,
     drafts,
     reload,
     open,
@@ -501,7 +507,8 @@ export function Chat({
 }: Props) {
     const id = session?.sessionId ?? "";
     const path = id ? base + "sessions/" + id : null;
-    const live = useFeed(path, unavailable);
+    const live = useFeed(path, unavailable, family);
+    const parent = session?.parentSessionId && tree.nodes.get(session.parentSessionId);
     const { status, feed, offline } = live;
     const [draft, setDraft] = useState<Draft>(() => drafts.get(id) ?? { text: "", mode: "steer" });
     const [error, fail] = useState("");
@@ -695,7 +702,13 @@ export function Chat({
                 <button id="open" className="icon" title="打开侧栏" onClick={sidebar}>
                     <PanelLeftOpen />
                 </button>
-                <h1>{title}</h1>
+                {parent && (
+                    <button className="icon return-parent" title={"返回上级 · " + (parent.title || "main")}
+                        aria-label="返回上级会话" onClick={() => open(parent.sessionId)}>
+                        <ArrowUpLeft />
+                    </button>
+                )}
+                <h1 title={title}>{parent ? tree.addresses.get(id) : title}</h1>
                 <span className="divider" />
                 <button
                     className="location"
@@ -728,7 +741,8 @@ export function Chat({
                     <h1>今天想做什么？</h1>
                 </div>
             ) : feed ? (
-                <Thread live={live} feed={feed} edit={active || frozen ? undefined : history} />
+                <Thread live={live} feed={feed} nav={{ current: session!, tree, open }}
+                    edit={active || frozen ? undefined : history} />
             ) : (
                 <div className="empty muted">{offline ? "连接已断开，正在重试…" : "正在加载会话…"}</div>
             )}

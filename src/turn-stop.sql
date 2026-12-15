@@ -31,7 +31,7 @@ DECLARE
     s uuid := NEW.session_id;
 BEGIN
     IF TG_TABLE_NAME='turns' THEN
-        PERFORM pg_notify('pma_session_changed',s::text);
+        PERFORM pma_platform.notify_member(s);
         IF NEW.state <> 'sleeping' THEN RETURN NULL; END IF;
     END IF;
     IF NOT EXISTS (SELECT FROM pma_platform.turns WHERE session_id=s AND state='sleeping') THEN RETURN NULL; END IF;

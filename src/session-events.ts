@@ -80,6 +80,8 @@ export class SessionEvents {
     private readonly pool: Pool;
     private readonly live: LiveSessions;
     private readonly viewers = new Map<string, Set<Viewer>>();
+    private readonly families = new Map<string, Set<Viewer>>();
+    private readonly pendingFamilies = new Set<string>();
     private readonly dirty = new Set<string>();
     private listener?: { client: Client; ready: Promise<unknown> };
     private refreshing = false;
@@ -118,7 +120,11 @@ export class SessionEvents {
         client.once("end", lost);
         client.on("notification", ({ channel, payload }) => {
             if (!payload || this.listener?.client !== client) return;
-            if (channel === "pma_session_changed") this.changed(payload);
+            if (channel === "pma_session_changed") {
+                const [id, root] = payload.split(":");
+                this.changed(id);
+                if (root && this.families.has(root)) this.familyChanged(root);
+            }
             if (channel === "pma_stream_revoked") this.disconnect(payload);
             if (channel !== "pma_mail_read") return;
             let receipt: Read;
@@ -161,7 +167,13 @@ export class SessionEvents {
         const group = this.viewers.get(sessionId) ?? new Set<Viewer>();
         this.viewers.set(sessionId, group);
         group.add(viewer);
+        let family: string | undefined;
         const remove = () => {
+            if (family) {
+                const subscribers = this.families.get(family);
+                subscribers?.delete(viewer);
+                if (!subscribers?.size) this.families.delete(family);
+            }
             group.delete(viewer);
             if (!group.size && this.viewers.get(sessionId) === group) this.viewers.delete(sessionId);
         };
@@ -170,12 +182,13 @@ export class SessionEvents {
             // LISTEN and register first. A receipt racing the snapshot can arrive by both paths.
             const {
                 rows: [snapshot],
-            } = await this.pool.query<State & { reads: Read[] | null }>(
+            } = await this.pool.query<State & { reads: Read[] | null; root: string }>(
                 `
                 WITH allowed AS (${stateQuery}
                   AND s.tenant_id=$2 AND s.assigned_user_id=$3 AND EXISTS (
                     SELECT FROM pma_auth.session l WHERE l.id=$4 AND l."userId"=$3 AND l."expiresAt">clock_timestamp()))
-                SELECT allowed.*, (
+                SELECT allowed.*, coalesce((SELECT root_session_id FROM pma_platform.agent_links
+                    WHERE child_session_id=allowed."sessionId"),allowed."sessionId") AS root, (
                     SELECT json_agg(json_build_object('sessionId',m.session_id,'messageId',m.id,
                                'entryId',pma_platform.mail_entry_id(r.record)))
                     FROM pma_platform.user_or_agent_messages m JOIN pi_durable.submissions r
@@ -189,7 +202,13 @@ export class SessionEvents {
             );
             if (res.writableEnded || res.destroyed) return;
             if (!snapshot) throw new ControlError(404);
-            const { reads, ...current } = snapshot;
+            const { reads, root, ...current } = snapshot;
+            if (transcript) {
+                family = root;
+                const subscribers = this.families.get(root) ?? new Set<Viewer>();
+                subscribers.add(viewer);
+                this.families.set(root, subscribers);
+            }
             for (const receipt of reads ?? [])
                 if (receipt.entryId != null) initial.set(receipt.messageId, receipt);
             res.writeHead(200, {
@@ -218,6 +237,16 @@ export class SessionEvents {
             remove();
             throw error;
         }
+    }
+
+    private familyChanged(root: string) {
+        if (!this.pendingFamilies.size) setImmediate(() => {
+            for (const id of this.pendingFamilies)
+                for (const viewer of this.families.get(id) ?? [])
+                    write(viewer, "event: family.changed\ndata: {}\n\n");
+            this.pendingFamilies.clear();
+        });
+        this.pendingFamilies.add(root);
     }
 
     private changed(sessionId: string) {

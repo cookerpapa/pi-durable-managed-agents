@@ -19,9 +19,9 @@ export async function originalCall(storage: Storage, api: ToolExecutionApi, cont
 export function createSendMessageTool(storage: Storage, control: AgentControl) {
     return defineTool({
         name: "send_message",
-        description: "Deliver mail within this agent family. Success confirms delivery to the mailbox. Use a new agent's returned Session UUID in a later call.",
+        description: "Deliver mail within this agent family. Success confirms delivery to the mailbox. Use list_agents for addresses. Wait for creation before sending.",
         parameters: Type.Object({
-            target: Type.String({ minLength: 1, maxLength: 128, description: "Agent Session UUID, name, main or parent." }),
+            target: Type.String({ minLength: 1, description: "main, parent, a direct child name, absolute /path/to/agent or family Session UUID." }),
             mode: Type.Union([Type.Literal("steer"), Type.Literal("followUp")]),
             message: Type.String({ minLength: 1 }),
         }),
@@ -31,8 +31,12 @@ export function createSendMessageTool(storage: Storage, control: AgentControl) {
             const target = args.target.trim();
             if (!target || !args.message.trim() || target.includes("\0")) throw new Error("A message needs a target and text");
             const { response } = await originalCall(storage, api, context);
-            if (response.content.some(part => part.type === "toolCall" && part.name === "subagent" &&
-                typeof part.arguments.name === "string" && part.arguments.name.trim() === target)) {
+            const prefix = control.address === "main" ? "/" : control.address + "/";
+            if (response.content.some(part => {
+                if (part.type !== "toolCall" || part.name !== "subagent" || typeof part.arguments.name !== "string") return false;
+                const name = part.arguments.name.trim();
+                return target === name || target === prefix + name;
+            })) {
                 throw Error("A same-name agent is being created in this response. Send later using its returned Session UUID.");
             }
             return executeAgentTool(control, api, context, {

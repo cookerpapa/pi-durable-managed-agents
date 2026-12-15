@@ -18,10 +18,11 @@ export type TranscriptEntry = { position: number } & (
           source: "user" | "schedule" | "agent" | "system";
           messageId?: string;
           senderName?: string;
+          senderSessionId?: string;
           text: string;
       }
     | { type: "assistant"; parts: Part[]; outcome: "complete" | "interrupted" | "error" | "tools" }
-    | { type: "toolResult"; callId: string; name: string; text: string; failed: boolean; unavailableDirectory?: WorkspaceChoice }
+    | { type: "toolResult"; callId: string; name: string; text: string; failed: boolean; agentSessionId?: string; unavailableDirectory?: WorkspaceChoice }
     | { type: "compaction" | "reset" }
 );
 
@@ -30,7 +31,14 @@ export function visibleText(content: Message["content"]): string {
     return content.map((part) => (part.type === "text" ? part.text : part.type === "image" ? "[image]" : "")).join("");
 }
 
-export function displayEntry(entry: EntryRecord): TranscriptEntry | undefined {
+function agentDestination(name: string, details: unknown) {
+    if (!details || typeof details !== "object") return;
+    const id = name === "subagent" && "sessionId" in details ? details.sessionId
+        : name === "send_message" && "recipientId" in details ? details.recipientId : undefined;
+    return typeof id === "string" ? id : undefined;
+}
+
+export function displayEntry(entry: EntryRecord, local = true): TranscriptEntry | undefined {
     const position = entry.id,
         m = entry.model?.[0];
     if (entry.kind === "pi.compaction") return { position, type: "compaction" };
@@ -39,7 +47,8 @@ export function displayEntry(entry: EntryRecord): TranscriptEntry | undefined {
         const { source, messageId } = entry.data;
         const named = entry.data.source === "agent" ? entry.data.senderName : undefined;
         const body = named && Array.isArray(m.content) ? m.content.slice(1) : m.content;
-        return { position, type: "input", messageId, source, senderName: named, text: visibleText(body) };
+        return { position, type: "input", messageId, source, senderName: named, text: visibleText(body),
+            ...(local && named && { senderSessionId: entry.data.senderId }) };
     }
     if (entry.kind === "pi.user" && m?.role === "user")
         return { position, type: "input", source: "user", text: visibleText(m.content) };
@@ -68,6 +77,7 @@ export function displayEntry(entry: EntryRecord): TranscriptEntry | undefined {
             name: m.toolName,
             text: visibleText(m.content),
             failed: m.isError,
+            ...(local && !m.isError && { agentSessionId: agentDestination(m.toolName, m.details) }),
             ...(m.isError && { unavailableDirectory: unavailableDirectory(entry) }),
         };
 }
@@ -112,7 +122,7 @@ export async function transcriptPage(pool: Pool, actor: Reader, sessionId: strin
         let lastAnswer = 0;
         const entries: TranscriptEntry[] = [];
         for (const row of rows.reverse()) {
-            const item = displayEntry(JSON.parse(row.record));
+            const item = displayEntry(JSON.parse(row.record), row.local_seq != null);
             if (!item) continue;
             if (item.type === "assistant" && row.local_seq) lastAnswer = Number(row.local_seq);
             entries.push(item);

@@ -234,7 +234,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
                 "SELECT next_seq FROM pi_durable.sessions WHERE session_id=$1", [lease.sessionId],
             );
             const next = {
-                ...lease, leaseId: randomUUID(), projectedNextSeq: metadata.next_seq,
+                ...lease, leaseId: randomUUID(), agentPath: "main", projectedNextSeq: metadata.next_seq,
                 turn: { id: randomUUID(), sessionId: lease.sessionId, state: "running" as const,
                     model: { provider: "pma-test", modelId: "faux-1" }, workspace: null },
             };

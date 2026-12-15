@@ -21,6 +21,8 @@ export { context };
 // The standalone native tests have no platform lease. Echo the identities across SDK restarts.
 export const echoAgentOperation: AgentControl = {
     epoch: "1",
+    address: "main",
+    async list() { return [{ address: "main", state: "running" }]; },
     async submit(_task, op) {
         return { text: "ok", isError: false, details: { id: op.id, messageId: op.messageId, child: op.childId ?? null } };
     },

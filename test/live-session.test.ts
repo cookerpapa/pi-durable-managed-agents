@@ -137,6 +137,25 @@ describe.skipIf(!base)("live transcript", () => {
         await admin.end();
     });
 
+    it("coalesces family hints, isolates other roots and keeps ordinary state streams unchanged", async () => {
+        const a = (await (await call(path, post("one"))).json()).sessionId;
+        const b = (await (await call(path, post("two"))).json()).sessionId;
+        const first = capture(await call(path + "/" + a + "/events?live=1"));
+        const ordinary = capture(await call(path + "/" + a + "/events"));
+        const other = capture(await call(path + "/" + b + "/events?live=1"));
+        const hints = (viewer: ReturnType<typeof capture>) =>
+            viewer.events.filter((e) => e.event === "family.changed");
+        try {
+            await expect.poll(() => first.snapshots().length).toBeGreaterThan(0);
+            await pool.query("SELECT pma_platform.notify_member($1) FROM generate_series(1, 5)", [a]);
+            await expect.poll(() => hints(first)).toEqual([{ event: "family.changed", data: {} }]);
+            expect(hints(ordinary)).toEqual([]);
+            expect(hints(other)).toEqual([]);
+        } finally {
+            await Promise.all([first.close(), ordinary.close(), other.close()]);
+        }
+    });
+
     it("streams only acknowledged drafts, restores a late viewer and replaces the tail after projection", async () => {
         const { sessionId, messageId } = await (await call(path, post("check"))).json();
         const s = path + "/" + sessionId,

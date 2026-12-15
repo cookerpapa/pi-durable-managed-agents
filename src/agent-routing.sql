@@ -3,19 +3,37 @@ ALTER TABLE pma_platform.user_or_agent_messages ADD CONSTRAINT user_or_agent_mes
     CHECK (source IN ('user','agent','schedule','system'));
 
 CREATE OR REPLACE FUNCTION pma_platform.agent_target(sender uuid, address text)
-RETURNS uuid LANGUAGE sql STABLE AS $$
-    WITH origin AS (
-        SELECT coalesce(a.root_session_id, sender) AS family, a.parent_session_id AS parent
-        FROM (VALUES (sender)) s(id)
-        LEFT JOIN pma_platform.agent_links a ON a.child_session_id=s.id
-    )
-    SELECT CASE
-        WHEN address='parent' THEN parent
-        WHEN address='main' OR address=family::text THEN family
-        ELSE (SELECT child_session_id FROM pma_platform.agent_links
-              WHERE root_session_id=family AND (name=address OR child_session_id::text=address))
-    END FROM origin
-$$;
+RETURNS uuid LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    family uuid;
+    parent uuid;
+    candidate uuid;
+    part text;
+BEGIN
+    SELECT root_session_id,parent_session_id INTO family,parent
+        FROM pma_platform.agent_links WHERE child_session_id=sender;
+    family := coalesce(family,sender);
+    IF address='main' THEN RETURN family;
+    ELSIF address='parent' THEN RETURN parent;
+    ELSIF address ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$' THEN
+        candidate := address::uuid;
+        IF candidate=family OR EXISTS (SELECT FROM pma_platform.agent_links
+              WHERE root_session_id=family AND child_session_id=candidate)
+        THEN RETURN candidate; END IF;
+        RETURN NULL;
+    ELSIF left(address,1)<>'/' THEN
+        RETURN (SELECT child_session_id FROM pma_platform.agent_links
+                WHERE parent_session_id=sender AND name=address);
+    END IF;
+    IF address='/' THEN RETURN NULL; END IF;
+    candidate := family;
+    FOREACH part IN ARRAY string_to_array(substr(address,2),'/') LOOP
+        SELECT child_session_id INTO candidate FROM pma_platform.agent_links
+            WHERE parent_session_id=candidate AND name=part;
+        IF NOT FOUND THEN RETURN NULL; END IF;
+    END LOOP;
+    RETURN candidate;
+END $$;
 
 DROP TRIGGER IF EXISTS route_agent_result ON pi_durable.entries;
 DROP FUNCTION IF EXISTS pma_platform.route_agent_result();
@@ -45,7 +63,7 @@ DECLARE
 BEGIN
     PERFORM set_config('synchronous_commit','on',true);
     PERFORM set_config('lock_timeout','3s',true);
-    IF tool IS NULL OR tool NOT IN ('send_message','subagent') OR label IS NULL OR length(label) NOT BETWEEN 1 AND 128
+    IF tool IS NULL OR tool NOT IN ('send_message','subagent') OR label IS NULL OR length(label)<1
        OR op_id IS NULL OR letter IS NULL OR due IS NULL OR (op->>'epoch') IS NULL
        OR (op->>'commandHash') IS NULL OR op->>'commandHash' !~ '^[a-f0-9]{64}$'
     THEN RAISE EXCEPTION 'Invalid agent operation'; END IF;
@@ -81,7 +99,8 @@ BEGIN
         IF target IS NULL OR args->>'context' IS NULL OR args->>'context' NOT IN ('fresh','branch')
            OR (args->>'context'='branch') IS DISTINCT FROM (anchor IS NOT NULL)
            OR (anchor IS NULL)<>(through_seq IS NULL)
-           OR label IN ('main','parent') OR json_typeof(args->'task') IS DISTINCT FROM 'string'
+           OR json_typeof(args->'task') IS DISTINCT FROM 'string'
+           OR (args->>'name') ~* '^(agent-)?[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
         THEN RAISE EXCEPTION 'Invalid delegation'; END IF;
         IF anchor IS NOT NULL THEN
             IF (SELECT next_seq FROM pi_durable.sessions WHERE session_id=sender)<=through_seq THEN
@@ -105,7 +124,7 @@ BEGIN
         IF failure IS NULL THEN
             IF cfg->'model' IS NULL THEN RAISE EXCEPTION 'Missing delegation configuration'; END IF;
             INSERT INTO pma_platform.agent_links(child_session_id,root_session_id,parent_session_id,creation_task_id,name)
-                VALUES(target,family,sender,task,label) ON CONFLICT (root_session_id,name) DO NOTHING;
+                VALUES(target,family,sender,task,label) ON CONFLICT (parent_session_id,name) DO NOTHING;
             IF NOT FOUND THEN
                 failure := 'Delegation failed. That agent name is already in use.';
             ELSE
@@ -115,7 +134,8 @@ BEGIN
                 INSERT INTO pma_platform.sessions(session_id,tenant_id,assigned_user_id,desired_agent,workspace_id,cwd)
                 VALUES(target,actor.tenant_id,actor.assigned_user_id,cfg-'cwd',
                        grant_row.workspace->>'workspaceId',grant_row.workspace->>'cwd');
-                details := jsonb_strip_nulls(jsonb_build_object('sessionId',target,'messageId',letter,'name',label,'cut',anchor));
+                details := jsonb_strip_nulls(jsonb_build_object('sessionId',target,'messageId',letter,'name',label,
+                    'address',pma_platform.agent_path(target),'cut',anchor));
             END IF;
         END IF;
     ELSE
@@ -132,7 +152,8 @@ BEGIN
         ELSE
             body := json_build_array(json_build_object('type','text','text','Message from agent '||sender::text),
                                      json_build_object('type','text','text',args->'message'))::text;
-            details := jsonb_build_object('messageId',letter,'recipientId',target,'mode',mode);
+            details := jsonb_build_object('messageId',letter,'recipientId',target,'mode',mode,
+                'address',pma_platform.agent_path(target));
         END IF;
     END IF;
     IF failure IS NULL THEN
@@ -151,7 +172,7 @@ BEGIN
                    AND state='running' AND lease_until>clock_timestamp() AND NOT stop_requested)
     THEN RAISE EXCEPTION 'Expired agent lease' USING ERRCODE='PMA92'; END IF;
     reply := jsonb_strip_nulls(jsonb_build_object('isError',failure IS NOT NULL,'details',details,
-        'text',coalesce(failure,CASE WHEN tool='subagent' THEN 'Created '||label||' (Session '||target::text||'). Initial task queued.'
+        'text',coalesce(failure,CASE WHEN tool='subagent' THEN 'Created '||label||' at '||(details->>'address')||' (Session '||target::text||'). Initial task queued.'
             ELSE 'Message delivered to the mailbox of '||label||'.' END)));
     UPDATE pma_platform.tool_operations SET result=reply::text
         WHERE session_id=sender AND task_id=task AND operation_id=op_id;

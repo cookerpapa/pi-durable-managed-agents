@@ -21,7 +21,7 @@ export async function listAgents(pool: Pool, sessionId: string): Promise<AgentId
         WHERE EXISTS(SELECT FROM pma_platform.sessions WHERE session_id=$1)
           AND a.root_session_id=coalesce(
           (SELECT root_session_id FROM pma_platform.agent_links WHERE child_session_id=$1), $1::uuid)
-        ORDER BY a.name
+        ORDER BY a.name,a.parent_session_id
     `,
         [sessionId],
     );

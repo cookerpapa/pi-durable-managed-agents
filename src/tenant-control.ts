@@ -176,11 +176,12 @@ function publicAgent(agent: AgentSettings) {
     };
 }
 
-async function sessionList(db: PoolClient, actor: Actor) {
+async function sessionList(db: PoolClient, actor: Actor, member?: string) {
     const { rows } = await db.query(
         `
         SELECT s.session_id AS "sessionId",s.workspace_id AS "workspaceId",s.cwd,s.auto_wake_paused AS paused,
             t.id AS "turnId",t.state, a.name AS "agentName",a.parent_session_id AS "parentSessionId",
+            coalesce(a.root_session_id,s.session_id) AS "rootSessionId",
             (SELECT CASE WHEN strpos(m.content,'\\u')>0 THEN m.content
                          WHEN left(m.content,1)='"' THEN to_json(left(m.content::json #>> '{}',192))::text END
                 FROM pma_platform.user_or_agent_messages m WHERE m.session_id=s.session_id
@@ -193,9 +194,19 @@ async function sessionList(db: PoolClient, actor: Actor) {
         LEFT JOIN pma_platform.turns t ON t.session_id=s.session_id AND t.state IN ('queued','running','sleeping')
         LEFT JOIN pma_platform.agent_links a ON a.child_session_id=s.session_id
         WHERE s.tenant_id=$1 AND s.assigned_user_id=$2
+        ${member ? `AND s.session_id IN (
+            WITH family AS (
+                SELECT coalesce(l.root_session_id,p.session_id) AS root
+                FROM pma_platform.sessions p LEFT JOIN pma_platform.agent_links l ON l.child_session_id=p.session_id
+                WHERE p.session_id=$3 AND p.tenant_id=$1 AND p.assigned_user_id=$2
+            )
+            SELECT root FROM family UNION ALL
+            SELECT child_session_id FROM pma_platform.agent_links JOIN family ON root_session_id=root
+        )` : ""}
         ORDER BY "lastActiveAt" DESC NULLS LAST,s.session_id`,
-        [actor.tenantId, actor.userId],
+        member ? [actor.tenantId, actor.userId, member] : [actor.tenantId, actor.userId],
     );
+    if (member && !rows.length) throw new ControlError(404);
     return rows.map(({ first_mail, ...row }) => {
         const first = first_mail && JSON.parse(first_mail);
         const title =
@@ -393,6 +404,8 @@ export class TenantControl {
             }
             if (resource !== "sessions") throw new ControlError(404);
             if (method === "GET" && parts.length === 1) return sessionList(db, actor);
+            if (method === "GET" && parts.length === 3 && operation === "family")
+                return sessionList(db, actor, uuid(target));
             if (method === "GET" && parts.length === 3 && operation === "agent")
                 return publicAgent(await readAgent(db, actor, uuid(target)));
             if (method !== "POST") throw new ControlError(404);

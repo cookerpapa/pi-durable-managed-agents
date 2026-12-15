@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { snapshot, update, type Feed, type Page, type Status } from "./model.ts";
+import { snapshot, update, type Feed, type Page, type Session, type Status } from "./model.ts";
 
 export class Refusal extends Error {
     readonly code: number;
@@ -38,7 +38,7 @@ export function explain(error: unknown) {
     return error instanceof Refusal ? error.message : "网络连接中断，请重试";
 }
 
-export function useFeed(path: string | null, unavailable: () => void) {
+export function useFeed(path: string | null, unavailable: () => void, family: (members: Session[]) => void) {
     const [feed, setFeed] = useState<Feed | null>(null);
     const [status, setStatus] = useState<Status>();
     const [offline, setOffline] = useState(false);
@@ -56,10 +56,35 @@ export function useFeed(path: string | null, unavailable: () => void) {
             delay = 500;
         let read = new Set<string>();
         const abort = new AbortController();
+        let timer: number | undefined,
+            reading = false,
+            dirty = false;
+        const refresh = async () => {
+            timer = undefined;
+            dirty = false;
+            reading = true;
+            try {
+                const members = await api<Session[]>(path + "/family", undefined, abort.signal);
+                if (!closed) family(members);
+            } catch (error) {
+                if (closed) return;
+                if (error instanceof Refusal && [401, 403, 404].includes(error.code)) return unavailable();
+                timer = window.setTimeout(refresh, 3000);
+            } finally {
+                reading = false;
+                if (!closed && dirty) changed();
+            }
+        };
+        function changed() {
+            dirty = true;
+            if (!closed && !reading && timer === undefined) timer = window.setTimeout(refresh, 80);
+        }
         function connect() {
             const params = new URLSearchParams({ live: "1" });
             for (const id of [...pending.current].slice(0, 128)) params.append("pending", id);
             source = new EventSource("/v1/" + path + "/events?" + params);
+            source.addEventListener("open", changed);
+            source.addEventListener("family.changed", changed);
             source.addEventListener("session.state", (e) => {
                 setStatus(JSON.parse(e.data));
             });
@@ -114,9 +139,10 @@ export function useFeed(path: string | null, unavailable: () => void) {
             abort.abort();
             source.close();
             clearTimeout(retry);
+            clearTimeout(timer);
             paging.current?.abort();
         };
-    }, [path, restart, unavailable]);
+    }, [path, restart, unavailable, family]);
 
     const before = feed?.before;
     const earlier = useCallback(async () => {

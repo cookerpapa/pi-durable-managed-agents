@@ -218,8 +218,20 @@ section h2 {
     color: #41459e;
     font-weight: 550;
 }
+.tree-row, .tool-heading {
+    display: flex;
+    align-items: center;
+}
+.fold-agent {
+    flex: none;
+    width: 24px;
+    height: 32px;
+    color: var(--dim);
+}
+.fold-agent svg { width: 15px; }
+.fold-agent[aria-expanded="true"] svg { transform: rotate(90deg); }
+.tree-row .sess { min-width: 0; }
 .sess.child {
-    padding-left: 27px;
     color: #646a74;
 }
 .sess.child svg {
@@ -837,6 +849,11 @@ dialog form {
     margin-left: auto;
     background: #42a67f;
 }
+.sess .dot.state-sleeping { background: #ce8e28; }
+.sess .dot.state-queued { background: var(--accent); }
+.sess .dot.state-paused { background: #969ca8; border-radius: 1px; }
+.sess .dot.state-idle { background: transparent; border: 1px solid #b8bdc9; }
+.return-parent { flex: none; }
 .dot {
     flex: none;
 }
@@ -969,12 +986,28 @@ dialog form {
     margin: 10px 0;
 }
 .work button {
+    min-width: 0;
     width: 100%;
     color: #444859;
     display: flex;
     justify-content: flex-start;
     gap: 9px;
     padding: 11px 13px;
+}
+.work .jump-agent {
+    width: auto;
+    flex: none;
+    color: var(--accent);
+    font-size: 12px;
+    gap: 3px;
+    border-left: 1px solid var(--edge);
+}
+.mail-note button { gap: 4px; text-align: left; }
+.mail-note button:hover { text-decoration: underline; }
+.jump-agent svg, .mail-note svg { width: 14px; height: 14px; }
+@media (max-width: 660px) {
+    .jump-agent span { display: none; }
+    .work .jump-agent { padding: 12px; }
 }
 .work button:hover {
     background: var(--paper);

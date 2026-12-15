@@ -6,7 +6,7 @@ import { turnFromRow, type PlatformTurn, type TurnRow } from "./turn-record.ts";
 
 export type SessionLease = Readonly<{ sessionId: string; epoch: string; leaseId: string }>;
 export type RenewedProjection = Readonly<{ lease: SessionLease; nextSeq: string; deadline: number }>;
-export type TurnClaim = SessionLease & { turn: PlatformTurn; managed?: boolean; projectedNextSeq?: string };
+export type TurnClaim = SessionLease & { turn: PlatformTurn; agentPath: string; managed?: boolean; projectedNextSeq?: string };
 
 export class SessionLeaseLost extends Error {
     constructor(sessionId: string) {
@@ -171,7 +171,7 @@ export class SessionLeases {
                 ) SELECT set_config('pma.lease_ms',$1,true)
             `, [String(this.durationMs), sessions, binding]);
             const { rows } = await client.query<TurnRow & {
-                epoch: string; lease_id: string; projected_next_seq: string | null; managed: boolean;
+                epoch: string; lease_id: string; projected_next_seq: string | null; managed: boolean; agent_path: string;
             }>(`
                 WITH candidate AS MATERIALIZED (
                     SELECT l.session_id,c.position,t.id,l.epoch,s.next_seq AS projected_next_seq,
@@ -186,11 +186,12 @@ export class SessionLeases {
                     FROM candidate c WHERE t.id=c.id
                     RETURNING t.*,c.epoch,c.projected_next_seq,c.managed
                 )
-                SELECT t.* FROM started t JOIN candidate c USING (session_id)
+                SELECT t.*,pma_platform.agent_path(t.session_id) AS agent_path FROM started t JOIN candidate c USING (session_id)
                 ORDER BY c.position
             `, [sessions, binding]);
             return rows.map((claimed) => ({
                 sessionId: claimed.session_id,
+                agentPath: claimed.agent_path,
                 ...(claimed.managed ? {managed:true} : {}),
                 epoch: claimed.epoch,
                 leaseId: claimed.lease_id,

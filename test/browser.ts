@@ -483,6 +483,67 @@ try {
         await input.fill("");
         console.log("Workspace picker, directory failure, rebind and retirement passed");
     }
+    await p.locator(".new").click();
+    await visible(".welcome");
+    let finishReview!: () => void;
+    const review = new Promise<void>((resolve) => {
+        finishReview = resolve;
+    });
+    const create = (name: string, task: string) =>
+        answer(tool("subagent", { name, task, context: "fresh" }), { stopReason: "toolUse" });
+    const respond = async ({ messages }: { messages: readonly { role: string }[] }) => {
+        const last = messages.at(-1);
+        const raw = JSON.stringify(last);
+        if (last?.role === "toolResult") return answer("已确认，等待对方回复。");
+        if (raw.includes("前端代码审查")) return create("frontend", "安排一次复核");
+        if (raw.includes("安排一次复核")) return create("reviewer", "检查登录状态");
+        if (raw.includes("检查登录状态")) {
+            await review;
+            return answer(
+                tool("send_message", { target: "main", message: "登录检查已通过", mode: "followUp" }),
+                { stopReason: "toolUse" },
+            );
+        }
+        return answer("收到审查结论。");
+    };
+    faux.setResponses(Array.from({ length: 8 }, () => respond));
+    await send("前端代码审查");
+    const row = (address: string) => p.locator('nav .sess[title="' + address + '"]');
+    try {
+        await row("/frontend/reviewer").locator(".state-running").waitFor();
+        await button("查看会话 /frontend").waitFor();
+        await p.locator(".work").filter({ hasText: "已创建" }).waitFor();
+        await shot("family");
+        await button("收起 /frontend").click();
+        await row("/frontend/reviewer").waitFor({ state: "detached" });
+        await button("展开 /frontend").click();
+        await row("/frontend/reviewer").waitFor();
+    } finally {
+        finishReview();
+    }
+    await row("/frontend/reviewer").locator(".state-idle").waitFor();
+    await p.locator(".mail-note").filter({ hasText: "登录检查已通过" }).waitFor();
+    await p.getByText("收到审查结论。", { exact: true }).waitFor();
+    await shot("family-mail");
+    await p.getByTitle("查看发信人 /frontend/reviewer").click();
+    await p.locator("header h1").filter({ hasText: "reviewer" }).waitFor();
+    await p.locator(".work").filter({ hasText: "已送达" }).waitFor();
+    await button("返回上级会话").click();
+    await p.locator("header h1").filter({ hasText: "frontend" }).waitFor();
+    await button("查看会话 /frontend/reviewer").click();
+    await button("查看会话 main").click();
+    await p.locator("header h1").filter({ hasText: "前端代码审查" }).waitFor();
+    await button("查看会话 /frontend").click();
+    await p.locator("header h1").filter({ hasText: "frontend" }).waitFor();
+    await p.setViewportSize({ width: 390, height: 844 });
+    await p.locator("#open").click();
+    await row("/frontend/reviewer").waitFor();
+    await shot("family-mobile");
+    await p.locator("#shade").click({ position: { x: 385, y: 120 } });
+    assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await p.setViewportSize({ width: 1440, height: 940 });
+    console.log("Live agent tree, delivery, collapse, three-level navigation and mobile passed");
+
     const retained = (await pool.query("SELECT session_id FROM pma_platform.sessions WHERE auto_wake_paused"))
         .rows[0].session_id;
     const entries: object[] = Array.from({ length: 134 }, (_, i) =>

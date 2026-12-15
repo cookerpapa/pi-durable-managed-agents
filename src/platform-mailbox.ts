@@ -30,9 +30,8 @@ type MailRow = {
 type MailReceiptRow = MailRow & { native_record: string | null };
 type ReservationRow = MailRow & { sender_name: string | null };
 
-const reservationFields = `m.*, CASE WHEN m.source='agent' THEN coalesce(
-    (SELECT a.name FROM pma_platform.agent_links a WHERE a.child_session_id=m.sender_id::uuid), 'main'
-) END AS sender_name`;
+const reservationFields = `m.*, CASE WHEN m.source='agent'
+    THEN pma_platform.agent_path(m.sender_id::uuid) END AS sender_name`;
 type EditResult = "updated" | "unchanged" | "unavailable" | "not_pending";
 
 const nativePrefix = "platform-mail:";

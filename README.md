@@ -44,7 +44,8 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | POST `/workspaces/{id}/files?path=…` | Create one file in an existing directory. Send raw `application/octet-stream` bytes with Content-Length up to 256 MiB. Returns 201 with `path`, `size` and `sha256`. An existing name returns 409 |
 | GET `/workspaces/{id}/download?path=…` | Stream a regular file as an attachment |
 | POST `/workspaces/{id}/delete` | Retire an owned non-default workspace. Send an empty JSON object. Physical cleanup follows asynchronously |
-| GET `/sessions` | List assigned Sessions with their active work, title, parent and agent name. Ordered by newest retained user mail, then Session ID |
+| GET `/sessions` | List assigned Sessions with their active work, title, parent, rootSessionId and agent name. Ordered by newest retained user mail, then Session ID |
+| GET `/sessions/{id}/family` | Same fields, restricted to the visible family of the selected Session. An unavailable or unauthorized member returns 404 |
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId, cwd and agent settings |
 | POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content. Include the displayed workspaceId and cwd to reject a stale choice on a fresh request with 409 |
 | GET `/sessions/{id}/messages` | Confirmed transcript and pending user mail. Pass `before` from the previous response for an older page |
@@ -64,7 +65,11 @@ The existing low-level library APIs remain trusted host interfaces. Their caller
 
 ### Browser client
 
-Only the open Session holds a live stream. The hash selects the space and Session. Each unsent draft stays in the current tab's memory within that space. Switching spaces, signing out or refreshing drops these drafts. The sidebar title comes from the child agent's name or the first retained user letter. The latest such letter supplies `lastActiveAt`. Withdrawn and trimmed content cannot populate the sidebar. A single partial mailbox index supports both lookups.
+Only the open Session holds a live stream. The sidebar groups children under their parents and allows folding and path search. A child can return to its parent. Creation, delivery and sender links open the original Session if it is still in the displayed family. Inherited history keeps the historical labels without navigation links.
+
+The live stream emits `family.changed` with an empty JSON object on membership or Turn changes. Load the family on connection and reconnect, then coalesce subsequent hints. The browser uses an 80 ms window and one outstanding family read. This feed carries no other member's transcript.
+
+The hash selects the space and Session. Each unsent draft stays in the current tab's memory within that space. Switching spaces, signing out or refreshing drops these drafts. The sidebar title comes from the child agent's name or the first retained user letter. The latest such letter supplies `lastActiveAt`. Withdrawn and trimmed content cannot populate the sidebar. A single partial mailbox index supports both lookups.
 
 Choose a workspace and working directory before first send, or when idle. With the file service enabled, select **浏览目录**, navigate from `/workspace`, choose **选用当前目录** and save. Manual entry remains available. A new workspace starts at `/workspace`. Deletion requires separate confirmation. It permanently retires the selected workspace and its files. The default workspace cannot be deleted. Conversations keep their history and can be assigned another workspace.
 
@@ -122,7 +127,7 @@ The live state also includes `control`, either null or a pair of `action` and `t
 - `session.snapshot` replaces the current page and preview. `entries`, `before` and `pending` come from a consistent PostgreSQL snapshot. `preview` holds newer Worker entries and `draft` holds the current answer text or null. The opaque `revision` identifies this view for history edits and can be null during a handoff or edit. Pending letters include an `editable` flag. Pending user mail already represented in the preview appears only once. A preview alone leaves delivery status unchanged.
 - `session.update` carries provisional `entries` and an optional `draft` operation. Apply both in one render. `append` extends the draft by `text`, `replace` sets it to `text` and `clear` removes it. An interrupted answer can replace a partial with outcome `interrupted`. Use the next snapshot to reconcile provisional positions with confirmed history.
 
-Use `position` within the requested Session for ordering and replacement. Match pending inputs by `messageId`. Entries can be `input`, `assistant`, `toolResult`, `compaction` or `reset`. Assistant parts contain visible text and complete tool calls. Associate a result by `callId` with the nearest unmatched call in contiguous history. A page starting with results can load earlier pages until it finds their calls. System prompts, hidden reasoning, provider metadata and tool transport details are omitted. Image blocks currently render as placeholders.
+Use `position` within the requested Session for ordering and replacement. Match pending inputs by `messageId`. Entries can be `input`, `assistant`, `toolResult`, `compaction` or `reset`. Assistant parts contain visible text and complete tool calls. Associate a result by `callId` with the nearest unmatched call in contiguous history. A page starting with results can load earlier pages until it finds their calls. System prompts, hidden reasoning, provider metadata and tool transport details are omitted. Local Agent input can include `senderSessionId`. A successful local creation or send can include `agentSessionId` on its tool result. Use only the authenticated family's current members as navigation targets. Image blocks currently render as placeholders.
 
 For earlier pages request `messages?before={before}`. The cursor is exclusive and counts the 50 raw Entries scanned, including hidden ones. Continue until `before` is null. Visibility follows the requesting Session's inherited and retained history ranges across compaction. The Worker keeps references to at most 50 recent root Entries per active lease. If unprojected output exceeds this window or the private frame budget, `gap: true` on a snapshot indicates the client should refresh from confirmed history after projection catches up. Do not pair tool calls across a gap. Reconnect for a fresh snapshot after a drop.
 
@@ -160,14 +165,23 @@ The Worker streams text and thinking to Pi and forwards tool calls with the succ
 
 Each managed agent has its own Session UUID, root Conversation, Turn, workspace choice and execution lease. The Worker installs `createSubagentExtension(storage, agentControl(pool, lease))` for the current claim. Use `openAgentHarness` for managed storage. On first opening a child, it initializes the root before running Pi so Pi discovers inherited history and its compaction boundary.
 
-`subagent` takes a task, an optional name unique within the agent family, and a context mode.
+`subagent` takes a task, an optional name unique under its parent, and a context mode. A name is a single case-sensitive path component up to 128 characters. Slash, control characters, dot segments, `main`, `parent`, UUIDs and explicit `agent-<UUID>` names are reserved.
 
 - `branch` shares immutable ancestor Entries through the model request's cutoff. It inherits the agent configuration at that Entry. New IDs start above the cutoff. The child's first submission and all new work belong to its own Session.
 - `fresh` starts with an empty transcript and the parent's agent configuration at delegation. Both modes inherit the delegating Turn's workspace and start with a new provider identity.
 
-On success the child Session, its initial assignment and queued Turn have committed. The parent can continue before the child gets a slot. An unnamed agent gets `agent-<UUID>`. Put initial requirements in `task`. Use the returned Session UUID for subsequent messages. A send to a name being created in the same model response fails before delivery to avoid ambiguity with an existing member. Unrelated tools can run concurrently. Use `listAgents(pool, sessionId)` to read the family members. The caller must authorize access to the supplied Session.
+On success the child Session, its initial assignment and queued Turn have committed. The parent can continue before the child gets a slot. An unnamed agent gets `agent-<UUID>`. Put initial requirements in `task`. Creation returns the absolute address and Session UUID. A send to a name being created in the same model response fails before delivery to avoid ambiguity with an existing member. Unrelated tools can run concurrently. Use `listAgents(pool, sessionId)` to read the family members. The caller must authorize access to the supplied Session.
 
-`send_message` accepts a Session UUID, an agent name, `"main"` or `"parent"` in the same family. Only explicit messages pass between agents. A child's final answer stays in its own history.
+The claim returns `agentPath`. The Pi system section `agent-address` identifies the current agent, parent and root. `list_agents({})` reads the current family and scheduling states in one query. It requires a live claim and makes no control changes.
+
+| `send_message.target` from `/frontend` | Destination |
+|---|---|
+| `main`, `parent` | Family root or immediate parent |
+| `reviewer` | Direct child `/frontend/reviewer` |
+| `/backend/reviewer` | A member of a different branch of this family |
+| Session UUID | That exact member of the same family |
+
+There is no global name search or relative traversal with `..`. Only explicit messages pass between agents. A child's final answer stays in its own history.
 
 ```json
 {"target":"parent","mode":"steer","message":"The tests passed."}
@@ -204,7 +218,7 @@ const status = await historyChangeStatus(pool, sessionId, requestId);
 | `clear` | Empty | Kept with the current settings |
 | `delete` | Empty | Retired |
 
-Pruning retires managed children created in the discarded suffix and all their descendants. Clearing or deleting retires the entire managed subtree. Manual forks remain independent. Names of retired children remain reserved for the family's lifetime so in-flight mail cannot change recipients. New deliveries to retired recipients fail. Previously sent mail, actual usage and workspace changes stand.
+Pruning retires managed children created in the discarded suffix and all their descendants. Clearing or deleting retires the entire managed subtree. Manual forks remain independent. Names of retired children remain reserved under their parent for the family's lifetime so in-flight mail cannot change recipients. New deliveries to retired recipients fail. Previously sent mail, actual usage and workspace changes stand.
 
 Every affected member must be idle, including sleeping work. Resolve pending user mail before editing. A retained Session keeps its pause setting and queued non-user mail. Retirement drops its inbox. A change invalidates the old interrupted-run continuation and any cached Harness. Native ID and sequence counters never rewind. Entry lookup, both page directions, compaction selection and new forks all respect the remaining ranges.
 
@@ -251,7 +265,7 @@ Each input keeps a separate request ID, Submission and Entry. The Worker tracks 
 
 All platform inputs use Pi's custom Entry `pma.mail`. Its `data` holds `messageId` (the mailbox row UUID), `source` (`user`, `agent`, `schedule` or `system`) and `senderId`. For a user input, match the delivery response's `messageId` to the projected Entry's `data.messageId` in that Session to replace the pending item. The Entry ID gives its position in history. A retry of the same request keeps the same message ID. Identical text sent under different request keys has distinct IDs.
 
-The model receives the user's original content. Agent mail also records the sender's family name as `senderName`, with `main` for the root. Assignments and explicit messages put the name and Session UUID in a separate leading text block for the model. The transcript can use the structured fields for attribution and the remaining blocks for the body. Treat these fields as historical labels only. A fork retains them even after collection of the original mailbox. Earlier Entries are unchanged. Native Pi submissions outside the platform mailbox keep their native behavior.
+The model receives the user's original content. Agent mail also records the sender's absolute address as `senderName`, with `main` for the root. Assignments and explicit messages put the name and Session UUID in a separate leading text block for the model. The transcript can use the structured fields for attribution and the remaining blocks for the body. Treat these fields as historical labels only. A fork retains them even after collection of the original mailbox. Earlier Entries are unchanged. Native Pi submissions outside the platform mailbox keep their native behavior.
 
 Use `PlatformTurns.configure` with the Session address to set the desired model, thinking level and instructions. Each managed agent sets its workspace through its own Session's root. Each new run applies its Conversation's settings to `pi.agent` in the input commit. A steer during a run and a resumed generation retain the settings already in use. See [the delivery decision](docs/adr/0003-owner-steer-hints.md).
 
@@ -363,6 +377,8 @@ Use the same image and PG, broker and topic configuration for a one-shot retenti
 For each projected partition the first retained offset is the lesser of its PG next offset and every live draft start on that topic and partition. A single PG snapshot selects all boundaries. In apply mode a synchronous logged update to an existing cursor flushes the preceding WAL before the admin call. An uncertain commit prevents deletion. [PostgreSQL commit ordering](https://www.postgresql.org/docs/17/wal-async-commit.html) protects the observed prefix. [Kafka DeleteRecords](https://kafka.apache.org/41/javadoc/org/apache/kafka/clients/admin/Admin.html) removes only earlier records. Running the job again recomputes the boundary after a partial failure. DeleteRecords cannot be undone. A backup restore needs matching Kafka history. The job never deletes PG history.
 
 ### Matched upgrade
+
+For the agent tree cutover, drain the same work described below. Migration replaces the family name key with sibling uniqueness and keeps a root index. No paths are stored in the membership table. Existing names containing slash, control characters or dot segments require resolution before upgrading. A rollback to family-wide uniqueness requires reconciling duplicate names across branches first.
 
 For the direct agent tool cutover, suspend ingress and drain all queued, running and sleeping Turns. Verify that pending operations, history edits and fences are clear and that projection has reached the end of the old writers' log. Stop the previous roles before migrating. The migration removes the deferred agent routing trigger and replaces the park check. The migration owner can execute `pma_platform.run_agent_tool`. Grant execution only to trusted Worker roles if using separate database roles. Use the same revision for all roles. Restore a matching pre-upgrade database and log position before reverting to a version that dispatches from history.
 

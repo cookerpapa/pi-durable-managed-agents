@@ -2,6 +2,14 @@
 
 Each managed agent has a physical Session, root Conversation, Kafka writer epoch and at most one active Turn. A Turn freezes that agent's workspace. Each new Pi run applies its Conversation's settings with the input. An interrupted run resumes with the committed settings. A steer keeps the current run's settings.
 
+## Agent addresses and discovery
+
+A Session UUID identifies an agent. The parent links define its address. Names are immutable and unique among siblings, including retired siblings until family collection. Reserve main, parent, IDs, dot segments and slash. Bare names select direct children. An absolute path starts at the sender's root. Resolve an explicit UUID only within that family. A manual fork starts a new tree. An ambiguous send during creation fails even with an absolute address.
+
+Return the current address with the claim and render it in a Pi system section. Read the current family on demand with list_agents. Delivery keeps the original sender UUID and address in the adopted entry. Only a visible member of the same family can be a navigation target. Retain historical text after retirement or fork.
+
+Use the open Session's authenticated live stream for coalesced family invalidations. Reload the assigned family on subscription, reconnect or change. Only the selected Session streams content. Creation and delivery receipts confirm their own operations independently of subsequent work.
+
 ## Agent tools and branch waits
 
 The [agent tools](../../README.md#subagents) execute independently of history projection. Replaying Tool Results cannot create children or deliver mail.

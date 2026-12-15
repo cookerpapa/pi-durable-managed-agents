@@ -32,6 +32,9 @@ export type Session = {
     title: string;
     state: Status["state"] | null;
     parentSessionId: string | null;
+    rootSessionId: string;
+    agentName: string | null;
+    paused: boolean;
 };
 export type Workspace = { workspaceId: string; name: string };
 export type Space = { tenantId: string; personal: boolean; name: string };

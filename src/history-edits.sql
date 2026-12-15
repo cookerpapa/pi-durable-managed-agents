@@ -63,7 +63,7 @@ BEGIN
             ELSE
                 PERFORM pma_platform.trim_history(member.session_id,member.keep_through);
             END IF;
-            PERFORM pg_notify('pma_session_changed',member.session_id::text);
+            PERFORM pma_platform.notify_member(member.session_id);
         END LOOP;
     END IF;
     UPDATE pma_platform.history_edits SET finished_at=statement_timestamp(),stale=changed WHERE request_id=op;

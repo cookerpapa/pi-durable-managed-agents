@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { CornerDownRight, LogOut, PanelLeftClose, Plus, Search, X } from "lucide-react";
+import { replaceFamily, sessionTree, type SessionTree } from "./agents.ts";
+import { ChevronRight, CornerDownRight, LogOut, PanelLeftClose, Plus, Search, X } from "lucide-react";
 import { api, explain, Refusal } from "./feed.ts";
 import type { Account, Session, Space, Workspace } from "./model.ts";
 import { Logo } from "./Thread.tsx";
@@ -97,39 +98,33 @@ export function label(s: Session) {
     return s.title || "会话 " + s.sessionId.slice(0, 6);
 }
 
-function groups(all: Session[], search: string) {
-    const children = new Map<string, Session[]>();
-    const roots: Session[] = [];
-    const ids = new Set(all.map((s) => s.sessionId));
-    for (const item of all) {
-        const parent = item.parentSessionId;
-        if (parent && ids.has(parent) && !search) {
-            const family = children.get(parent) || [];
-            family.push(item);
-            children.set(parent, family);
-        } else if (label(item).toLowerCase().includes(search.toLowerCase())) roots.push(item);
+type Item = { session: Session; depth: number; branch: boolean };
+function groups(tree: SessionTree, search: string, folded: Set<string>) {
+    const { roots, children, nodes, addresses } = tree;
+    if (search) {
+        const matches = [...nodes.values()].filter((s) =>
+            [label(s), addresses.get(s.sessionId)].some((value) =>
+                value?.toLowerCase().includes(search.toLowerCase()),
+            ),
+        );
+        const items: Item[] = matches.map((session) => ({ session, depth: 0, branch: false }));
+        return items.length ? [["搜索结果", items] as const] : [];
     }
     const now = new Date();
     const today = now.setHours(0, 0, 0, 0);
     const yesterday = now.setDate(now.getDate() - 1);
-    const buckets = new Map<string, Session[]>();
-    function append(item: Session, list: Session[]) {
-        list.push(item);
-        for (const child of children.get(item.sessionId) ?? []) append(child, list);
+    const buckets = new Map<string, Item[]>();
+    function append(session: Session, list: Item[], depth: number) {
+        const members = children.get(session.sessionId);
+        list.push({ session, depth, branch: !!members });
+        if (members && !folded.has(session.sessionId))
+            for (const child of members) append(child, list, depth + 1);
     }
     for (const root of roots) {
         const time = root.lastActiveAt ? Date.parse(root.lastActiveAt) : 0;
-        const key = search
-            ? "搜索结果"
-            : time >= today
-              ? "今天"
-              : time >= yesterday
-                ? "昨天"
-                : time
-                  ? "更早"
-                  : "其他会话";
+        const key = time >= today ? "今天" : time >= yesterday ? "昨天" : time ? "更早" : "其他会话";
         const list = buckets.get(key) ?? [];
-        append(root, list);
+        append(root, list, 0);
         buckets.set(key, list);
     }
     return Array.from(buckets);
@@ -219,8 +214,27 @@ function Client({
         window.addEventListener("keydown", key);
         return () => window.removeEventListener("keydown", key);
     }, [open, drawer]);
-    const session = data?.sessions.find((s) => s.sessionId === selected);
-    const sections = groups(data?.sessions ?? [], query.trim());
+    const tree = useMemo(() => sessionTree(data?.sessions ?? []), [data?.sessions]);
+    const session = tree.nodes.get(selected);
+    const [folded, fold] = useState(new Set<string>());
+    const family = useCallback((members: Session[]) => {
+        set((old) => old && { ...old, sessions: replaceFamily(old.sessions, members) });
+    }, []);
+    const reveal = session?.sessionId;
+    useEffect(() => {
+        if (!reveal) return;
+        fold((old) => {
+            const next = new Set(old);
+            for (
+                let s: Session | undefined = session;
+                s?.parentSessionId;
+                s = tree.nodes.get(s.parentSessionId)
+            )
+                next.delete(s.parentSessionId);
+            return next.size === old.size ? old : next;
+        });
+    }, [reveal]);
+    const sections = groups(tree, query.trim(), folded);
     return (
         <div className={"shell" + (collapsed ? " collapsed" : "") + (drawer ? " drawer" : "")}>
             <button id="shade" aria-label="关闭菜单" onClick={() => show(false)} />
@@ -267,23 +281,66 @@ function Client({
                     {sections.map(([title, items]) => (
                         <section key={title}>
                             <h2>{title}</h2>
-                            {items.map((s) => (
-                                <button
-                                    key={s.sessionId}
-                                    title={label(s)}
-                                    className={
-                                        "sess" +
-                                        (s.parentSessionId ? " child" : "") +
-                                        (selected === s.sessionId ? " active" : "")
-                                    }
-                                    aria-current={selected === s.sessionId ? "page" : undefined}
-                                    onClick={() => open(s.sessionId)}
-                                >
-                                    {s.parentSessionId && <CornerDownRight />}
-                                    <span>{label(s)}</span>
-                                    {s.state && <i className="dot" title="任务进行中" />}
-                                </button>
-                            ))}
+                            {items.map(({ session: s, depth, branch }) => {
+                                const id = s.sessionId;
+                                const path = tree.addresses.get(id);
+                                const sub = !!s.parentSessionId;
+                                const status = s.state || (s.paused ? "paused" : "idle");
+                                const stateLabel = {
+                                    running: "正在运行",
+                                    queued: "排队中",
+                                    sleeping: "等待中",
+                                    idle: "空闲",
+                                    paused: "已停止",
+                                }[status];
+                                const title = sub && path ? path : label(s);
+                                return (
+                                    <div
+                                        key={id}
+                                        className="tree-row"
+                                        style={{ paddingLeft: Math.min(depth, 6) * 16 }}
+                                    >
+                                        {branch && (
+                                            <button
+                                                className="fold-agent"
+                                                aria-expanded={!folded.has(id)}
+                                                aria-label={(folded.has(id) ? "展开 " : "收起 ") + title}
+                                                onClick={() =>
+                                                    fold((old) => {
+                                                        const next = new Set(old);
+                                                        if (next.has(id)) next.delete(id);
+                                                        else next.add(id);
+                                                        return next;
+                                                    })
+                                                }
+                                            >
+                                                <ChevronRight />
+                                            </button>
+                                        )}
+                                        <button
+                                            title={title}
+                                            className={
+                                                "sess" +
+                                                (sub ? " child" : "") +
+                                                (selected === id ? " active" : "")
+                                            }
+                                            aria-current={selected === id ? "page" : undefined}
+                                            onClick={() => open(id)}
+                                        >
+                                            {sub && !branch && <CornerDownRight />}
+                                            <span>{query.trim() && sub ? title : label(s)}</span>
+                                            {(sub || branch || status !== "idle") && (
+                                                <i
+                                                    className={"dot state-" + status}
+                                                    role="img"
+                                                    title={stateLabel}
+                                                    aria-label={stateLabel}
+                                                />
+                                            )}
+                                        </button>
+                                    </div>
+                                );
+                            })}
                         </section>
                     ))}
                     {!sections.length && (
@@ -341,6 +398,8 @@ function Client({
                         title={session ? label(session) : "新会话"}
                         workspaces={data.workspaces}
                         sessions={data.sessions}
+                        tree={tree}
+                        family={family}
                         filesEnabled={user.workspaceFiles}
                         models={user.models}
                         drafts={drafts.current}
