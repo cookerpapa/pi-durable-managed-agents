@@ -789,6 +789,34 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
                 fork,
                 defaults.agent,
             );
+            const schedulePath = (id: string) => prefix + "sessions/" + id + "/schedules";
+            const scheduled = {
+                action: "create",
+                name: "日报",
+                mode: "steer",
+                message: "汇报进展",
+                cron: "0 12 * * *",
+                timezone: "Asia/Shanghai",
+            };
+            expect((await call(schedulePath(source.sessionId), b.cookie, scheduled)).status).toBe(404);
+            expect(
+                (
+                    await call(schedulePath(source.sessionId), a.cookie, {
+                        ...scheduled,
+                        target: child.sessionId,
+                    })
+                ).status,
+            ).toBe(400);
+            const made = await (await call(schedulePath(source.sessionId), a.cookie, scheduled)).json();
+            expect(made.schedule).toMatchObject({ name: "日报", mode: "steer", paused: false });
+            expect((await call(schedulePath(source.sessionId), a.cookie, scheduled)).status).toBe(409);
+            expect((await call(schedulePath(source.sessionId), b.cookie)).status).toBe(404);
+            for (const id of [fork, child.sessionId]) {
+                expect((await (await call(schedulePath(id), a.cookie)).json()).schedules).toEqual([]);
+                expect(
+                    (await call(schedulePath(id), a.cookie, { action: "pause", id: made.schedule.id })).status,
+                ).toBe(404);
+            }
             const loadFamily = (id: string, cookie = a.cookie) =>
                 call(prefix + "sessions/" + id + "/family", cookie);
             expect((await loadFamily(child.sessionId, b.cookie)).status).toBe(404);

@@ -7,6 +7,7 @@ import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { UserMailMode } from "./user-mailbox.ts";
 
 export type MailTarget = { sessionId: string; conversationId?: ConversationId };
+export type ScheduledInput = { name:string; scheduledAt:string; timezone:string };
 export type MailSource = "user" | "agent" | "schedule" | "system";
 export type MailDraft = {
     source: "user" | "schedule";
@@ -45,12 +46,15 @@ export function requireRoot(target: MailTarget): void {
 }
 
 function message(row: MailRow) {
+    const decoded = JSON.parse(row.content);
+    const schedule: ScheduledInput | undefined = row.source==="schedule" ? decoded?.schedule : undefined;
     return {
         id: row.id,
         source: row.source,
         senderId: row.sender_id,
         mode: row.mode,
-        content: JSON.parse(row.content) as UserInput,
+        content: (schedule ? decoded.message : decoded) as UserInput,
+        ...(schedule && { schedule }),
         state: row.state,
         createdAt: row.created_at,
     };

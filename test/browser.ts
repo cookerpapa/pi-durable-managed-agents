@@ -544,6 +544,71 @@ try {
     await p.setViewportSize({ width: 1440, height: 940 });
     console.log("Live agent tree, delivery, collapse, three-level navigation and mobile passed");
 
+    await p.locator(".new").click();
+    await visible(".welcome");
+    faux.setResponses([
+        answer(
+            tool("schedule", { action: "create", after: "30m", name: "部署复查", message: "检查服务状态" }),
+            { stopReason: "toolUse" },
+        ),
+        answer("已经安排复查。"),
+        answer("服务状态正常。"),
+    ]);
+    await send("半小时后复查部署");
+    await p.getByText("已经安排复查。", { exact: true }).waitFor();
+    await button("定时任务").click();
+    await p.locator(".plan-item").filter({ hasText: "部署复查" }).waitFor();
+    await button("暂停").click();
+    await button("恢复").click();
+    await button("暂停").waitFor();
+    await button("新建计划").click();
+    await p.getByLabel("计划名称").fill("工作日报");
+    await p.getByLabel("执行频率").selectOption("weekdays");
+    await p.getByLabel("执行时间").fill("09:00");
+    await p.getByLabel("时区").fill("Asia/Shanghai");
+    await p.getByLabel("任务内容").fill("梳理改动，生成工作日报。");
+    await shot("schedule-form");
+    await button("保存计划").click();
+    const daily = p.locator(".plan-item").filter({ hasText: "工作日报" });
+    await daily.waitFor();
+    await daily.getByText("编辑").click();
+    await p.getByLabel("计划名称").fill("每周工作日报");
+    await button("保存计划").click();
+    await daily.getByText("每周工作日报").waitFor();
+    await shot("schedule-list");
+    await p.setViewportSize({ width: 390, height: 844 });
+    await shot("schedule-mobile");
+    assert.ok(
+        await p.evaluate(
+            () =>
+                document.querySelector("dialog")!.scrollWidth <= document.querySelector("dialog")!.clientWidth,
+        ),
+    );
+    await p.setViewportSize({ width: 1440, height: 940 });
+    await daily.getByText("删除").click();
+    await button("确认删除").click();
+    await daily.waitFor({ state: "detached" });
+    const scheduledSession = p.url().split("/").at(-1);
+    await pool.query(
+        "UPDATE pma_platform.schedules SET next_fire_at=now()-interval '1 minute' WHERE session_id=$1",
+        [scheduledSession],
+    );
+    await p.locator(".plan-item").filter({ hasText: "已投递" }).waitFor();
+    await button("删除").click();
+    await button("确认删除").click();
+    await p.getByText("还没有定时任务").waitFor();
+    await p.locator("dialog button[title=关闭]").click();
+    await p.getByText("服务状态正常。", { exact: true }).waitFor();
+    await p.reload();
+    await p
+        .locator(".mail-note")
+        .filter({ hasText: "定时任务 · 部署复查" })
+        .filter({ hasText: "检查服务状态" })
+        .waitFor();
+    await shot("schedule-mail");
+    console.log(
+        "Agent reminder, browser create, edit, pause, resume, delete, timer wake and retained metadata passed",
+    );
     const retained = (await pool.query("SELECT session_id FROM pma_platform.sessions WHERE auto_wake_paused"))
         .rows[0].session_id;
     const entries: object[] = Array.from({ length: 134 }, (_, i) =>

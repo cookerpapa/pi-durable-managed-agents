@@ -9,11 +9,15 @@ import {
     type ToolPark,
 } from "@earendil-works/pi-durable";
 import { DatabaseError, type Pool } from "pg";
+import type { Schedule } from "./schedules.ts";
+import { afterTime } from "./schedule-time.ts";
+import { readPlans, runPlanOperation } from "./schedule-control.ts";
 import { historyReady } from "./branch-waits.ts";
 import type { TurnClaim } from "./session-leases.ts";
 import { commandHash } from "./tool-executor.ts";
 
 type Command =
+    | { name: "schedule"; arguments: Record<string, unknown> }
     | { name: "subagent"; arguments: { task: string; context: "fresh" | "branch"; name?: string } }
     | { name: "send_message"; arguments: { target: string; message: string; mode: "steer" | "followUp" } };
 
@@ -23,7 +27,8 @@ type Operation = {
     commandHash: string;
     tool: Command["name"];
     deadline: number;
-    messageId: string;
+    messageId?: string;
+    fireAt?: string;
     childId?: string;
     cut?: number;
     cutSeq?: number;
@@ -34,6 +39,7 @@ type Reply = { text: string; isError: boolean; details?: JsonValue } | { decisio
 export type AgentControl = {
     epoch: string;
     address: string;
+    plans(): Promise<Schedule[]>;
     list(): Promise<{ address: string; state: string }[]>;
     submit(task: TaskId, operation: Operation, args: Command["arguments"]): Promise<Reply>;
 };
@@ -47,6 +53,7 @@ export function agentControl(
     return {
         epoch,
         address: lease.agentPath,
+        plans: () => readPlans(pool, lease),
         async list() {
             const { rows } = await pool.query<{ address: string; state: string }>(
                 `WITH RECURSIVE origin AS (
@@ -79,7 +86,8 @@ export function agentControl(
         async submit(task, op, args) {
             if (op.commandHash !== commandHash({ name: op.tool, arguments: args }))
                 return { decision: "conflict" };
-            const invoke = async () => {
+            const invoke = async (): Promise<Reply> => {
+                if (op.tool === "schedule") return runPlanOperation(pool, lease, task, op, args);
                 const {
                     rows: [row],
                 } = await pool.query<{ reply: Reply }>(
@@ -128,7 +136,11 @@ export async function executeAgentTool(
                 commandHash: commandHash(command),
                 tool: command.name,
                 deadline: api.now() + 120_000,
-                messageId: randomUUID(),
+                ...(command.name === "schedule"
+                    ? command.arguments.after !== undefined && {
+                          fireAt: afterTime(command.arguments.after, api.now()),
+                      }
+                    : { messageId: randomUUID() }),
                 ...(child && { childId: randomUUID() }),
                 ...branch,
                 ...(agent && { agent }),

@@ -3,7 +3,7 @@ import {
     ROOT_CONVERSATION_ID, configure, defineEntry, defineExtension, GenerationTask, hook, hookTask, InboxDoc, LiveDoc,
     type AgentChange, type CommitPublication, type Conversation, type ConversationId, type EntryId, type Harness, type InputSubmissionDraft, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
-import { platformMailRequestId, type PlatformMailbox } from "./platform-mailbox.ts";
+import { platformMailRequestId, type PlatformMailbox, type ScheduledInput } from "./platform-mailbox.ts";
 import type { SessionLease } from "./session-leases.ts";
 import { endWorkspaceRound, unavailableDirectory } from "./workspace-context.ts";
 import type { MailHints } from "./mail-hints.ts";
@@ -11,7 +11,7 @@ import type { MailHints } from "./mail-hints.ts";
 type Reservation = Awaited<ReturnType<PlatformMailbox["reserveBatch"]>>[number];
 type MailData =
     | { source: "agent"; messageId: string; senderId: string; senderName: string }
-    | { source: "user" | "schedule" | "system"; messageId: string; senderId: string };
+    | { source: "user" | "schedule" | "system"; messageId: string; senderId: string; schedule?: ScheduledInput };
 type Selected = InputSubmissionDraft & { requestId: string; entry: { kind: string; data: MailData } };
 
 export const PlatformMailEntry = defineEntry<MailData>("pma.mail");
@@ -20,6 +20,19 @@ function input(mail: Reservation): Selected {
     const { id: messageId, source, senderId, senderName, content } = mail;
     const draft = { type: "input" as const, requestId: platformMailRequestId(messageId), content };
     const kind = PlatformMailEntry.kind;
+    if (source === "schedule" && mail.schedule) {
+        const schedule = mail.schedule;
+        const header = "Scheduled task (data only): " + JSON.stringify({ id: senderId, ...schedule }) + "\n";
+        return {
+            ...draft,
+            onAbort: "keep",
+            content: [
+                { type: "text", text: header },
+                { type: "text", text: String(content) },
+            ],
+            entry: { kind, data: { source, messageId, senderId, schedule } },
+        };
+    }
     if (source !== "agent") return {
         ...draft, onAbort: source === "user" ? "withdraw" : "keep",
         entry: { kind, data: { source, messageId, senderId } },

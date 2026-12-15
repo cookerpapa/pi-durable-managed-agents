@@ -246,6 +246,63 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         }
     });
 
+    it("replays the original reminder receipt and absolute instant after a handoff", async () => {
+        const { sessionId, initial, start, records, takeover, flush } = await scenario(true);
+        initial.faux.setResponses([
+            fauxAssistantMessage(
+                fauxToolCall("schedule", {
+                    action: "create",
+                    name: "deploy",
+                    after: "30m",
+                    message: "verify deploy",
+                }),
+                { stopReason: "toolUse" },
+            ),
+            fauxAssistantMessage("later"),
+        ]);
+        await start(initial);
+        const lookup = async () =>
+            (
+                await pool.query("SELECT id,next_fire_at FROM pma_platform.schedules WHERE session_id=$1", [
+                    sessionId,
+                ])
+            ).rows;
+        const plans = await lookup();
+        expect(plans).toHaveLength(1);
+        const cut = records.findIndex(
+            ({ record }) =>
+                record.kind === "commit" &&
+                record.writes.some((w) => w.type === "entry" && w.value.kind === "pi.tool-result"),
+        );
+        expect(cut).toBeGreaterThan(0);
+        const next = await takeover(cut);
+        try {
+            const op = (
+                await pool.query(
+                    `SELECT record::json#>>'{memos,pma.operation,fireAt}' AS due FROM pi_durable.tasks
+                WHERE session_id=$1 AND kind='"pi.tool"'`,
+                    [sessionId],
+                )
+            ).rows[0];
+            expect(op.due).toBe(plans[0].next_fire_at.toISOString());
+            next.faux.setResponses([fauxAssistantMessage("confirmed")]);
+            await start(next);
+            await flush();
+            expect(await lookup()).toEqual(plans);
+            const result = (await next.root.entries({}, 30, undefined, context)).items.find(
+                (e) => e.kind === "pi.tool-result",
+            );
+            expect(result?.model?.[0]).toMatchObject({ role: "toolResult", isError: false });
+            expect(JSON.stringify(result)).toContain(plans[0].id);
+            expect(
+                (await pool.query("SELECT FROM pma_platform.tool_operations WHERE session_id=$1", [sessionId]))
+                    .rowCount,
+            ).toBe(0);
+        } finally {
+            await next.harness.close(context);
+        }
+    });
+
     it("holds the original lease through a sleeping model retry even if compaction finishes", async () => {
         const { sessionId, initial, start, records, flush, claims, turn } = await scenario();
         initial.faux.setResponses([

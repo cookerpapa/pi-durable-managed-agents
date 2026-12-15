@@ -55,6 +55,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | POST `/sessions/{id}/prune` | Keep through the selected answer. Send `position`, the displayed snapshot's `revision` and a fresh UUID `requestKey` |
 | GET or POST `/sessions/{id}/agent` | Read or update this Session's model, thinking level and custom instructions |
 | POST `/sessions/{id}/workspace` | Select workspaceId and cwd while idle. Omitting them selects Default and /workspace |
+| GET or POST `/sessions/{id}/schedules` | List the assigned Session's schedules or submit a schedule command |
 | POST `/sessions/{id}/stop` or `/sessions/{id}/continue` | Supply the original turnId |
 
 First delivery commits the Session, ownership, inbox entry and queued Turn together. Retry the original request with both IDs. The service gets sender identity from the login. A child or manual fork inherits assignment. The chosen workspace must belong to the same tenant and user. Sessions sharing a workspace use the same files. The working directory is a starting directory inside the volume. The runtime contract allows at most one writable sandbox at a time per workspace. The resource manager selects the provider and environment version at allocation time. This service does not provision a VM or check that the directory exists.
@@ -229,6 +230,24 @@ A version mismatch at admission is rejected. A synchronous PG transaction record
 Run `node src/main.ts history-gc` to inspect candidates. Schedule `node src/main.ts history-gc --apply` against the migrated primary to collect them. Each invocation processes up to `PMA_GC_BATCHES` transactions (default 100), each targeting one idle source and up to 512 data rows. The grace period is seven days from the latest completed release affecting a source. Completion receipts are available until collection. Repeat the job for remaining work. No independent Kafka deletion runs here.
 
 Only Entries outside every retained range can be collected. Retired runtime state can be released independently of pinned Entries. A retired Session keeps its last fencing row to reject late writes and reuse of the address. On surviving Sessions, removed user inputs retain their request keys without content. Reusing a removed key fails with `PMA06`. An unavailable address or conflicting edit fails admission with `PMA05`. Collection conservatively retains active Session documents, allocated-ID guards and task records without a provably removed result. History editing provides conversation visibility and eventual reclamation, with no guarantee of immediate physical erasure.
+
+## Scheduled mail
+
+Open **定时任务** in an existing Session. Choose a one-time reminder, daily, Monday through Friday or a custom cron rule. The browser uses local time for the one-time picker. The API returns UTC instants. In a live stream `schedules.changed` signals the open schedule list to refresh. A reconnect reloads it too.
+
+The Pi tool `schedule` and the authenticated Session endpoint use the same actions. The target is always the current agent. A child manages its own plans. Neither delegation nor a manual fork copies them. A history cut preserves the surviving Session's plans. Session retirement removes its plans.
+
+```json
+{"action":"create","name":"review","cron":"0 9 * * 1-5","timezone":"Asia/Shanghai","message":"Review yesterday's changes.","mode":"followUp"}
+```
+
+- Use exactly one of `after` (positive integer minutes, hours or days such as `30m`), `at` (ISO with offset or Z), or `cron` (five numeric fields with an IANA timezone). The minimum recurring interval is five minutes. Omitted mode defaults to `followUp`. Both `steer` and `followUp` work.
+- Use `list` to inspect plans. For `update`, `pause`, `resume` and `delete`, supply either the UUID in `id` or the exact `name`. An update can change instructions, mode, timing and name via `renameTo`. The quota is 32 named plans per Session, including paused plans and delivered one-time reminders. Delete obsolete plans to free capacity.
+- Agent mutations use the active Turn lease, fencing, Stop checks and operation receipts. The original absolute deadline of a relative reminder is saved in the Pi Task memo. User and agent changes serialize with delivery under the Session lock.
+- The existing Turn timer host checks the indexed due times once per second by default. One query finds up to 128 candidates. Compute calendar times outside locks, then recheck the rule and original time under lock. A synchronous transaction posts the scheduled mail and advances the rule. Only the latest missed recurring occurrence is eligible after downtime. A pending or reserved letter, or an unfinished Pi Submission for the previous occurrence, skips this cycle. A one-time reminder is marked delivered once it reaches the mailbox. Actual model execution can start later.
+- Pausing a plan stops future mail. Resuming a recurring plan starts with its next future occurrence. An overdue one-time reminder becomes eligible on resume. Editing or deleting a plan leaves delivered mail intact. Session Stop keeps incoming mail pending until the user resumes. The adopted Entry includes the plan name, timezone and scheduled instant. Unavailable workspaces and disabled membership prevent admission.
+
+Run the matched release with all timer hosts, API, Workers and database on the same revision. To roll back, stop the timer hosts and drain active work first. Preserve the schedules and mailbox together. Old releases cannot interpret scheduled mail snapshots. Use a matching database and log position for a full rollback.
 
 ## Platform mailbox
 

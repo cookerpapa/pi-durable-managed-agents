@@ -2,7 +2,7 @@ import type { Pool } from "pg";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 import { PlatformMailEntry } from "./platform-mail-delivery.ts";
-import { PlatformMailbox } from "./platform-mailbox.ts";
+import { PlatformMailbox, type ScheduledInput } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
 import type { WorkspaceChoice } from "./turn-record.ts";
 import { unavailableDirectory } from "./workspace-context.ts";
@@ -17,6 +17,7 @@ export type TranscriptEntry = { position: number } & (
           type: "input";
           source: "user" | "schedule" | "agent" | "system";
           messageId?: string;
+          schedule?: ScheduledInput;
           senderName?: string;
           senderSessionId?: string;
           text: string;
@@ -46,9 +47,10 @@ export function displayEntry(entry: EntryRecord, local = true): TranscriptEntry 
     if (PlatformMailEntry.is(entry) && m?.role === "user") {
         const { source, messageId } = entry.data;
         const named = entry.data.source === "agent" ? entry.data.senderName : undefined;
-        const body = named && Array.isArray(m.content) ? m.content.slice(1) : m.content;
+        const schedule = entry.data.source==="schedule" ? entry.data.schedule : undefined;
+        const body = (named || schedule) && Array.isArray(m.content) ? m.content.slice(1) : m.content;
         return { position, type: "input", messageId, source, senderName: named, text: visibleText(body),
-            ...(local && named && { senderSessionId: entry.data.senderId }) };
+            ...(schedule && {schedule}), ...(local && named && { senderSessionId: entry.data.senderId }) };
     }
     if (entry.kind === "pi.user" && m?.role === "user")
         return { position, type: "input", source: "user", text: visibleText(m.content) };

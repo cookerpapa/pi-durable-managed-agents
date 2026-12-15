@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
     ArrowDown,
     ArrowUpLeft,
     ArrowUp,
+    CalendarClock,
     ChevronDown,
     CornerRightUp,
     Folder,
@@ -22,6 +23,8 @@ import type { AgentSelection, AgentSettings, ModelChoice, Mail, Mode, Session, W
 import { api, explain, Refusal, useFeed } from "./feed.ts";
 import { WorkspaceFiles } from "./WorkspaceFiles.tsx";
 import { Logo, Thread } from "./Thread.tsx";
+
+const Schedules = lazy(() => import("./Schedules.tsx"));
 
 type Settings = { workspaceId: string; cwd: string };
 type Attempt = Settings & {
@@ -514,6 +517,7 @@ export function Chat({
     const [error, fail] = useState("");
     const [busy, wait] = useState(false);
     const [workspace, choose] = useState(false);
+    const [showPlans, plans] = useState(false);
     const [files, browse] = useState<string>();
     const [instructions, customize] = useState<string>();
     const local = draft.agent ?? {
@@ -721,6 +725,11 @@ export function Chat({
                     <ChevronDown />
                 </button>
                 <span className="fill" />
+                {path && (
+                    <button className="browse plans-open" title="定时任务" aria-label="定时任务" onClick={()=>plans(true)}>
+                        <CalendarClock /><span>定时任务</span>
+                    </button>
+                )}
                 {filesEnabled && name && (
                     <button
                         className="browse"
@@ -852,6 +861,13 @@ export function Chat({
                     </div>
                 </div>
             </div>
+            {path && showPlans && (
+                <Dialog title="定时任务" close={()=>plans(false)}>
+                    <Suspense fallback={<p className="muted">正在读取计划…</p>}>
+                        <Schedules path={path+"/schedules"} version={live.plansVersion} paused={!!status?.paused} />
+                    </Suspense>
+                </Dialog>
+            )}
             {instructions !== undefined && (
                 <Instructions
                     text={instructions}

@@ -24,6 +24,14 @@ Every second the adapter checks `pi_durable.sessions.next_seq` in one query per 
 
 Rebuild waits from native Tasks on takeover. Discard local waits on cancellation, expiry or loss of ownership. When projecting an ordered `work_parked`, the existing park check requeues the original Turn if its history dependency is met. This requires no Projector subscription, per-batch progress trigger, new wait table, column or index.
 
+## Scheduled delivery
+
+A schedule belongs to one Session. Its unique name, message, timing and next occurrence live in PostgreSQL. Agent changes use the current claim and tool receipt. Resolve a relative time once in the Pi operation memo. Users manage their own schedules through the Session API. Neither delegation nor a manual fork copies schedules.
+
+The existing timer host runs an independent due scan. Lock each due plan and Session, send through accept_mail and advance the plan in one synchronous transaction. The occurrence key is the planned UTC instant. The most recent mailbox row and native Submission determine whether work is unfinished. Skip an overlapping recurrence and coalesce downtime to the latest due occurrence. Stop holds deliveries for explicit continuation. A plan pause affects future sends only. Retiring a Session deletes its plans. Adopted mail retains its original schedule label and time.
+
+Use [cron-parser 5.10.7](https://github.com/harrisiirak/cron-parser/releases/tag/v5.10.7) (MIT) for timezone-aware forward and reverse calendar arithmetic. Its [iterator](https://github.com/harrisiirak/cron-parser/blob/v5.10.7/src/CronExpression.ts) bounds date searches and exposes minute fields for interval validation. [Croner](https://github.com/Hexagon/croner) (MIT) also provides in-process scheduling. We need only calendar evaluation and keep ownership, retry and crash recovery with PG. Export schedules as rows. Drain timers before downgrading and retain the rows and mail keys together.
+
 ## History and scheduling
 
 `agent_links` records parentage. `history_links` records the visible Entry ranges. Branches share visible ancestor Entries through the parent model request's cutoff. Each child's new objects start above the inherited range, while its native commits start at one. The child takes the source agent configuration at the cutoff and starts fresh execution and provider state. Fresh children have no inherited Entries. Protect referenced history for the lifetime of the branch.

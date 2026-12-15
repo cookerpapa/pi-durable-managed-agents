@@ -8,6 +8,7 @@ import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { AgentSettings } from "./turn-record.ts";
+import { manageSchedule } from "./schedules.ts";
 import { changeSettings, type SessionDefaults } from "./agent-settings.ts";
 import { userInstructions } from "./agent-harness.ts";
 
@@ -403,6 +404,11 @@ export class TenantControl {
                     ).rows[0];
             }
             if (resource !== "sessions") throw new ControlError(404);
+            if (parts.length === 3 && operation === "schedules") {
+                const session = uuid(target);
+                await ownSession(db, actor, session);
+                return manageSchedule(db, session, method === "GET" ? { action: "list" } : body);
+            }
             if (method === "GET" && parts.length === 1) return sessionList(db, actor);
             if (method === "GET" && parts.length === 3 && operation === "family")
                 return sessionList(db, actor, uuid(target));

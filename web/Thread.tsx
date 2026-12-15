@@ -84,7 +84,16 @@ function Tool({ call, running, nav }: { call: ToolPart; running: boolean; nav: N
     const created = name === "subagent";
     const mail = name === "send_message";
     const destination = agentLink(nav, result?.agentSessionId, created);
-    const verb = created ? "创建 Agent" : mail ? "发送消息" : name === "list_agents" ? "查看 Agent 列表" : name;
+    const verb =
+        name === "schedule"
+            ? "定时任务"
+            : created
+              ? "创建 Agent"
+              : mail
+                ? "发送消息"
+                : name === "list_agents"
+                  ? "查看 Agent 列表"
+                  : name;
     const hint =
         destination?.address ?? args?.command ?? args?.path ?? args?.name ?? args?.target ?? args?.task;
     const Icon = created
@@ -172,8 +181,19 @@ function EntryRow({
                 </>
             );
         const sender = agentLink(nav, item.senderSessionId);
-        const label =
-            item.senderName || { agent: "其他 Agent", schedule: "定时任务", system: "系统通知" }[item.source];
+        const planned = item.schedule;
+        const label = planned
+            ? "定时任务 · " +
+              planned.name +
+              " · " +
+              new Date(planned.scheduledAt).toLocaleString("zh-CN", {
+                  timeZone: planned.timezone,
+                  dateStyle: "medium",
+                  timeStyle: "short",
+              }) +
+              " " +
+              planned.timezone
+            : item.senderName || { agent: "其他 Agent", schedule: "定时任务", system: "系统通知" }[item.source];
         return (
             <div className="mail-note">
                 <strong>

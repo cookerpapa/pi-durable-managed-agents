@@ -82,10 +82,11 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            tree: boolean; agentCommands: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            schedules: boolean; tree: boolean; agentCommands: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
-            SELECT to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
+            SELECT to_regclass('pma_platform.schedules') IS NOT NULL AS schedules,
+                to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
                 to_regprocedure('pma_platform.run_agent_tool(uuid,bigint,jsonb,bigint,uuid,json)') IS NOT NULL AS "agentCommands",
                 to_regclass('pma_platform.workspace_allocations') IS NOT NULL AS sandboxes,
                 to_regclass('pma_platform.turns') IS NOT NULL AS base,
@@ -176,6 +177,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 THEN RAISE EXCEPTION 'Drain Turns, outstanding jobs, fences and edits before switching agent tools'; END IF;
             END $$;
         `);
+        if (!schema.schedules) await install("schedules");
         if (!schema.tree) await install("agent-tree");
         if (!schema.tenants || !schema.session_events || !schema.agentCommands || !schema.tree) {
             await install("turn-stop");

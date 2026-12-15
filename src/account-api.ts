@@ -6,6 +6,7 @@ import { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { SessionEvents } from "./session-events.ts";
 import type { LiveAccess } from "./live-session.ts";
 import { fileClient, type FileService } from "./file-transfer.ts";
+import { ScheduleError } from "./schedule-time.ts";
 import { serveWeb } from "./web.ts";
 import { transcriptPage } from "./transcript.ts";
 
@@ -103,7 +104,7 @@ export function createAccountServer(
             if (res.headersSent || res.destroyed) return res.destroy();
             const code = (error as { code?: string })?.code;
             res.statusCode =
-                error instanceof ControlError
+                error instanceof ControlError || error instanceof ScheduleError
                     ? error.status
                     : code === "PMA07"
                       ? 403

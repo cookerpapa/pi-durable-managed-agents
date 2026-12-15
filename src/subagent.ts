@@ -14,6 +14,7 @@ import {
     type ToolExecutionApi,
 } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
+import { scheduleTool } from "./schedule-tool.ts";
 import { createSendMessageTool, originalCall } from "./send-message.ts";
 
 export const childInstructions = [
@@ -141,6 +142,7 @@ export function createSubagentExtension(storage: Storage, control: AgentControl)
                 },
             }),
             createSendMessageTool(storage, control),
+            scheduleTool(control),
         ],
     });
 }

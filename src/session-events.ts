@@ -120,6 +120,13 @@ export class SessionEvents {
         client.once("end", lost);
         client.on("notification", ({ channel, payload }) => {
             if (!payload || this.listener?.client !== client) return;
+            if (channel === "pma_schedule_changed") {
+                for (const viewer of this.viewers.get(payload) ?? []) {
+                    if (viewer.transcript && !viewer.initial)
+                        write(viewer, "event: schedules.changed\ndata: {}\n\n");
+                }
+                return;
+            }
             if (channel === "pma_session_changed") {
                 const [id, root] = payload.split(":");
                 this.changed(id);
@@ -142,7 +149,7 @@ export class SessionEvents {
         const ready = client
             .connect()
             .then(() =>
-                client.query("LISTEN pma_mail_read; LISTEN pma_session_changed; LISTEN pma_stream_revoked"),
+                client.query("LISTEN pma_mail_read; LISTEN pma_session_changed; LISTEN pma_schedule_changed; LISTEN pma_stream_revoked"),
             )
             .catch((error) => {
                 lost();

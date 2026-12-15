@@ -42,6 +42,7 @@ export function useFeed(path: string | null, unavailable: () => void, family: (m
     const [feed, setFeed] = useState<Feed | null>(null);
     const [status, setStatus] = useState<Status>();
     const [offline, setOffline] = useState(false);
+    const [plansVersion, refreshPlans] = useState(0);
     const [olderError, setOlderError] = useState(false);
     const [loading, setLoading] = useState(false);
     const pending = useRef(new Set<string>());
@@ -83,7 +84,11 @@ export function useFeed(path: string | null, unavailable: () => void, family: (m
             const params = new URLSearchParams({ live: "1" });
             for (const id of [...pending.current].slice(0, 128)) params.append("pending", id);
             source = new EventSource("/v1/" + path + "/events?" + params);
-            source.addEventListener("open", changed);
+            source.addEventListener("open", () => {
+                changed();
+                refreshPlans((n) => n + 1);
+            });
+            source.addEventListener("schedules.changed", () => refreshPlans((n) => n + 1));
             source.addEventListener("family.changed", changed);
             source.addEventListener("session.state", (e) => {
                 setStatus(JSON.parse(e.data));
@@ -169,5 +174,5 @@ export function useFeed(path: string | null, unavailable: () => void, family: (m
             setLoading(false);
         }
     }, [before, path]);
-    return { feed, status, offline, olderError, loading, earlier, reconnect };
+    return { feed, status, plansVersion, offline, olderError, loading, earlier, reconnect };
 }

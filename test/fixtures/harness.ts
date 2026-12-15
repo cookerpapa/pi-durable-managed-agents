@@ -22,9 +22,10 @@ export { context };
 export const echoAgentOperation: AgentControl = {
     epoch: "1",
     address: "main",
+    async plans() {return []},
     async list() { return [{ address: "main", state: "running" }]; },
     async submit(_task, op) {
-        return { text: "ok", isError: false, details: { id: op.id, messageId: op.messageId, child: op.childId ?? null } };
+        return { text: "ok", isError: false, details: { id: op.id, messageId: op.messageId ?? null, child: op.childId ?? null } };
     },
 };
 export type Target = { kind: "sqlite"; path: string } | { kind: "postgres"; sessionId: string };

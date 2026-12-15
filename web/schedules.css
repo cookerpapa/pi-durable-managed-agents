@@ -1,0 +1,118 @@
+dialog:has(.plans) {
+    width: min(530px, 94vw);
+    padding: 24px;
+    max-height: 90dvh;
+    overflow-y: auto;
+}
+.plans {
+    margin-top: 16px;
+    overflow-wrap: anywhere;
+}
+.plan-toolbar {
+    margin: 12px 0;
+}
+.plan-empty {
+    padding: 40px 6px;
+    display: grid;
+    justify-items: center;
+    gap: 9px;
+    background: var(--paper);
+    border-radius: 12px;
+    color: var(--dim);
+    font-size: 13px;
+}
+.plan-empty svg {
+    height: 28px;
+    width: 28px;
+    color: var(--accent);
+}
+.plan-empty strong {
+    font-size: 15px;
+    color: var(--ink);
+}
+.plans .tiny {
+    line-height: 1.65;
+}
+.plan-item,
+.plan-note {
+    border-radius: 13px;
+    border: 1px solid var(--edge);
+    padding: 14px;
+    margin-top: 10px;
+}
+.plan-item .muted,
+.plan-item .ok {
+    font-size: 12px;
+    flex: none;
+}
+.plan-body {
+    white-space: pre-wrap;
+    max-height: 128px;
+    overflow-y: auto;
+    margin: 9px 0;
+}
+.plan-actions {
+    border-top: 1px solid var(--edge);
+    padding-top: 9px;
+    gap: 16px;
+    color: #575a69;
+    font-size: 13px;
+}
+.plan-actions button {
+    gap: 5px;
+    flex: none;
+}
+.plan-actions svg {
+    width: 14px;
+}
+.plan-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: 12px;
+}
+.plans textarea {
+    border: 1px solid #dcdde4;
+    font: inherit;
+    font-weight: 400;
+    resize: vertical;
+    padding: 10px;
+    border-radius: 9px;
+    min-height: 80px;
+    max-height: 28vh;
+}
+.plans input,
+.plans select,
+.plans textarea,
+.plans label {
+    box-sizing: border-box;
+    min-width: 0;
+    width: 100%;
+}
+.plans form {
+    gap: 12px;
+}
+.plan-note {
+    font-size: 13px;
+    color: #88591d;
+    background: #fffaf1;
+}
+@media (max-width: 780px) {
+    .plans-open span {
+        display: none;
+    }
+    .plans-open {
+        padding: 6px;
+    }
+}
+@media (max-width: 460px) {
+    .plan-grid {
+        grid-template-columns: 1fr;
+    }
+    dialog:has(.plans) {
+        padding: 18px;
+    }
+    .plans .primary,
+    .plans .secondary {
+        padding: 7px 12px;
+    }
+}
