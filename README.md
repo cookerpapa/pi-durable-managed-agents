@@ -156,6 +156,8 @@ The Worker streams text and thinking to Pi and forwards tool calls with the succ
 
 ## Subagents
 
+This section describes the current implementation. [ADR-0002](docs/adr/0002-platform-turn-admission.md#agent-tools-and-branch-waits) records the approved change to direct execution and on-demand branch polling.
+
 Each managed agent has its own Session UUID, root Conversation, Turn, workspace choice and execution lease. The Worker installs `createSubagentExtension(storage)`. Use `openAgentHarness` for managed storage. On first opening a child, it initializes the root before running Pi so Pi discovers inherited history and its compaction boundary.
 
 `subagent` takes a task, an optional name unique within the agent family, and a context mode.

@@ -2,9 +2,23 @@
 
 Each managed agent has a physical Session, root Conversation, Kafka writer epoch and at most one active Turn. A Turn freezes that agent's workspace. Each new Pi run applies its Conversation's settings with the input. An interrupted run resumes with the committed settings. A steer keeps the current run's settings.
 
-Delegation and send_message return a submission acknowledgment. Only a successful, admitted native Tool Result can create a child or deliver mail. An ordered projection applies both in the sender transaction, including the partition cursor. PostgreSQL queues the recipient independently. A sender never waits for a child slot, final answer or delivery confirmation. Business failures send a system steer to the origin. Infrastructure failures roll back the transaction.
+## Agent tools and branch waits
 
-The management parent and the optional immutable branch cutoff live in agent_links. Branches share visible ancestor Entries through that cutoff. Each child's new objects start above the inherited range, while its native commits start at one. The child takes the source agent configuration at the cutoff and starts fresh execution and provider state. Fresh children have no inherited Entries. Protect referenced history for the lifetime of the branch.
+**Accepted, pending implementation.** The [current runtime](../../README.md#subagents) projects Tool Results to create children and deliver mail before parking the sender. At cutover, remove those effects from projection.
+
+After Pi records the operation ID, the Worker's trusted agent tool adapter calls a restricted PostgreSQL function. The function checks the lease, fencing, Stop, deadline and permissions, then commits the change and its receipt together with synchronous commit enabled. Retries use the original operation ID and deadline with the current lease. A completed operation returns its stored result.
+
+`subagent` succeeds once the child, initial mail and queued Turn commit. Its execution proceeds independently. `send_message` confirms mailbox delivery. Adoption is a later event. Return name conflicts and unavailable recipients as tool errors without a second failure letter.
+
+Try creation immediately. Only a `branch` whose history has yet to reach PostgreSQL waits. End the transaction without reserving a name or creating a child. Pi parks the tool Task with the model request's cutoff Entry ID, its Session commit sequence, operation ID and original deadline.
+
+Every second the adapter checks `pi_durable.sessions.next_seq` in one query per Worker for the distinct parent Sessions with waiting tasks. Skip empty batches and overlapping queries. When `next_seq > cutoff_commit_seq`, signal each matching wait once, even if Pi republishes the sleeping Task. The control function rechecks authority and exact Entry visibility on retry. The original cutoff stays fixed even if projection advances further.
+
+Rebuild waits from native Tasks on takeover. Discard local waits on cancellation, expiry or loss of ownership. When projecting an ordered `work_parked`, the existing park check can requeue the original Turn if its history dependency is met. This requires no Projector subscription, per-batch progress trigger, new wait table, column or index.
+
+## History and scheduling
+
+`agent_links` records parentage. `history_links` records the visible Entry ranges. Branches share visible ancestor Entries through the parent model request's cutoff. Each child's new objects start above the inherited range, while its native commits start at one. The child takes the source agent configuration at the cutoff and starts fresh execution and provider state. Fresh children have no inherited Entries. Protect referenced history for the lifetime of the branch.
 
 The existing deferred PostgreSQL triggers settle a Turn when all native Tasks and mail reservations are finished, or requeue the same Turn after a projected writer fence.
 
@@ -18,4 +32,4 @@ The accounts service offers an operator-selected subset of the Worker's Pi model
 
 ## Session and history boundaries
 
-A managed address selects the Session root. Native Conversations still belong to the SDK. Before a park changes the Turn, the same projection transaction runs earlier deferred agent deliveries. A tool that rewrites text must carry the effective value with its receipt. A continuation requires an abort of an adopted root submission in the targeted Turn, or waiting mail. Session claims bind their storage path before any native writes. A branch retains a read-only source prefix independently of management membership. A user fork starts a separate family.
+A managed address selects the Session root. Native Conversations still belong to the SDK. A tool that rewrites text must carry the effective value with its receipt. A continuation requires an abort of an adopted root submission in the targeted Turn, or waiting mail. Session claims bind their storage path before any native writes. A branch retains a read-only source prefix independently of management membership. A user fork starts a separate family.
