@@ -1,3 +1,5 @@
+import type { ImageContent } from "@earendil-works/pi-ai";
+import { readImage } from "./read-image.ts";
 import type { Context } from "@earendil-works/chord/context";
 import {
     defineSignal,
@@ -39,7 +41,7 @@ export function isReplyWait(record: {
     );
 }
 
-type JobReply = string | { text: string; isError: boolean; details?: ToolExecutionResult["details"]; unavailableDirectory?: WorkspaceChoice };
+type JobReply = string | { text: string; isError: boolean; image?: ImageContent; details?: ToolExecutionResult["details"]; unavailableDirectory?: WorkspaceChoice };
 
 function toolResult(reply: JobReply | undefined, missing: string): ToolExecutionResult {
     if (typeof reply === "object" && reply.isError && reply.unavailableDirectory) {
@@ -49,6 +51,12 @@ function toolResult(reply: JobReply | undefined, missing: string): ToolExecution
             details: { unavailableDirectory: reply.unavailableDirectory },
             control: { terminate: true },
         };
+    }
+    if (typeof reply === "object" && reply.image && !reply.isError) {
+        const image = readImage(reply.image);
+        if (!image || Buffer.byteLength(reply.text) > 40 * 1024)
+            return { output: [{ type: "text", text: "Invalid or oversized image reply." }], isError: true };
+        return { output: [image, { type: "text", text: reply.text }], isError: false };
     }
     const text = typeof reply === "string" ? reply : reply?.text ?? missing;
     return { output: [{ type: "text", text }], isError: reply === undefined || (typeof reply !== "string" && reply.isError),

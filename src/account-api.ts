@@ -9,7 +9,7 @@ import { fileClient, type FileService } from "./file-transfer.ts";
 import { ScheduleError } from "./schedule-time.ts";
 import { catalogEndpoint } from "./catalog-client.ts";
 import { serveWeb } from "./web.ts";
-import { transcriptPage } from "./transcript.ts";
+import { transcriptImage, transcriptPage } from "./transcript.ts";
 
 async function parseBody(req: IncomingMessage) {
     if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
@@ -83,6 +83,18 @@ export function createAccountServer(
             if (!files) throw new ControlError(404);
             const owner = { ...actor, loginId: identity.loginId, workspaceId: uuid(path[4]) };
             return files(req, res, owner, path[5] === "download");
+        }
+        if (method === "GET" && path.length === 7 && path[3] === "sessions" && path[5] === "images") {
+            const position = Number(path[6]);
+            if (!Number.isSafeInteger(position) || position < 1) throw new ControlError(400);
+            const image = await transcriptImage(options.pool, actor, uuid(path[4]), position);
+            res.writeHead(200, {
+                "Content-Type": image.mimeType,
+                "X-Content-Type-Options": "nosniff",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            }).end(Buffer.from(image.data, "base64"));
+            return;
         }
         if (method === "GET" && path.length === 6 && path[3] === "sessions") {
             const query = new URLSearchParams(req.url?.split("?")[1]);

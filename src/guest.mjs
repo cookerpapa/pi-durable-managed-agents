@@ -48,20 +48,43 @@ function bash(script) {
         });
     });
 }
-async function read(path) {
+async function read(path, limits) {
     const file = await open(path, "r");
     try {
         const st = await file.stat();
-        if (!st.isFile() || st.size > fileLimit) throw Error("Expected a regular text file up to 2 MiB");
-        const data = Buffer.alloc(fileLimit + 1);
+        const max = limits ? 32 * 1024 * 1024 : fileLimit;
+        if (!st.isFile() || st.size > max)
+            throw Error(limits ? "Expected a regular file up to 32 MiB for images or 2 MiB for text" : "Expected a regular text file up to 2 MiB");
+        const data = Buffer.alloc(st.size + 1);
         let n = 0;
         while (n < data.length) {
             const { bytesRead } = await file.read(data, n, data.length - n);
             if (!bytesRead) break;
             n += bytesRead;
         }
-        if (n > fileLimit || data.subarray(0, n).includes(0)) throw Error("Unsupported binary or oversized file");
-        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data.subarray(0, n));
+        if (n !== st.size) throw Error("File size changed while reading");
+        const bytes = data.subarray(0, n);
+        if (limits) {
+            const base = "file:///opt/pma/node_modules/@earendil-works/pi-durable/dist/";
+            const { detectSupportedImageMimeType, imageDimensions } = await import(base + "tools/image.js");
+            const type = detectSupportedImageMimeType(bytes);
+            if (type) {
+                const dimensions = imageDimensions(bytes, type);
+                if (dimensions && dimensions.width * dimensions.height > 64_000_000)
+                    throw Error("Image exceeds 64 megapixels");
+                const { createNodePiImages } = await import(base + "images/pi-images/node.js");
+                const processor = await createNodePiImages({ worker: false });
+                const prepared = await processor.prepare(bytes, type, limits);
+                if (!prepared || prepared.data.length > limits.maxBytes) throw Error("Unable to decode image within model limits");
+                const { data, mimeType, resized } = prepared;
+                let text = "Read image file [" + mimeType + "].";
+                if (resized) text += " Resized from " + resized.from.width + "x" + resized.from.height
+                    + " to " + resized.to.width + "x" + resized.to.height + ".";
+                return { text, isError: false, image: { type: "image", mimeType, data } };
+            }
+        }
+        if (n > fileLimit || bytes.includes(0)) throw Error("Unsupported binary or oversized file");
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     } finally {
         await file.close();
     }
@@ -110,7 +133,8 @@ async function run() {
         case "write":
             return write(args.path, args.content);
         case "read": {
-            const text = await read(args.path);
+            const text = await read(args.path, command.imageLimits);
+            if (typeof text !== "string") return text;
             const index = (args.offset ?? 1) - 1;
             const lines = text.split("\n");
             if (index >= lines.length) throw Error("Offset past end of file");

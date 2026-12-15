@@ -768,7 +768,7 @@ export function Chat({
                     <h1>今天想做什么？</h1>
                 </div>
             ) : feed ? (
-                <Thread live={live} feed={feed} nav={{ current: session!, tree, open }}
+                <Thread live={live} feed={feed} nav={{ current: session!, tree, open, sessionPath: path }}
                     edit={active || frozen ? undefined : history} />
             ) : (
                 <div className="empty muted">{offline ? "连接已断开，正在重试…" : "正在加载会话…"}</div>

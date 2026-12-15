@@ -6,6 +6,12 @@ This prototype runs Pi Durable 1.10.0 with direct PostgreSQL and Kafka-backed im
 
 Use the [sandbox runbook](docs/sandboxes.md) to start the private execution service and enable Bash, read, write and edit on Workers. [Workspace ownership](docs/adr/0004-workspace-sandboxes.md) covers shared compute, persistence, handoff and idle expiry. Pure conversation does not allocate a VM.
 
+### Read images
+
+Upload through **文件**, use **引用** to put the workspace path in a message and ask the Agent to read it. A remote `read` of a supported image returns the pixels to a vision-capable model. The Guest preserves originals that meet the model limits and otherwise prepares a smaller image. Expand the confirmed tool result to see the version the Agent read. Click the preview to open it at its stored size.
+
+The existing Pi tool result retains this version even if the file changes. Forks share visible history. After compaction, images outside the kept range no longer accompany model requests. This does not delete the underlying Entry. The workspace remains the place to keep the source file. [Read limits and image deployment](docs/sandboxes.md#reading-images) · [Decision 6](docs/adr/0006-read-images.md)
+
 ## Skills and public development networking
 
 New managed sandboxes have outbound public IPv4 access with private ingress. Read the [sandbox network and image requirements](docs/sandboxes.md#public-ipv4-and-private-ingress) before upgrading. A program in the Guest can transmit workspace data to a public server. Only run trusted projects and install packages from trusted authors.
@@ -88,6 +94,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId, cwd and agent settings |
 | POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content. Include the displayed workspaceId and cwd to reject a stale choice on a fresh request with 409 |
 | GET `/sessions/{id}/messages` | Confirmed transcript and pending user mail. Pass `before` from the previous response for an older page |
+| GET `/sessions/{id}/images/{position}` | Fetch the raster image from a visible, confirmed read result with `image: true`. Position is the tool result Entry ID. Requires the same login and workspace-independent Session access as the transcript. Unavailable or excluded positions return 404. |
 | GET `/sessions/{id}/events` | Authenticated server-sent events for session state and read receipts. Repeat `pending` for unresolved message UUIDs |
 | POST `/sessions/{id}/mail` | Modify the signed-in user's pending mail or recover withdrawn inputs as described below |
 | POST `/sessions/{id}/fork` | Choose a confirmed answer by `position` in an idle Session. Supply a fresh `sessionId` for the new independent Session |
@@ -400,7 +407,7 @@ For a one-click continuation, use `continuationOffer(sessionId)` after Stop sett
 
 For the 1.10.0 upgrade, check `PMA_MODEL_ID` and saved model settings against the pinned provider catalog. For example, the new default OpenAI catalog omits `gpt-4`. Drain old writers and run `migratePostgres` before starting the new roles together. The migration updates the Task status constraint, document delta checks and Turn settlement function. A resident sleeping Task keeps its lease until it resumes or the Worker hands off the Turn. Drain old writers and upgrade all readers before enabling the new `work_parked` Kafka record. Keep old binaries out of the upgraded deployment once it starts writing the new task and document versions.
 
-Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on the Worker, Projector, and fence publisher. The scheduler only needs the topic name. Create the topic with a fixed partition count, replication factor 3, and `min.insync.replicas=2`. The Projector and fence publisher run as separate roles with the same `PMA_DATABASE_URL`.
+Set `PMA_KAFKA_BROKERS` (comma-separated broker addresses) and `PMA_KAFKA_TOPIC` on the Worker, Projector, and fence publisher. The scheduler only needs the topic name. Create the topic with a fixed partition count, replication factor 3, `min.insync.replicas=2` and `max.message.bytes` of at least 6291456. Before enabling image reads, raise a smaller existing limit on this topic. Preserve higher limits. The Projector and fence publisher run as separate roles with the same `PMA_DATABASE_URL`.
 
 ```sh
 node src/main.ts projector

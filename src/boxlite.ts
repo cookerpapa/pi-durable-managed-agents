@@ -123,7 +123,7 @@ export async function boxliteProvider(options: {
                 null,
                 Math.ceil(process.timeout / 1000),
                 "/",
-                262144,
+                process.imageRead ? 6 * 1024 * 1024 : 262144,
             );
             if (result.exitCode !== 0 || result.stdoutTruncated) throw Error("No complete Guest reply");
             return result.stdout;

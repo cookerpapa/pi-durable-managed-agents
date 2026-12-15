@@ -80,6 +80,7 @@ type ToolPart = Extract<Extract<Row, { type: "assistant" }>["parts"][number], { 
 function Tool({ call, running, nav }: { call: ToolPart; running: boolean; nav: Navigation }) {
     const [show, setShow] = useState(false);
     const { result, name } = call;
+    const image = result?.image && nav.sessionPath ? "/v1/" + nav.sessionPath + "/images/" + result.position : undefined;
     const args = call.arguments as Record<string, unknown> | null;
     const label = name === "tool_search" ? "搜索工具" :
         name.replace(/^mcp__([a-z][a-z0-9_]{0,19})_[a-f0-9]{20}__(\w+)$/, "$1 · $2");
@@ -145,6 +146,11 @@ function Tool({ call, running, nav }: { call: ToolPart; running: boolean; nav: N
                         <>
                             <span>工具结果</span>
                             <pre>{result.text || "（无输出）"}</pre>
+                            {image && (
+                                <a className="read-image" href={image} target="_blank" rel="noopener noreferrer" title="查看原尺寸图片">
+                                    <img src={image} alt={typeof args?.path === "string" ? args.path : "读取的图片"} loading="lazy" />
+                                </a>
+                            )}
                         </>
                     )}
                 </div>

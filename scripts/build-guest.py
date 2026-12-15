@@ -85,6 +85,18 @@ def development_tools(root):
         script.write_text('#!/bin/sh\nexec /usr/bin/python3 -m pip "$@"\n')
         script.chmod(0o755)
 
+def image_runtime(root):
+    packages = Path(__file__).resolve().parents[1] / "node_modules/@earendil-works"
+    target = root / "opt/pma/node_modules/@earendil-works"
+    durable = target / "pi-durable"
+    (durable / "dist/tools").mkdir(parents=True)
+    shutil.copytree(packages/"pi-images", target/"pi-images")
+    shutil.copytree(packages/"pi-durable/dist/images", durable/"dist/images")
+    for file in ("package.json", "dist/tools/image.js", "dist/tools/image-processor.js"):
+        shutil.copy(packages/"pi-durable"/file, durable/file)
+    shutil.copy(Path(__file__).resolve().parents[1]/"LICENSE-PI-DURABLE", durable/"LICENSE")
+
+
 def python_runtime(root):
     version = f"python{sys.version_info.major}.{sys.version_info.minor}"
     binary(root, sys.executable, root / "usr/bin" / version)
@@ -115,6 +127,7 @@ with tempfile.TemporaryDirectory() as tmp:
         binary(root, shutil.which(cmd), root / ("usr/bin" if cmd == "node" else "bin") / cmd)
     python_runtime(root)
     development_tools(root)
+    image_runtime(root)
     (root/"bin/sh").symlink_to("bash")
     archive = Path(tmp)/"image.tar"
     with tarfile.open(archive,"w") as tar:

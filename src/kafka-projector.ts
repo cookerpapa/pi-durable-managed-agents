@@ -1,12 +1,30 @@
 import { setTimeout as delay } from "node:timers/promises";
 import kafka, { type Assignment, type Message, type WatermarkOffsets } from "@confluentinc/kafka-javascript";
 import type { Pool } from "pg";
-import { PartitionProjection, projectionOffset, type ProjectionRecord } from "./postgres-projector.ts";
+import { PartitionProjection, projectionOffset } from "./postgres-projector.ts";
 import { decodeSessionRecord } from "./session-log.ts";
 
 const { CODES, KafkaConsumer } = kafka;
 const batchSize = 128;
 const maxQueued = 4096;
+const batchBytes = 8 * 1024 * 1024;
+const queueBytes = 64 * 1024 * 1024;
+
+export function takeProjectionBatch(queue: Message[]) {
+    let bytes = 0;
+    let count = 0;
+    while (count < queue.length && count < batchSize) {
+        const size = queue[count].value?.length ?? 0;
+        if (count && bytes + size > batchBytes) break;
+        bytes += size;
+        count++;
+    }
+    const batch = queue.splice(0, count).map(message => ({
+        offset: BigInt(message.offset),
+        record: decodeSessionRecord(message.key, message.value),
+    }));
+    return { batch, bytes };
+}
 
 export type ProjectorOptions = Readonly<{
     pool: Pool;
@@ -18,7 +36,8 @@ export type ProjectorOptions = Readonly<{
 
 type Partition = {
     projection: PartitionProjection;
-    queue: ProjectionRecord[];
+    queue: Message[];
+    bytes: number;
     inFlight?: Promise<void>;
     readyAt: number;
 };
@@ -55,6 +74,8 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
         "enable.auto.offset.store": false,
         "allow.auto.create.topics": false,
         "fetch.wait.max.ms": 10,
+        "queued.max.messages.kbytes": 32768,
+        "fetch.max.bytes": 16 * 1024 * 1024,
         "auto.offset.reset": "error",
         "isolation.level": "read_committed",
         rebalance_cb(error: { code: number }, offered: Assignment[]) {
@@ -88,15 +109,18 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
         if (assignment !== current || options.signal.aborted || failure) return;
         consumer.assign(loaded.map(({ topic, partition, offset }) => ({ topic, partition, offset })));
         for (const { partition, projection } of loaded) {
-            partitions.set(partition, { projection, queue: [], readyAt: 0 });
+            partitions.set(partition, { projection, queue: [], bytes: 0, readyAt: 0 });
         }
     }
     function schedule(partition: Partition): void {
         if (partition.inFlight || !partition.queue.length
-            || (partition.queue.length < batchSize && Date.now() < partition.readyAt)) return;
-        const batch = partition.queue.splice(0, batchSize);
+            || (partition.queue.length < batchSize && partition.bytes < batchBytes && Date.now() < partition.readyAt)) return;
+        const { batch, bytes } = takeProjectionBatch(partition.queue);
         partition.readyAt = Date.now() + 8;
-        partition.inFlight = partition.projection.apply(batch).finally(() => { partition.inFlight = undefined; });
+        partition.inFlight = partition.projection.apply(batch).finally(() => {
+            partition.bytes -= bytes;
+            partition.inFlight = undefined;
+        });
         track(partition.inFlight);
     }
 
@@ -113,8 +137,13 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
                 pending = undefined;
                 await assign(offered, current);
             }
-            for (const partition of partitions.values()) schedule(partition);
-            if ([...partitions.values()].reduce((n, partition) => n + partition.queue.length, 0) >= maxQueued) {
+            let queued = 0, bytes = 0;
+            for (const partition of partitions.values()) {
+                schedule(partition);
+                queued += partition.queue.length;
+                bytes += partition.bytes;
+            }
+            if (queued >= maxQueued || bytes >= queueBytes) {
                 await delay(5);
                 continue;
             }
@@ -128,10 +157,8 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
                 if (!partition) throw new Error("Kafka delivered a record outside the loaded assignment");
                 if (!Number.isSafeInteger(message.offset) || message.offset < 0) throw new Error("Invalid Kafka offset");
                 if (!partition.queue.length) partition.readyAt = Date.now() + 8;
-                partition.queue.push({
-                    offset: BigInt(message.offset),
-                    record: decodeSessionRecord(message.key, message.value),
-                });
+                partition.queue.push(message);
+                partition.bytes += message.value?.length ?? 0;
             }
         }
         if (failure) throw failure;

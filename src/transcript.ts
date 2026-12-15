@@ -6,6 +6,7 @@ import { PlatformMailbox, type ScheduledInput } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
 import type { WorkspaceChoice } from "./turn-record.ts";
 import { unavailableDirectory } from "./workspace-context.ts";
+import { readImage } from "./read-image.ts";
 import { ControlError } from "./tenant-control.ts";
 
 export type Reader = { tenantId: string; userId: string };
@@ -23,7 +24,7 @@ export type TranscriptEntry = { position: number } & (
           text: string;
       }
     | { type: "assistant"; parts: Part[]; outcome: "complete" | "interrupted" | "error" | "tools" }
-    | { type: "toolResult"; callId: string; name: string; text: string; failed: boolean; agentSessionId?: string; unavailableDirectory?: WorkspaceChoice }
+    | { type: "toolResult"; callId: string; name: string; text: string; failed: boolean; image?: true; agentSessionId?: string; unavailableDirectory?: WorkspaceChoice }
     | { type: "compaction" | "reset" }
 );
 
@@ -39,7 +40,7 @@ function agentDestination(name: string, details: unknown) {
     return typeof id === "string" ? id : undefined;
 }
 
-export function displayEntry(entry: EntryRecord, local = true): TranscriptEntry | undefined {
+export function displayEntry(entry: EntryRecord, local = true, confirmed = true): TranscriptEntry | undefined {
     const position = entry.id,
         m = entry.model?.[0];
     if (entry.kind === "pi.compaction") return { position, type: "compaction" };
@@ -71,17 +72,38 @@ export function displayEntry(entry: EntryRecord, local = true): TranscriptEntry 
                     : "complete";
         return { position, type: "assistant", parts, outcome };
     }
-    if (entry.kind === "pi.tool-result" && m?.role === "toolResult")
+    if (entry.kind === "pi.tool-result" && m?.role === "toolResult") {
+        const image = !m.isError && m.toolName === "read" && m.content[0]?.type === "image";
         return {
             position,
             type: "toolResult",
             callId: m.toolCallId,
             name: m.toolName,
-            text: visibleText(m.content),
+            text: visibleText(image ? m.content.slice(1) : m.content),
+            ...(image && confirmed && { image: true as const }),
             failed: m.isError,
             ...(local && !m.isError && { agentSessionId: agentDestination(m.toolName, m.details) }),
             ...(m.isError && { unavailableDirectory: unavailableDirectory(entry) }),
         };
+    }
+}
+
+export async function transcriptImage(pool: Pool, actor: Reader, sessionId: string, position: number) {
+    const { rows: [row] } = await pool.query<{ record: string }>(`
+        SELECT e.record FROM pma_platform.sessions s
+        JOIN pma_platform.tenant_members m ON (m.tenant_id,m.user_id)=(s.tenant_id,s.assigned_user_id)
+        JOIN pma_platform.session_fencing f USING (session_id)
+        JOIN pma_platform.history_links h ON h.session_id=s.session_id AND $4::bigint <@ h.spans
+        JOIN pi_durable.entries e ON e.session_id=h.source_session_id AND e.id=$4 AND e.conversation_id=1
+        WHERE s.session_id=$1 AND s.tenant_id=$2 AND s.assigned_user_id=$3 AND m.disabled_at IS NULL
+            AND f.retired_at IS NULL`, [sessionId,actor.tenantId,actor.userId,position]);
+    if (!row) throw new ControlError(404);
+    const entry: EntryRecord = JSON.parse(row.record);
+    const message = entry.model?.[0];
+    const image = entry.kind === "pi.tool-result" && message?.role === "toolResult" &&
+        message.toolName === "read" && !message.isError && readImage(message.content[0]);
+    if (!image) throw new ControlError(404);
+    return image;
 }
 
 export async function transcriptPage(pool: Pool, actor: Reader, sessionId: string, before?: number) {
@@ -107,7 +129,10 @@ export async function transcriptPage(pool: Pool, actor: Reader, sessionId: strin
         if (!access) throw new ControlError(404);
         const { rows } = await db.query<{ id: string; record: string; local_seq: string | null }>(
             `
-            SELECT e.id,e.record,CASE WHEN h.source_session_id=$1 THEN e.commit_seq END AS local_seq
+            SELECT e.id,CASE WHEN octet_length(e.record)>65536 AND
+                      e.record::json #>> '{model,0,content,0,type}'='image'
+                    THEN (e.record::jsonb #- '{model,0,content,0,data}')::text ELSE e.record END AS record,
+                CASE WHEN h.source_session_id=$1 THEN e.commit_seq END AS local_seq
             FROM pma_platform.history_links h
             CROSS JOIN LATERAL unnest(h.spans) span
             CROSS JOIN LATERAL (

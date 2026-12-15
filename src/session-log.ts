@@ -1,5 +1,7 @@
 import type { Seq, StorageWrite } from "@earendil-works/pi-durable";
 
+export const maxSessionRecordBytes = 6 * 1024 * 1024;
+
 type Writer = Readonly<{ sessionId: string; epoch: string }>;
 export type SessionRecord = Writer & (
     | { readonly kind: "fence" }

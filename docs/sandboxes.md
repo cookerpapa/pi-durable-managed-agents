@@ -99,6 +99,16 @@ Use the same CephFS mount on the manager and every eligible Cubelet. Explicitly 
 
 The API key goes only to the management endpoint. The [Cube envd Process API](https://github.com/TencentCloud/CubeSandbox/blob/v0.9.0/cube-envd/doc/cube-envd-api.md) carries the fixed tool and its bounded result. Incomplete Connect framing or a dropped reply produces an unknown outcome. An ambiguous create without its private receipt stays blocked. Reconcile it with the cluster operator. A list or HTTP 404 alone cannot prove that the old sandbox stopped writing.
 
+## Reading images
+
+Run `npm ci` before the Guest build. The image includes the pinned Pi image processor and its WASM under `/opt/pma`. Rebuild and drain old VM allocations before switching. Cube templates must install the same files at that path. The regular text-only tools keep their output limits. No model or platform keys are installed in the Guest.
+
+The Guest recognizes PNG, JPEG, WebP, GIF and BMP by content. Images are limited to 32 MiB of input, with a 64 megapixel guard for dimensions identified in the header. Invalid and unsupported files return tool errors. The model's maximum dimensions and Base64 bytes are capped at Pi's defaults of 2000 × 2000 pixels and 4.5 MiB. Prepared images can change format. The single `read` result uses up to 6 MiB of BoxLite stdout or an 8 MiB Cube transport envelope.
+
+The Kafka producer and topic must accommodate a 6 MiB message. The Projector takes ordered batches of up to 128 records or 8 MiB of value bytes, whichever comes first. A single larger record is processed alone. The consumer checks queue pressure before the next poll at 4096 queued records or 64 MiB of queued and in-flight values. A poll may cross these thresholds. Buffers, parsed JSON and database traffic use additional memory. No per-image database queries are added to the Projector.
+
+The model sees the tool result as soon as Pi accepts it. Browser history and events carry only a marker. The image endpoint reads the visible native Entry when the card is expanded. Clearing history or pruning past that result drops access for that Session while a Fork retaining the result can still display it.
+
 ## Lifecycle and failures
 
 - A signed-in user's first sandbox call reserves one allocation and one Turn use. Repeated calls reuse that use. The Worker and sandbox never share provider credentials. Tool replies flow back through the execution service's existing ToolReplies port. They can wake a sleeping Turn even if its original Worker has gone away.

@@ -727,41 +727,65 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         expect(errors).toEqual([]);
     });
 
-    it("recovers a locally delivered reply when the lease expires before Pi stores its result", async () => {
-        const { addWorker, hooks, addresses, requests, records, errors } = await lab();
-        const first = addWorker();
-        const a = target(), read = latch(), release = latch();
-        hooks.beforeResult = async () => {
-            read.resolve();
-            await release.promise;
-        };
-        first.faux.setResponses([runJob()]);
-        const original = await start(a);
-        try {
-            await expect.poll(() => first.worker.reclaimableSlots, { interval: 10 }).toBe(1);
-            expect(await replies.accept(addresses[0], "only once")).toBe("saved");
-            await read.promise;
-            expect(toolWrites(records).at(-1)?.state.status).toBe("running");
-            const leases = new SessionLeases(pool, 3000, wake, hooks.topic);
-            expect(await leases.expire({ sessionId: a.sessionId, ...requests[0] })).toBe(true);
-            hooks.beforeResult = async () => {};
-            const second = addWorker();
-            let output = "";
-            second.faux.setResponses([({ messages }) => {
-                output = JSON.stringify(messages);
-                return msg("recovered");
-            }]);
-            await expect.poll(() => mail.status(a, original.id), { timeout: 5000 }).toMatchObject({ submissionStatus: "done" });
-            expect(output).toContain("only once");
-            expect(addresses).toHaveLength(1);
-            expect(requests).toHaveLength(1);
-            expect(toolWrites(records).filter(t => t.state.status === "terminal")).toHaveLength(1);
-            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
-            expect(errors).toEqual([]);
-        } finally {
-            release.resolve();
-        }
-    }, 10000);
+    it.each(["text", "image"])(
+        "recovers a locally delivered %s reply when the lease expires before Pi stores its result",
+        async (kind) => {
+            const { addWorker, hooks, addresses, requests, records, errors } = await lab();
+            const first = addWorker();
+            const a = target(),
+                read = latch(),
+                release = latch();
+            hooks.beforeResult = async () => {
+                read.resolve();
+                await release.promise;
+            };
+            first.faux.setResponses([runJob()]);
+            const original = await start(a);
+            try {
+                await expect.poll(() => first.worker.reclaimableSlots, { interval: 10 }).toBe(1);
+                const image = {
+                    type: "image" as const,
+                    mimeType: "image/gif",
+                    data: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+                };
+                expect(
+                    await replies.accept(
+                        addresses[0],
+                        kind === "text" ? "only once" : { text: "only once", image, isError: false },
+                    ),
+                ).toBe("saved");
+                await read.promise;
+                expect(toolWrites(records).at(-1)?.state.status).toBe("running");
+                const leases = new SessionLeases(pool, 3000, wake, hooks.topic);
+                expect(await leases.expire({ sessionId: a.sessionId, ...requests[0] })).toBe(true);
+                hooks.beforeResult = async () => {};
+                const second = addWorker();
+                let output = "";
+                second.faux.setResponses([
+                    ({ messages }) => {
+                        output = JSON.stringify(messages);
+                        return msg("recovered");
+                    },
+                ]);
+                await expect
+                    .poll(() => mail.status(a, original.id), { timeout: 5000 })
+                    .toMatchObject({ submissionStatus: "done" });
+                expect(output).toContain("only once");
+                if (kind === "image") {
+                    expect(output).toContain(image.data);
+                    expect(JSON.stringify(toolWrites(records))).not.toContain(image.data);
+                }
+                expect(addresses).toHaveLength(1);
+                expect(requests).toHaveLength(1);
+                expect(toolWrites(records).filter((t) => t.state.status === "terminal")).toHaveLength(1);
+                expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+                expect(errors).toEqual([]);
+            } finally {
+                release.resolve();
+            }
+        },
+        10000,
+    );
 
     it("delivers a fast and a sleeping sibling separately, even if the second notification is lost", async () => {
         const { addWorker, hooks, records, addresses, errors } = await lab();

@@ -2,11 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Volume } from "./workspace-storage.ts";
+import type { ImageContent } from "@earendil-works/pi-ai";
+import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
+import { readImage } from "./read-image.ts";
 import type { ToolCommand } from "./tool-executor.ts";
 
 export type Instance = { allocation: string; instance: string };
-export type Result = { text: string; isError: boolean; cwdUnavailable?: true };
-export type GuestProcess = { args: string[]; timeout: number };
+export type Result = { text: string; isError: boolean; image?: ImageContent; cwdUnavailable?: true };
+export type GuestProcess = { args: string[]; timeout: number; imageRead?: boolean };
 export type SandboxProvider = {
     create(allocation: string, volume: Volume): Promise<string>;
     find(allocation: string): Promise<string | undefined>;
@@ -77,7 +80,10 @@ export async function runGuest(
     const remaining = deadline - Date.now() - 500;
     if (remaining <= 500) return { text: "Deadline expired before dispatch.", isError: true };
     const timeoutMs = Math.min(remaining - 300, Number(command.arguments.timeout ?? 120) * 1000);
-    const raw = await provider.execute(target, guestProcess(source, { cwd, command, timeoutMs }, remaining));
+    const imageRead = command.name === "read";
+    if (imageRead && !command.imageLimits) command = { ...command, imageLimits: DEFAULT_IMAGE_LIMITS };
+    const process = guestProcess(source, { cwd, command, timeoutMs }, remaining);
+    const raw = await provider.execute(target, { ...process, imageRead });
     const result = JSON.parse(raw);
     if (
         typeof result?.text !== "string" ||
@@ -85,7 +91,11 @@ export async function runGuest(
         Buffer.byteLength(result.text) > 34000
     )
         throw Error("Invalid tool reply");
+    const image = imageRead && !result.isError && readImage(result.image, command.imageLimits?.maxBytes);
+    if (result.image !== undefined && !image)
+        return { text: "Invalid or oversized image reply.", isError: true };
     return {
+        ...(image && { image }),
         text: result.text,
         isError: result.isError,
         ...(result.isError && result.cwdUnavailable === true && { cwdUnavailable: true as const }),

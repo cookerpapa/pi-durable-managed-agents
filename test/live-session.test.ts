@@ -443,6 +443,11 @@ describe.skipIf(!base)("live transcript", () => {
         await call(sid + "/stop", { turnId: turn.id });
         const seed = Array.from({ length: 67 }, (_, i) => {
             const id = i + 5;
+            if (id === 67 || id === 70) return {
+                id, conversationId: 1, kind: "pi.tool-result",
+                model: [{ role: "toolResult", toolName: "read", toolCallId: "img"+id, isError:false,
+                    content:[{type:"image",mimeType:"image/gif",data:"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}] }],
+            };
             return {
                 id,
                 conversationId: 1,
@@ -465,6 +470,11 @@ describe.skipIf(!base)("live transcript", () => {
         expect(page.entries).toHaveLength(49);
         expect(page.before).toBe(19);
         expect(page.entries.at(-1).position).toBe(68);
+        expect(page.entries.at(-2)).toMatchObject({position:67,image:true});
+        expect(JSON.stringify(page)).not.toContain("R0lGODlh");
+        expect((await call(sid+"/images/70")).status).toBe(200);
+        expect((await call(childPath+"/images/70")).status).toBe(404);
+        expect((await call(childPath+"/images/67")).status).toBe(200);
         const earlier = await (await call(childPath + "/messages?before=" + page.before)).json();
         expect(earlier.before).toBeNull();
         expect(earlier.entries.at(-1).position).toBe(18);
@@ -476,6 +486,7 @@ describe.skipIf(!base)("live transcript", () => {
             requestId: uuid(),
         });
         await expect.poll(() => viewer.snapshots().at(-1)?.entries).toEqual([]);
+        expect((await call(childPath+"/images/67")).status).toBe(404);
         expect((await (await call(sid + "/messages")).json()).entries.at(-1).position).toBe(71);
         await viewer.close();
     }, 10000);

@@ -1,13 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Pool } from "pg";
 import client, { type Message, type WatermarkOffsets } from "@confluentinc/kafka-javascript";
-import { decodeSessionRecord, encodeSessionRecord, type LogPosition, type PublishSessionRecord } from "./session-log.ts";
+import { decodeSessionRecord, encodeSessionRecord, maxSessionRecordBytes, type LogPosition, type PublishSessionRecord } from "./session-log.ts";
 import { projectionOffset } from "./postgres-projector.ts";
 
 export async function connectKafkaWriter(brokers: string, topic: string, onFailure?: (error: Error) => void) {
     const kafka = new client.KafkaJS.Kafka({ kafkaJS: { brokers: brokers.split(",").map((broker) => broker.trim()) } });
     const producer = kafka.producer({
         kafkaJS: { acks: -1, idempotent: true, allowAutoTopicCreation: false },
+        "message.max.bytes": maxSessionRecordBytes,
         "linger.ms": 0,
         partitioner: "murmur2",
     });
@@ -47,6 +48,8 @@ async function* readSessionLog(
         "enable.auto.commit": false,
         "enable.auto.offset.store": false,
         "enable.partition.eof": true,
+        "queued.max.messages.kbytes": 32768,
+        "fetch.max.bytes": 16 * 1024 * 1024,
         "auto.offset.reset": "error",
         "isolation.level": "read_committed",
     });

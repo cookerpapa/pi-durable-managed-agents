@@ -3,7 +3,6 @@ import {
     ROOT_CONVERSATION_ID,
     LiveDoc,
     type CommitPublication,
-    type EntryRecord,
     type LiveState,
 } from "@earendil-works/pi-durable";
 import { LivePublisher } from "./live-transport.ts";
@@ -19,12 +18,6 @@ export type Preview = {
     omitted: number;
 };
 export type WorkerPreviewOptions = { host?: string; port?: number; secret: string };
-type Raw = { seq: number; entry: EntryRecord };
-const entries = (rows: Raw[]) =>
-    rows.flatMap(({ seq, entry }) => {
-        const item = displayEntry(entry);
-        return item ? [{ seq, item }] : [];
-    });
 type PartialMessage = NonNullable<LiveState["generation"]>["message"];
 const text = (partial?: PartialMessage) => (partial ? visibleText(partial.content) : "");
 
@@ -54,7 +47,7 @@ class LeasePreview {
     private readonly leaseId: string;
     private readonly publisher: LivePublisher<Preview>;
     private readonly valid: () => boolean;
-    private readonly tail: Raw[] = [];
+    private readonly tail: Preview["entries"] = [];
     private partial?: PartialMessage;
     private seq = 0;
     private omitted = 0;
@@ -80,7 +73,7 @@ class LeasePreview {
             seq: this.seq,
             snapshot: true,
             omitted: this.omitted,
-            entries: entries(this.tail),
+            entries: this.tail.slice(),
             draft: { op: "replace", text: text(this.partial) },
         });
     }
@@ -89,11 +82,11 @@ class LeasePreview {
         if (!this.valid()) return;
         this.seq = seq;
         const previous = this.partial;
-        const added: Raw[] = [];
+        const added: Preview["entries"] = [];
         for (const change of changes) {
             if (change.type === "entry" && change.value.conversationId === ROOT_CONVERSATION_ID) {
-                const row = { seq, entry: change.value };
-                added.push(row);
+                const item = displayEntry(change.value, true, false);
+                if (item) added.push({ seq, item });
             } else if (
                 change.type === "document" &&
                 change.conversationId === ROOT_CONVERSATION_ID &&
@@ -103,7 +96,7 @@ class LeasePreview {
             }
         }
         if (added.length) {
-            added.sort((a, b) => a.entry.id - b.entry.id);
+            added.sort((a, b) => a.item.position - b.item.position);
             for (const row of added) {
                 this.tail.push(row);
                 if (this.tail.length > historyWindow) this.omitted = this.tail.shift()!.seq;
@@ -124,9 +117,8 @@ class LeasePreview {
                       : before && after.startsWith(before)
                         ? { op: "append", text: after.slice(before.length) }
                         : { op: "replace", text: after };
-            const next = entries(added);
-            if (!draft && !next.length) return;
-            const frame = bounded({ sessionId: this.sessionId, seq, snapshot: false, entries: next, draft, omitted });
+            if (!draft && !added.length) return;
+            const frame = bounded({ sessionId: this.sessionId, seq, snapshot: false, entries: added, draft, omitted });
             if (frame.omitted === seq) {
                 const snapshot = this.snapshot();
                 if (snapshot) this.publisher.publish(this.leaseId, snapshot);

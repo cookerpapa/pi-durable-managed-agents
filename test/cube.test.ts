@@ -27,6 +27,7 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
     let valid = true,
         networking = true,
         complete = true;
+    let stdout = "guest reply";
     const calls: string[] = [];
     const server = createServer(async (req, res) => {
         const chunks = [];
@@ -72,7 +73,7 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
         execution = JSON.parse(raw.subarray(5).toString());
         res.writeHead(200, { "Content-Type": "application/connect+json" });
         res.write(frame({ event: { start: { pid: 7 } } }));
-        res.write(frame({ event: { data: { stdout: Buffer.from("guest reply").toString("base64") } } }));
+        res.write(frame({ event: { data: { stdout: Buffer.from(stdout).toString("base64") } } }));
         res.write(frame({ event: { end: { exited: true } } }));
         res.end(complete ? frame({}, 2) : undefined);
     });
@@ -122,6 +123,10 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
         const cmd = { args: ["-v"], timeout: 5000 };
         expect(await other.execute(target, cmd)).toBe("guest reply");
         expect(execution).toMatchObject({ process: { cmd: "/usr/bin/node", args: cmd.args }, stdin: false });
+        stdout = "x".repeat(1024*1024);
+        expect((await other.execute(target, { ...cmd, imageRead: true })).length).toBe(stdout.length);
+        await expect(other.execute(target,cmd)).rejects.toThrow("too large");
+        stdout = "guest reply";
         complete = false;
         await expect(other.execute(target, cmd)).rejects.toThrow("Incomplete");
         await expect(other.destroy({ ...target, instance: "unknown" })).rejects.toThrow();

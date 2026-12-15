@@ -31,6 +31,7 @@ export function sessionTree(sessions: Session[]) {
 export type SessionTree = ReturnType<typeof sessionTree>;
 export type Navigation = {
     current: Session;
+    sessionPath?: string;
     tree: SessionTree;
     open: (id: string) => void;
 };

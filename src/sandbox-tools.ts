@@ -1,9 +1,10 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { DEFAULT_IMAGE_LIMITS, imageLimits } from "@earendil-works/pi-durable/tools";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { skillRequest } from "./skill-source.ts";
 import type { SessionJobs } from "./tool-replies.ts";
-import type { Admission, ToolRequest } from "./tool-executor.ts";
+import type { Admission, ToolCommand, ToolRequest } from "./tool-executor.ts";
 
 const path = Type.String({ minLength: 1, maxLength: 4096 });
 const parameters = {
@@ -30,7 +31,7 @@ const parameters = {
 };
 const descriptions = {
     bash: "Run Bash in the current directory. Timeout is in seconds. Only /workspace survives sandbox replacement. A different sandbox label means temporary state and processes may have changed.",
-    read: "Read a UTF-8 text file up to 2 MiB. Optional line offset starts at 1. Output is capped at 32 KiB.",
+    read: "Read an image (PNG, JPEG, WebP, GIF or BMP up to 32 MiB) or a UTF-8 text file up to 2 MiB. Images are fitted to model limits. Text uses a 1-based line offset and is capped at 32 KiB.",
     write: "Write a UTF-8 file, creating parent directories. Replaces an existing file.",
     edit: "Replace exactly one occurrence of oldText with newText in a UTF-8 file.",
 };
@@ -53,7 +54,14 @@ const envelope = Type.Object(
         epoch,
         leaseId: uuid,
         command: Type.Object(
-            { name: Type.String(), arguments: Type.Object({}) },
+            {
+                name: Type.String(), arguments: Type.Object({}),
+                imageLimits: Type.Optional(Type.Object({
+                    maxWidth: Type.Integer({ minimum: 1, maximum: DEFAULT_IMAGE_LIMITS.maxWidth }),
+                    maxHeight: Type.Integer({ minimum: 1, maximum: DEFAULT_IMAGE_LIMITS.maxHeight }),
+                    maxBytes: Type.Integer({ minimum: 1, maximum: DEFAULT_IMAGE_LIMITS.maxBytes }),
+                }, { additionalProperties: false })),
+            },
             { additionalProperties: false },
         ),
     },
@@ -63,6 +71,7 @@ const envelope = Type.Object(
 export function isToolRequest(value: unknown): value is ToolRequest {
     if (!Value.Check(envelope, value)) return false;
     const { command, address } = value;
+    if (command.imageLimits && command.name !== "read") return false;
     if (command.name.startsWith("mcp__"))
         return /^mcp__[a-z][a-z0-9_]{0,19}_[0-9a-f]{20}__\w+$/.test(command.name) &&
             command.name.length <= 64 && address.deadline <= Date.now() + 80000 &&
@@ -94,7 +103,16 @@ export function sandboxTools(jobs: SessionJobs, submit: (request: ToolRequest) =
                 parameters: parameters[name],
                 replay: "safe",
                 async execute(args, api, ctx) {
-                    const command = { name, arguments: args };
+                    const command: ToolCommand = { name, arguments: args };
+                    if (name === "read") {
+                        const ref = (await api.agent(ctx)).model;
+                        const limits = imageLimits(ref && api.models.getModel(ref.provider, ref.modelId));
+                        command.imageLimits = {
+                            maxWidth: Math.min(limits.maxWidth, DEFAULT_IMAGE_LIMITS.maxWidth),
+                            maxHeight: Math.min(limits.maxHeight, DEFAULT_IMAGE_LIMITS.maxHeight),
+                            maxBytes: Math.min(limits.maxBytes, DEFAULT_IMAGE_LIMITS.maxBytes),
+                        };
+                    }
                     if (Buffer.byteLength(JSON.stringify(command)) > 80000)
                         return {
                             output: [

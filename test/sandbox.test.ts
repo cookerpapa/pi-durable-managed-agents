@@ -210,6 +210,8 @@ pathlib.Path("value.json").write_text(json.dumps(value))
 print("python-ready", value)
 PY`,
                 }),
+                use("bash", { command: "printf '\\211PNG\\r\\n\\032\\n\\000\\000\\000\\015IHDR' > broken.png" }),
+                use("read", { path: "broken.png" }),
                 use("edit", { path: "app.js", oldText: "missing", newText: "wrong" }),
                 use("bash", { command: "echo stderr-marker >&2; exit 17" }),
                 use("bash", { command: "node -e \"process.stdout.write('x'.repeat(60000))\"" }),
@@ -223,6 +225,7 @@ PY`,
             await expect.poll(completed, { timeout: 20000 }).toBe(2);
             expect(history).toContain("ran-tests");
             expect(history).toContain("python-ready 42");
+            expect(history).toContain("Unable to decode image");
             expect(history).toContain("7\\n");
             expect(history).toContain("console.log(3+4)");
             expect(history).toContain("match exactly once");

@@ -3,7 +3,11 @@ import type { Pool } from "pg";
 import type { ReplyAddress } from "./tool-replies.ts";
 import type { WorkspaceChoice } from "./turn-record.ts";
 
-export type ToolCommand = { name: string; arguments: Record<string, unknown> };
+export type ToolCommand = {
+    name: string;
+    arguments: Record<string, unknown>;
+    imageLimits?: { maxWidth: number; maxHeight: number; maxBytes: number };
+};
 export type ToolRequest = { address: ReplyAddress; epoch: string; leaseId: string; command: ToolCommand };
 export type Admission = "accepted" | "duplicate" | "fenced" | "stopped" | "conflict" | "closed" | "expired";
 type Admitted = {

@@ -195,7 +195,7 @@ export async function cubeProvider(config: CubeOptions): Promise<SandboxProvider
                 },
                 body: Buffer.concat([head, input]),
             });
-            return output(await body(response, 512 * 1024));
+            return output(await body(response, process.imageRead ? 8 * 1024 * 1024 : 512 * 1024));
         },
         async destroy(target) {
             await exact(target);

@@ -17,6 +17,8 @@ import { createAccountServer } from "../src/account-api.ts";
 import { startWakeScheduler, startSessionWorker, migratePostgres } from "../src/index.ts";
 import { startFencePublisher } from "../src/fence-publisher.ts";
 import { connectKafkaWriter } from "../src/kafka-writer.ts";
+import type { TranscriptEntry } from "../src/transcript.ts";
+import { maxSessionRecordBytes } from "../src/session-log.ts";
 import { runKafkaProjector } from "../src/kafka-projector.ts";
 
 import { boxliteProvider } from "../src/boxlite.ts";
@@ -66,6 +68,7 @@ try {
                     replicationFactor: 3,
                     configEntries: [
                         { name: "min.insync.replicas", value: "2" },
+                        { name: "max.message.bytes", value: String(maxSessionRecordBytes) },
                         { name: "retention.ms", value: "-1" },
                     ],
                 },
@@ -199,12 +202,12 @@ try {
     await visible(".welcome");
     console.log("Browser login, workspace, queued mail and Stop passed");
 
-    async function upload(name: string, value: string) {
+    async function upload(name: string, value: string | Buffer) {
         await button("上传").waitFor();
         await p.waitForFunction(() => !!document.querySelector("dialog .primary:enabled"));
         await p.locator('dialog input[type="file"]').setInputFiles({
             name,
-            mimeType: "text/plain",
+            mimeType: Buffer.isBuffer(value) ? "image/png" : "text/plain",
             buffer: Buffer.from(value),
         });
         await p.locator(".file-row").filter({ hasText: name }).waitFor();
@@ -643,6 +646,100 @@ try {
         );
         console.log(
             "Agent Skill install, immediate prompt, lazy read, web install, workspace switching and removal passed",
+        );
+        // Base64 pushes this screenshot past the previous Kafka message limit.
+        const report = await browser.newPage({ viewport: { width: 1992, height: 1950 } });
+        await report.setContent(
+            '<body style="columns:4;height:100vh;font:13px/1.55 monospace;color:#263447">',
+        );
+        await report.evaluate(() => {
+            let seed = 11;
+            const next = () => (seed = (48271 * seed) % 2147483647);
+            document.body.innerHTML = Array.from(
+                { length: 120 },
+                (_, i) =>
+                    '<strong style="color:#334bcc">Test run ' +
+                    i +
+                    "</strong><pre>" +
+                    Array.from(
+                        { length: 6 },
+                        () =>
+                            next().toString(16) +
+                            " " +
+                            next().toString(16) +
+                            " " +
+                            next() +
+                            " ms " +
+                            next() +
+                            " bytes",
+                    ).join("\n") +
+                    "</pre>",
+            ).join("");
+        });
+        const png = await report.screenshot();
+        await report.close();
+        const encoded = png.toString("base64");
+        assert.ok(encoded.length > 1050000 && encoded.length < 4500000);
+        await p.locator(".new").click();
+        await visible(".welcome");
+        await p.getByTitle("工作区文件", { exact: true }).click();
+        await upload("report.png", png);
+        await p.locator("dialog").getByTitle("关闭").click();
+        const seen: string[] = [];
+        faux.setResponses([
+            answer(tool("read", { path: "/workspace/report.png" }), { stopReason: "toolUse" }),
+            ({ messages }) => {
+                for (const m of messages)
+                    if (m.role === "toolResult")
+                        for (const block of m.content) if (block.type === "image") seen.push(block.data);
+                return answer("截图已读取。");
+            },
+        ]);
+        await send("请查看 /workspace/report.png");
+        await p.getByText("截图已读取。", { exact: true }).waitFor({ timeout: 30000 });
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        assert.ok(seen.length === 1 && seen[0] === encoded);
+        const [space, sid] = p.url().split("/").slice(-2);
+        const link = origin + "/v1/tenants/" + space + "/sessions/" + sid;
+        const pageData = await (await p.request.get(link + "/messages")).json();
+        const picture = pageData.entries.find((e: TranscriptEntry) => e.type === "toolResult" && e.image);
+        assert(picture && !JSON.stringify(pageData).includes(encoded.slice(0, 200)));
+        const suffix = "/images/" + picture.position;
+        const saved = await p.request.get(link + suffix);
+        assert.equal(saved.headers()["content-type"], "image/png");
+        assert.ok((await saved.body()).equals(png));
+        assert.equal((await fetch(link + suffix)).status, 401);
+        assert.equal((await p.request.get(link + "/images/" + pageData.entries[0].position)).status(), 404);
+        faux.setResponses([
+            answer(tool("write", { path: "/workspace/report.png", content: "modified" }), {
+                stopReason: "toolUse",
+            }),
+            answer(tool("read", { path: "/workspace/report.png" }), { stopReason: "toolUse" }),
+            answer("源文件已替换。"),
+        ]);
+        await send("替换源文件");
+        await p.getByText("源文件已替换。", { exact: true }).waitFor();
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        await p.reload();
+        await p.locator(".work button").filter({ hasText: "read /workspace/report.png" }).first().click();
+        await p.waitForFunction(
+            () => document.querySelector<HTMLImageElement>(".read-image img")?.naturalWidth === 1992,
+        );
+        await shot("image-result");
+        const fork = uuid();
+        const forkResult = await p.request.post(link + "/fork", {
+            headers: { origin },
+            data: {
+                sessionId: fork,
+                position: pageData.entries.at(-1).position,
+            },
+        });
+        assert.ok(forkResult.ok());
+        const inherited = await p.request.get(origin + "/v1/tenants/" + space + "/sessions/" + fork + suffix);
+        assert.ok((await inherited.body()).equals(png));
+        console.log(
+            "Large PNG on a real Guest, model input, authenticated image, source replacement, history and Fork passed",
+            png.length,
         );
     }
     await p.locator(".new").click();
