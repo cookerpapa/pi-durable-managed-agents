@@ -224,6 +224,55 @@ try {
         assert.equal((await pool.query("SELECT FROM pma_platform.workspace_allocations")).rowCount, 0);
         await input.fill("");
         console.log("Cold web upload and path insertion passed without scheduling a Turn or allocating a VM");
+        const attach = p.locator(".composer input[type=file]");
+        await attach.setInputFiles({
+            name: "cancel.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("draft only"),
+        });
+        await p.goBack();
+        await visible(".status");
+        assert.equal(await p.locator(".attachment").count(), 0);
+        await p.goForward();
+        await button("移除附件 cancel.txt").waitFor();
+        await p.getByTitle("选择工作区").click();
+        await p.locator("dialog select").selectOption({ label: "pi-durable" });
+        await button("保存").click();
+        await button("改用当前目录").waitFor();
+        assert.ok(await button("发送").isDisabled());
+        await button("改用当前目录").click();
+        let release!: () => void;
+        const hold = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let uploading = false;
+        await p.route(
+            (url) => url.searchParams.get("path") === "cancel.txt",
+            async (route) => {
+                uploading = true;
+                await hold;
+                await route.abort();
+            },
+            { times: 1 },
+        );
+        try {
+            await button("发送").click();
+            await button("取消上传").waitFor();
+            assert.ok(uploading);
+            await button("取消上传").click();
+            await p.getByText(/已取消发送/).waitFor();
+        } finally {
+            release();
+        }
+        await button("移除附件 cancel.txt").click();
+        assert.equal(await count(), before);
+        await p.getByTitle("选择工作区").click();
+        await p.locator("dialog select").selectOption({ label: "Default" });
+        await button("保存").click();
+        await p.locator("header .location").filter({ hasText: "Default" }).waitFor();
+        console.log(
+            "Local draft restored, workspace change requires retargeting, cancelled upload opened no Turn",
+        );
     }
     const models = createModels();
     const faux = fauxProvider({
@@ -474,6 +523,28 @@ try {
         assert.ok(location.includes("/workspace/reports"));
         assert.match(output, /workspace\/reports.*guest-ok/);
         assert.deepEqual(await allocation(), prior);
+
+        const selecting = p.waitForEvent("filechooser");
+        await button("添加附件").click();
+        await (
+            await selecting
+        ).setFiles({ name: "only.txt", mimeType: "text/plain", buffer: Buffer.from("inside-reports") });
+        assert.equal(await input.inputValue(), "");
+        let fileContents = "";
+        faux.setResponses([
+            answer(tool("read", { path: "/workspace/reports/only.txt" }), { stopReason: "toolUse" }),
+            ({ messages }) => {
+                fileContents = JSON.stringify(messages.filter((m) => m.role === "toolResult").at(-1));
+                return answer("子目录附件已读取。");
+            },
+        ]);
+        await button("发送").click();
+        await p.getByText("子目录附件已读取。", { exact: true }).waitFor();
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        assert.ok(fileContents.includes("inside-reports"));
+        await p.locator(".human").filter({ hasText: /^\/workspace\/reports\/only\.txt$/ }).waitFor();
+        console.log("Attachment-only send used the selected working directory");
+
         await editWorkspace();
         await p.locator("dialog select").selectOption("");
         await p.getByLabel("工作区名称").fill("临时工作区");
@@ -682,9 +753,86 @@ try {
         assert.ok(encoded.length > 1050000 && encoded.length < 4500000);
         await p.locator(".new").click();
         await visible(".welcome");
-        await p.getByTitle("工作区文件", { exact: true }).click();
-        await upload("report.png", png);
-        await p.locator("dialog").getByTitle("关闭").click();
+        const picker = p.locator(".composer input[type=file]");
+        const publishes: string[] = [];
+        p.on("request", (request) => {
+            const url = new URL(request.url());
+            if (request.method() === "POST" && url.pathname.endsWith("/files"))
+                publishes.push(url.searchParams.get("path")!);
+        });
+        await picker.setInputFiles({
+            name: "remove.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("discard"),
+        });
+        assert.ok(await button("发送").isEnabled());
+        await button("移除附件 remove.txt").click();
+        assert.ok(await button("发送").isDisabled());
+        await input.fill("请查看截图");
+        await picker.setInputFiles({ name: "report.png", mimeType: "image/png", buffer: png });
+        await input.evaluate((el) => {
+            const drop = new DataTransfer();
+            drop.items.add(new File(["one"], "notes #1.md", { type: "text/markdown" }));
+            drop.items.add(new File(["two"], "notes #1.md", { type: "text/markdown" }));
+            el.dispatchEvent(new DragEvent("drop", { dataTransfer: drop, bubbles: true, cancelable: true }));
+        });
+        await input.evaluate((el) => {
+            const clipboardData = new DataTransfer();
+            const bytes = Uint8Array.from(
+                atob(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                ),
+                (c) => c.charCodeAt(0),
+            );
+            clipboardData.items.add(new File([bytes], "image.png", { type: "image/png" }));
+            el.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+        });
+        const cards = p.locator(".attachment");
+        await cards.nth(3).waitFor();
+        assert.equal(await input.inputValue(), "请查看截图");
+        assert.match(await cards.nth(3).locator("bdi").innerText(), /^screenshot-[0-9a-f]{8}\.png$/);
+        await p.waitForFunction(() => {
+            const images = document.querySelectorAll<HTMLImageElement>(".attachment img");
+            return images.length === 2 && Array.from(images).every((image) => image.naturalWidth > 0);
+        });
+        await shot("attachment-draft");
+        await p.setViewportSize({ width: 390, height: 844 });
+        await shot("attachment-mobile");
+        assert.ok(await p.locator(".composer").evaluate((el) => el.scrollWidth <= el.clientWidth));
+        await p.setViewportSize({ width: 1440, height: 940 });
+        assert.equal(publishes.length, 0);
+        const countTurns = async () =>
+            Number((await pool.query("SELECT count(*) AS n FROM pma_platform.turns")).rows[0].n);
+        const beforeUploads = await countTurns();
+        await p.route(
+            (u) => u.searchParams.get("path") === "notes #1.md",
+            (route) => route.fulfill({ status: 507 }),
+            { times: 1 },
+        );
+        await button("发送").click();
+        await p.getByText("notes #1.md · 工作区空间不足").waitFor();
+        assert.equal(await countTurns(), beforeUploads);
+        assert.equal(await input.inputValue(), "请查看截图");
+        assert.ok((await cards.first().textContent())?.includes("已上传"));
+        assert.deepEqual(publishes, ["report.png", "notes #1.md"]);
+        await shot("attachment-retry");
+        let failedPost = "";
+        await p.route(
+            (url) => url.pathname.endsWith("/sessions"),
+            async (route) => {
+                if (route.request().method() !== "POST" || failedPost) return route.continue();
+                failedPost = route.request().postData()!;
+                return route.fulfill({ status: 503 });
+            },
+        );
+        await input.press("Alt+Enter");
+        await p.getByText("连接失败，请重试", { exact: true }).waitFor();
+        assert.ok(failedPost);
+        assert.equal(await countTurns(), beforeUploads);
+        const totalUploads = publishes.length;
+        const retry = p.waitForRequest(
+            (req) => req.method() === "POST" && new URL(req.url()).pathname.endsWith("/sessions"),
+        );
         const seen: string[] = [];
         faux.setResponses([
             answer(tool("read", { path: "/workspace/report.png" }), { stopReason: "toolUse" }),
@@ -695,13 +843,28 @@ try {
                 return answer("截图已读取。");
             },
         ]);
-        await send("请查看 /workspace/report.png");
+        await button("发送").click();
         await p.getByText("截图已读取。", { exact: true }).waitFor({ timeout: 30000 });
         await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
         assert.ok(seen.length === 1 && seen[0] === encoded);
         const [space, sid] = p.url().split("/").slice(-2);
         const link = origin + "/v1/tenants/" + space + "/sessions/" + sid;
         const pageData = await (await p.request.get(link + "/messages")).json();
+        const letter = pageData.entries.find((e: TranscriptEntry) => e.type === "input");
+        assert.match(
+            letter.text,
+            /^请查看截图\n\/workspace\/report\.png\n\/workspace\/notes #1\.md\n\/workspace\/notes #1-[a-f0-9]{8}\.md\n\/workspace\/screenshot-[a-f0-9]{8}\.png$/,
+        );
+        assert.equal(publishes.filter((s) => s === "report.png").length, 1);
+        assert.equal(publishes.length, totalUploads);
+        assert.equal((await retry).postData(), failedPost);
+        assert.equal(await cards.count(), 0);
+        const { rows: mailRows } = await pool.query(
+            "SELECT mode FROM pma_platform.user_or_agent_messages WHERE session_id=$1 AND source='user'",
+            [sid],
+        );
+        assert.deepEqual(mailRows, [{ mode: "followUp" }]);
+        console.log("Composer paste, drop, picker, partial failure, duplicate names and follow-up passed");
         const picture = pageData.entries.find((e: TranscriptEntry) => e.type === "toolResult" && e.image);
         assert(picture && !JSON.stringify(pageData).includes(encoded.slice(0, 200)));
         const suffix = "/images/" + picture.position;

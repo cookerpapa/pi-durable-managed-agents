@@ -12,6 +12,7 @@ import {
     FolderOpen,
     ListEnd,
     PanelLeftOpen,
+    Paperclip,
     Play,
     Plus,
     RotateCcw,
@@ -23,6 +24,8 @@ import type { SessionTree } from "./agents.ts";
 import { missingDirectory } from "./model.ts";
 import type { AgentSelection, AgentSettings, ModelChoice, Mail, Mode, Session, Workspace } from "./model.ts";
 import { api, explain, Refusal, useFeed } from "./feed.ts";
+import { AttachmentTray, stage, saveAttachment, type Attachments, type Transfer } from "./Attachments.tsx";
+import { failure } from "./upload.ts";
 import { WorkspaceFiles } from "./WorkspaceFiles.tsx";
 import { Logo, Thread } from "./Thread.tsx";
 
@@ -38,7 +41,7 @@ type Attempt = Settings & {
     mode: Mode;
     agent?: AgentSettings;
 };
-export type Draft = { text: string; mode: Mode; retry?: Attempt; workspace?: Settings; agent?: AgentSettings };
+export type Draft = { text: string; mode: Mode; attachments?: Attachments; retry?: Attempt; workspace?: Settings; agent?: AgentSettings };
 type Props = {
     base: string;
     session?: Session;
@@ -527,6 +530,10 @@ export function Chat({
     const [connections, manageConnections] = useState<string>();
     const [skills, manageSkills] = useState<string>();
     const [files, browse] = useState<string>();
+    const picker = useRef<HTMLInputElement>(null);
+    const upload = useRef<AbortController | null>(null);
+    const [dragging, drag] = useState(false);
+    const [transfer, setTransfer] = useState<Transfer>();
     const [instructions, customize] = useState<string>();
     const local = draft.agent ?? {
         modelId: models[0].id,
@@ -557,7 +564,11 @@ export function Chat({
     const state = status?.state;
     const active = !!state && state !== "idle";
     const control = status?.control;
-    const stop = control?.action === "stop" && !draft.text;
+    const batch = draft.attachments;
+    const changed = !!batch && (batch.workspaceId !== workspaceId || batch.cwd !== cwd);
+    const sendable = !!name && !changed && (!!draft.text.trim() || !!batch);
+    const stop = control?.action === "stop" && !draft.text && !batch;
+    useLayoutEffect(() => () => upload.current?.abort(), [workspaceId, cwd]);
     const frozen = busy || offline || !!status?.stopRequested || (!!id && (!status || !feed || !feed.revision));
     const mode = draft.mode;
     const restore = (text: string) => {
@@ -625,31 +636,77 @@ export function Chat({
         if (!path) return customize(local.instructions);
         void run(async () => customize((await api<AgentSettings>(path + "/agent")).instructions));
     }
+    function changeAttachments(next?: Attachments) {
+        fail("");
+        setDraft((old) => ({ ...old, attachments: next, retry: undefined }));
+        input.current?.focus();
+    }
+    function addFiles(files: FileList | null, pasted = false) {
+        if (!files?.length || !filesEnabled || !name || changed || busy) return;
+        try {
+            const added = Array.from(files, (file) => stage(file, pasted));
+            changeAttachments({ workspaceId, cwd, items: [...(batch?.items ?? []), ...added] });
+        } catch (error) {
+            fail(failure(error));
+        }
+    }
     function send(delivery: Mode) {
-        const content = draft.text;
-        if (frozen || !content.trim() || !name) return;
-        const attempt =
-            draft.retry?.content === content &&
-            draft.retry.mode === delivery &&
-            draft.retry.workspaceId === workspaceId &&
-            draft.retry.cwd === cwd
-                ? draft.retry
-                : {
-                      sessionId: id || crypto.randomUUID(),
-                      requestKey: crypto.randomUUID(),
-                      content,
-                      agent: id ? undefined : draft.agent,
-                      mode: delivery,
-                      workspaceId,
-                      cwd,
-                  };
-        setDraft({ ...draft, retry: attempt });
+        if (frozen || !sendable || upload.current) return;
         void run(async () => {
+            let next = draft;
+            if (batch) {
+                const controller = new AbortController();
+                upload.current = controller;
+                const items = batch.items.slice();
+                let filename = "";
+                try {
+                    for (const [i, item] of items.entries()) {
+                        if (item.path) continue;
+                        filename = item.name;
+                        const progress = (percent: number) => setTransfer({ id: item.id, percent });
+                        progress(0);
+                        const saved = await saveAttachment(base, batch, item, progress, controller.signal);
+                        controller.signal.throwIfAborted();
+                        items[i] = { ...item, path: saved };
+                        next = { ...next, attachments: { ...batch, items: items.slice() } };
+                        setDraft(next);
+                    }
+                } catch (err) {
+                    fail(
+                        controller.signal.aborted
+                            ? "已取消发送，已上传的文件保留在工作区"
+                            : filename + " · " + failure(err),
+                    );
+                    return;
+                } finally {
+                    setTransfer(undefined);
+                    upload.current = null;
+                }
+            }
+            const content = [next.text, ...(next.attachments?.items.map((item) => item.path) ?? [])]
+                .filter(Boolean)
+                .join("\n");
+            const attempt =
+                next.retry?.content === content &&
+                next.retry.mode === delivery &&
+                next.retry.workspaceId === workspaceId &&
+                next.retry.cwd === cwd
+                    ? next.retry
+                    : {
+                          sessionId: id || crypto.randomUUID(),
+                          requestKey: crypto.randomUUID(),
+                          content,
+                          agent: id ? undefined : next.agent,
+                          mode: delivery,
+                          workspaceId,
+                          cwd,
+                      };
+            setDraft({ ...next, mode: delivery, retry: attempt });
             const receipt = await api<{ sessionId: string }>(
                 path ? path + "/messages" : base + "sessions",
                 attempt,
             );
-            drafts.delete(id);
+            if (drafts.get(id)?.retry === attempt) drafts.delete(id);
             setDraft({ text: "", mode: "steer" });
             if (!id) {
                 await reload();
@@ -804,15 +861,78 @@ export function Chat({
                     {!!feed?.pending.length && (
                         <Queue items={feed.pending} read={feed.read} edit={edit} disabled={frozen} />
                     )}
-                    <div className="composer">
+                    <div
+                        className={"composer" + (dragging ? " file-over" : "")}
+                        onDragOver={(event) => {
+                            if (!event.dataTransfer.types.includes("Files")) return;
+                            event.preventDefault();
+                            const allowed = filesEnabled && name && !changed && !busy;
+                            event.dataTransfer.dropEffect = allowed ? "copy" : "none";
+                            drag(!!allowed);
+                        }}
+                        onDragLeave={(event) => {
+                            if (
+                                !(event.relatedTarget instanceof Node) ||
+                                !event.currentTarget.contains(event.relatedTarget)
+                            )
+                                drag(false);
+                        }}
+                        onDrop={(event) => {
+                            if (!event.dataTransfer.types.includes("Files")) return;
+                            event.preventDefault();
+                            drag(false);
+                            if (
+                                Array.from(event.dataTransfer.items).some(
+                                    (item) => item.webkitGetAsEntry?.()?.isDirectory,
+                                )
+                            ) {
+                                fail("请选择文件，暂不支持拖入文件夹");
+                                return;
+                            }
+                            addFiles(event.dataTransfer.files);
+                        }}
+                    >
+                        {batch && (
+                            <AttachmentTray
+                                batch={batch}
+                                busy={busy}
+                                transfer={transfer}
+                                changed={changed}
+                                remove={(id) => {
+                                    const items = batch.items.filter((item) => item.id !== id);
+                                    changeAttachments(items.length ? { ...batch, items } : undefined);
+                                }}
+                                cancel={() => upload.current?.abort()}
+                                retarget={() =>
+                                    changeAttachments({
+                                        workspaceId,
+                                        cwd,
+                                        items: batch.items.map((item) => ({ ...item, path: undefined })),
+                                    })
+                                }
+                            />
+                        )}
+                        {dragging && (
+                            <div className="drop-label">
+                                <Paperclip />
+                                松开以添加附件
+                            </div>
+                        )}
                         <textarea
                             aria-label="消息"
-                            placeholder="输入消息，或继续追问…"
+                            placeholder={
+                                filesEnabled ? "输入消息，粘贴截图或拖入文件…" : "输入消息，或继续追问…"
+                            }
                             ref={input}
                             autoFocus
                             rows={1}
                             value={draft.text}
                             readOnly={busy}
+                            onPaste={(event) => {
+                                if (!filesEnabled || !event.clipboardData.files.length) return;
+                                event.preventDefault();
+                                addFiles(event.clipboardData.files, true);
+                            }}
                             onChange={(e) => setDraft({ ...draft, text: e.target.value, retry: undefined })}
                             onKeyDown={(e) => {
                                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -831,6 +951,29 @@ export function Chat({
                             }}
                         />
                         <div className="row controls">
+                            {filesEnabled && (
+                                <>
+                                    <input
+                                        type="file"
+                                        hidden
+                                        multiple
+                                        ref={picker}
+                                        onChange={(event) => {
+                                            addFiles(event.currentTarget.files);
+                                            event.currentTarget.value = "";
+                                        }}
+                                    />
+                                    <button
+                                        className="icon attach"
+                                        aria-label="添加附件"
+                                        title="添加附件，支持粘贴截图和拖入文件"
+                                        disabled={busy || changed || !name}
+                                        onClick={() => picker.current?.click()}
+                                    >
+                                        <Paperclip />
+                                    </button>
+                                </>
+                            )}
                             <span className={"row status" + (active ? " doing" : "")}>
                                 <i className="dot" />
                                 {hint}
@@ -870,7 +1013,7 @@ export function Chat({
                                 className={stop ? "stop" : ""}
                                 title={stop ? "停止" : "发送"}
                                 aria-label={stop ? "停止" : "发送"}
-                                disabled={frozen || (!stop && (!draft.text.trim() || !name))}
+                                disabled={frozen || (!stop && !sendable)}
                                 onClick={() => (stop ? command() : send(mode))}
                             >
                                 {stop ? <Square size={13} fill="currentColor" /> : <ArrowUp />}

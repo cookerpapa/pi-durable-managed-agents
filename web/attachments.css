@@ -1,0 +1,116 @@
+.controls .attach {
+    height: 30px;
+    width: 30px;
+    flex: none;
+    margin-left: -5px;
+}
+.controls .attach svg {
+    width: 18px;
+    height: 18px;
+}
+.composer.file-over {
+    border-color: var(--accent);
+}
+.drop-label {
+    position: absolute;
+    inset: 3px;
+    z-index: 2;
+    border-radius: 16px;
+    background: #f1f1ffef;
+    border: 1px dashed #9797eb;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 550;
+    pointer-events: none;
+}
+.attachments {
+    margin: 0 2px 10px 0;
+}
+.attachment-list {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+    max-height: min(24dvh, 135px);
+    padding: 1px 0 3px;
+    scrollbar-width: thin;
+}
+.attachment {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 8px 6px 6px;
+    border: 1px solid var(--edge);
+    border-radius: 12px;
+    min-width: 0;
+    max-width: 240px;
+    flex: 1 1 154px;
+}
+.attachment img, .attachment > svg {
+    width: 38px;
+    height: 38px;
+    border-radius: 7px;
+    object-fit: cover;
+    flex: none;
+    background: var(--tint);
+    color: var(--accent);
+}
+.attachment > svg {
+    padding: 9px;
+}
+.attachment bdi, .attachment small, .attachment-note span {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.attachment bdi {
+    max-width: 180px;
+    font-size: 13px;
+    font-weight: 500;
+}
+.attachment small, .attachment-note {
+    font-size: 12px;
+    color: var(--dim);
+}
+.attachment button {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    color: #757888;
+    border-radius: 50%;
+}
+.attachment button:hover {
+    background: var(--paper);
+    color: var(--ink);
+}
+.attachment button svg {
+    width: 15px;
+}
+.attachment-note {
+    margin-top: 2px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.attachment-note button {
+    color: var(--accent);
+    flex: none;
+}
+@media (max-width: 480px) {
+    .attachment {
+        flex-basis: 140px;
+        gap: 6px;
+    }
+    .controls:has(.attach) .cwd {
+        max-width: 21%;
+    }
+    .attachment button {
+        height: 32px;
+        width: 28px;
+    }
+}

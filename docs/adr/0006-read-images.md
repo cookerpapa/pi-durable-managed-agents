@@ -7,3 +7,5 @@ The model reads a workspace path through the existing remote `read` tool. The fi
 The temporary reply carries text and at most one raster image. Pi commits the same image block in the native tool result. The existing terminal Task trigger releases the reply. Fork and pruning use the original Entry ranges. Model context follows Pi compaction. History retains the version seen by the model, which can differ from the source file. Original upload retention is a separate concern.
 
 Keep the existing Projector and account for raw bytes alongside record counts. Match Guest output, Kafka producer and topic capacities. There is no image consumer, attachment table or new event. A browser fetches pixels on demand by visible Session and Entry position. Text and SSE never carry base64.
+
+Composer files stay in the tab until Send. Local raster previews use object URLs restricted to image sources and release them on removal or unmount. The workspace service publishes each file before the browser submits the message with its confirmed paths. Workspace writes survive a cancelled or failed message. This preserves the existing workspace and mailbox lifetimes.

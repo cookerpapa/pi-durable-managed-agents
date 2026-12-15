@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Download, FileText, Folder, RefreshCw, Upload } from "lucide-react";
-import { api, explain, Refusal } from "./feed.ts";
+import { api, explain } from "./feed.ts";
+import { failure, size, upload } from "./upload.ts";
 
 type Item = { name: string; kind: "directory" | "file" | "other"; size: number | null };
 type Listing = { items: Item[]; after: string | null };
@@ -8,52 +9,6 @@ type Props = { base: string; name: string } & (
     | { insert: (path: string) => void; choose?: never }
     | { choose: (path: string) => void; insert?: never }
 );
-
-function size(bytes: number) {
-    if (bytes < 1024) return bytes + " B";
-    const unit = Math.min(Math.floor(Math.log2(bytes) / 10), 4);
-    return +(bytes / 1024 ** unit).toFixed(1) + " " + ["B", "KiB", "MiB", "GiB", "TiB"][unit];
-}
-
-function upload(url: string, file: File, percent: (n: number) => void, signal: AbortSignal) {
-    if (file.size > 256 * 1024 * 1024) throw new Refusal(413);
-    return new Promise<void>((resolve, reject) => {
-        const req = new XMLHttpRequest();
-        req.open("POST", "/v1/" + url);
-        req.setRequestHeader("Content-Type", "application/octet-stream");
-        req.upload.onprogress = (event) => {
-            if (event.total) percent(Math.round((100 * event.loaded) / event.total));
-        };
-        const cancel = () => req.abort();
-        signal.addEventListener("abort", cancel, { once: true });
-        req.onloadend = () => {
-            signal.removeEventListener("abort", cancel);
-            if (req.status === 401) window.dispatchEvent(new Event("signed-out"));
-            if (req.status === 201) resolve();
-            else reject(new Refusal(req.status));
-        };
-        req.send(file);
-    });
-}
-
-function failure(error: unknown) {
-    if (error instanceof Refusal) {
-        switch (error.code) {
-            case 400:
-                return "请检查文件名和所在目录";
-            case 409:
-                return "已有同名项目，已保留原文件";
-            case 413:
-                return "单个文件不能超过 256 MiB";
-            case 507:
-                return "工作区空间不足";
-            case 0:
-            case 503:
-                return "无法确认上传结果，请刷新检查";
-        }
-    }
-    return explain(error);
-}
 
 export function WorkspaceFiles({ base, name, insert, choose }: Props) {
     const [dir, setDir] = useState("");

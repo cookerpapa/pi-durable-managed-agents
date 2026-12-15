@@ -8,7 +8,7 @@ Use the [sandbox runbook](docs/sandboxes.md) to start the private execution serv
 
 ### Read images
 
-Upload through **文件**, use **引用** to put the workspace path in a message and ask the Agent to read it. A remote `read` of a supported image returns the pixels to a vision-capable model. The Guest preserves originals that meet the model limits and otherwise prepares a smaller image. Expand the confirmed tool result to see the version the Agent read. Click the preview to open it at its stored size.
+Paste a screenshot, drop files on the composer or use the paperclip. Ask the Agent to read the attached image. For existing workspace files, use **文件** and **引用**. A remote `read` of a supported image returns the pixels to a vision-capable model. The Guest preserves originals that meet the model limits and otherwise prepares a smaller image. Expand the confirmed tool result to see the version the Agent read. Click the preview to open it at its stored size.
 
 The existing Pi tool result retains this version even if the file changes. Forks share visible history. After compaction, images outside the kept range no longer accompany model requests. This does not delete the underlying Entry. The workspace remains the place to keep the source file. [Read limits and image deployment](docs/sandboxes.md#reading-images) · [Decision 6](docs/adr/0006-read-images.md)
 
@@ -121,6 +121,10 @@ The hash selects the space and Session. Each unsent draft stays in the current t
 Choose a workspace and working directory before first send, or when idle. With the file service enabled, select **浏览目录**, navigate from `/workspace`, choose **选用当前目录** and save. Manual entry remains available. A new workspace starts at `/workspace`. Deletion requires separate confirmation. It permanently retires the selected workspace and its files. The default workspace cannot be deleted. Conversations keep their history and can be assigned another workspace.
 
 Enter sends the selected mode (initially steer), Alt+Enter sends a follow-up, and Shift+Enter inserts a line break. On touch devices use the send button. With active work and an empty composer the button stops the displayed work. The server can subsequently offer continuation of an interrupted run or processing held mail. Children keep working independently.
+
+With workspace files enabled, the composer accepts pasted screenshots, dropped files and multiple selections from **添加附件**. Remove a card to discard it from the draft. The browser keeps files local until Send, including when switching Sessions within the space. A changed workspace or working directory requires confirmation before uploading there.
+
+Send uploads to the selected working directory, then appends each confirmed absolute path to the message in selection order. A name collision adds a short suffix to the new file. Files alone can be sent. The same rules apply to steer and follow-up. Each file is limited to 256 MiB. Sending fails if the directory does not exist or any upload fails. Retry in the same draft reuses confirmed uploads. Cancelling, removing an attachment, switching Sessions during upload, or withdrawing a message never deletes a file already saved to the workspace. If the connection drops before the server confirms an upload, check the directory for that file.
 
 With file access enabled, **文件** opens the selected workspace, including during a run. Choose or drop files to add them to the open directory. **引用** puts the absolute path in the composer. Uploads persist independently of messages and do not start compute. If the connection drops, refresh the directory to check the outcome. Only new names can be created. The Agent can subsequently change those files.
 
