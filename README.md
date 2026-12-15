@@ -18,9 +18,10 @@ The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/doc
 | `PMA_MODEL_ID` | Default OpenAI model for new Sessions. Required on accounts and Worker roles |
 | `PMA_MODEL_IDS` | Optional comma-separated additional model IDs offered by accounts. Choose models available from the Worker's proxy |
 | `PMA_API_HOST`, `PMA_API_PORT` | HTTP listener, default `127.0.0.1:8320`. Terminate TLS at the trusted ingress |
+| `PMA_FILES_URL`, `PMA_FILES_SECRET_FILE` | Optional private workspace file endpoint and dedicated secret. See [setup](docs/sandboxes.md#workspace-files-in-the-browser) |
 | `PMA_ALLOW_REGISTRATION` | Only the exact value `true` opens self-registration. Defaults to closed |
 
-Run `npm ci` and `npm run build` to build the browser client, then run `node src/main.ts accounts`. The container image includes the built client. Open `PMA_PUBLIC_ORIGIN` at the root path. The accounts role serves the React application and the JSON API. Each POST requires a matching Origin and Content-Type application/json. Use the same origin for the client and API. The authentication rate limiter uses the direct peer address. Configure per-client protection at the ingress if a reverse proxy shares one peer address.
+Run `npm ci` and `npm run build` to build the browser client, then run `node src/main.ts accounts`. The container image includes the built client. Open `PMA_PUBLIC_ORIGIN` at the root path. The accounts role serves the React application and the JSON API. Every POST requires a matching Origin. Send `application/json` except for workspace file uploads. Use the same origin for the client and API. The authentication rate limiter uses the direct peer address. Configure per-client protection at the ingress if a reverse proxy shares one peer address.
 
 Operators can run `node src/main.ts create-user` with a single JSON object on standard input containing `username` and `password`, even when public registration is closed. Pipe it from a protected secret source. The command returns a user ID and username. Provisioning a user grants no system privileges. To create an organization, run `node src/main.ts create-organization` with `ownerId` and `name` on standard input. The named existing user becomes the first administrator.
 
@@ -31,7 +32,7 @@ Usernames have 3–30 ASCII letters, digits or underscores and are case-insensit
 | POST `/v1/auth/register` | Accepts username and password when open. Sign in separately |
 | POST `/v1/auth/login` | Accepts username and password, returns an HttpOnly cookie |
 | POST `/v1/auth/logout` | Send an empty JSON object to revoke this login |
-| GET `/v1/me` | Returns the authenticated user, enabled memberships and model choices with the default first |
+| GET `/v1/me` | Returns the authenticated user, enabled memberships, model choices with the default first and the `workspaceFiles` capability |
 
 The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in user's assigned resources in the selected space are visible, including to organization admins.
 
@@ -39,6 +40,9 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 |---|---|
 | POST `/members/{userId}/add`, `/disable`, `/enable` | Enterprise admin only. Add an existing user or change their membership. Send an empty JSON object |
 | GET or POST `/workspaces` | List private workspaces or create one with a name |
+| GET `/workspaces/{id}/files?path=…&after=…` | List up to 200 entries in name order. Each item has `name`, `kind` and byte `size` for regular files. Pass the returned `after` for another page until null |
+| POST `/workspaces/{id}/files?path=…` | Create one file in an existing directory. Send raw `application/octet-stream` bytes with Content-Length up to 256 MiB. Returns 201 with `path`, `size` and `sha256`. An existing name returns 409 |
+| GET `/workspaces/{id}/download?path=…` | Stream a regular file as an attachment |
 | POST `/workspaces/{id}/delete` | Retire an owned non-default workspace. Send an empty JSON object. Physical cleanup follows asynchronously |
 | GET `/sessions` | List assigned Sessions with their active work, title, parent and agent name. Ordered by newest retained user mail, then Session ID |
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId, cwd and agent settings |
@@ -63,6 +67,10 @@ The existing low-level library APIs remain trusted host interfaces. Their caller
 Only the open Session holds a live stream. The hash selects the space and Session. Each unsent draft stays in the current tab's memory within that space. Switching spaces, signing out or refreshing drops these drafts. The sidebar title comes from the child agent's name or the first retained user letter. The latest such letter supplies `lastActiveAt`. Withdrawn and trimmed content cannot populate the sidebar. A single partial mailbox index supports both lookups.
 
 Choose a workspace and working directory before first send, or when idle. Enter sends the selected mode (initially steer), Alt+Enter sends a follow-up, and Shift+Enter inserts a line break. On touch devices use the send button. With active work and an empty composer the button stops the displayed work. The server can subsequently offer continuation of an interrupted run or processing held mail. Children keep working independently.
+
+With file access enabled, **文件** opens the selected workspace, including during a run. Choose or drop files to add them to the open directory. **引用** puts the absolute path in the composer. Uploads persist independently of messages and do not start compute. If the connection drops, refresh the directory to check the outcome. Only new names can be created. The Agent can subsequently change those files.
+
+The file API accepts a URL-encoded UTF-8 path relative to `/workspace`. Omit the path to list the root. Use forward slashes between components. Absolute paths, dot components, backslashes and control characters are rejected. The service never follows workspace symlinks. Directory pages and downloads show live files and may change if an Agent writes concurrently.
 
 The transcript renders visible Markdown and groups each tool result with its original call. The client excludes raw HTML and remote images. Scroll up for earlier pages. Up to twenty edge buttons follow the loaded user messages. Selecting an answer can fork a new independent Session or, after confirmation, remove subsequent history and retire descendants created in that suffix. Both operations check the requesting member's access. Pruning requires the affected Sessions to be idle. A pending receipt waits for the existing history fence path. The updated snapshot supplies the new visible range. A conflicting revision returns HTTP 409.
 

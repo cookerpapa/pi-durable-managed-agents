@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { randomUUID as id } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Pool } from "pg";
@@ -8,6 +8,7 @@ import type { TaskId } from "@earendil-works/pi-durable";
 import { provisionUser } from "../src/authentication.ts";
 import { TenantControl } from "../src/tenant-control.ts";
 import { commandHash, ToolExecutor } from "../src/tool-executor.ts";
+import { fileLock } from "../src/file-lock.ts";
 import { ResourceManager } from "../src/resource-manager.ts";
 import { WorkspaceStorage } from "../src/workspace-storage.ts";
 import type { SandboxProvider } from "../src/sandbox-provider.ts";
@@ -23,20 +24,33 @@ describe.skipIf(!db)("workspace ownership", () => {
         w: string,
         storage: WorkspaceStorage,
         service: ResourceManager;
-    let createCount: number, sent: number, deleted: number, disk: string, state: "running" | "unknown" | "stopped";
+    let createCount: number,
+        sent: number,
+        deleted: number,
+        disk: string,
+        state: "running" | "unknown" | "stopped";
     let provider: SandboxProvider;
     const sql = async (text: string, ...args: unknown[]) => (await pool.query(text, args)).rows;
     const current = async () =>
         (await sql("SELECT * FROM pma_platform.workspace_allocations WHERE workspace_id=$1", w))[0];
     const uses = () => sql("SELECT * FROM pma_platform.sandbox_turn_uses");
     const binding = async (turn: string, backend = "local") =>
-        (await sql("SELECT * FROM pma_platform.bind_workspace($1,$2,$3,$4)", w, turn, backend, storage.poolId))[0];
+        (
+            await sql(
+                "SELECT * FROM pma_platform.bind_workspace($1,$2,$3,$4)",
+                w,
+                turn,
+                backend,
+                storage.poolId,
+            )
+        )[0];
     const finish = async (l: TurnClaim) =>
         sql(
             "UPDATE pma_platform.turns SET state='completed',lease_id=NULL,lease_until=NULL,finished_at=clock_timestamp() WHERE id=$1",
             l.turn.id,
         );
-    const expire = () => sql("UPDATE pma_platform.sandbox_turn_uses SET release_at=now() WHERE release_at IS NOT NULL");
+    const expire = () =>
+        sql("UPDATE pma_platform.sandbox_turn_uses SET release_at=now() WHERE release_at IS NOT NULL");
     const executor = (backend = "local") =>
         new ToolExecutor(
             pool,
@@ -123,7 +137,9 @@ describe.skipIf(!db)("workspace ownership", () => {
             },
             async close() {},
         };
-        service = new ResourceManager({ pool, storage, provider, backend: "local" });
+        const fileLocks = join(dir, "locks");
+        await mkdir(fileLocks, { mode: 0o700 });
+        service = new ResourceManager({ pool, storage, provider, backend: "local", fileLocks });
     });
     afterEach(async () => {
         await service.close();
@@ -132,29 +148,68 @@ describe.skipIf(!db)("workspace ownership", () => {
         await admin.end();
         await rm(dir, { recursive: true, force: true });
     });
-    it("excludes first boot during an authorized direct upload, then routes writes through the Guest", async () => {
+    it("excludes first boot only during publication and keeps a ready sandbox's original expiry", async () => {
         const [account] = await sql(
             "SELECT tenant_id,assigned_user_id FROM pma_platform.workspaces WHERE workspace_id=$1",
             w,
         );
         const actor = { workspaceId: w, tenantId: account.tenant_id, userId: account.assigned_user_id };
-        await expect(service.reserveUpload({ ...actor, userId: id() })).rejects.toThrow();
-        const reservation = await service.reserveUpload(actor);
-        if (reservation.route !== "direct") throw Error("Expected upload reservation");
-        expect(createCount).toBe(0);
-        expect((await service.reserveUpload(actor)).route).toBe("wait");
+        await expect(service.withUpload({ ...actor, userId: id() }, async () => {})).rejects.toThrow();
         const a = await start(),
             req = request(a);
-        await expect(executor().submit(req)).rejects.toMatchObject({ code: "PMA90" });
-        expect(await sql("SELECT FROM pma_platform.tool_operations")).toHaveLength(0);
-        expect(await service.finishUpload(id())).toBe(false);
-        expect(await service.finishUpload(reservation.allocation)).toBe(true);
+        const receipt = await service.withUpload(actor, async (volume) => {
+            expect(createCount).toBe(0);
+            expect((await current()).phase).toBe("upload");
+            await service.sweep();
+            expect((await current()).phase).toBe("upload");
+            await expect(executor().submit(req)).rejects.toMatchObject({ code: "PMA90" });
+            expect(await sql("SELECT FROM pma_platform.tool_operations")).toHaveLength(0);
+            return volume.receipt;
+        });
+        expect(await current()).toBeUndefined();
         expect(await executor().submit(req)).toBe("accepted");
         await service.sweep();
-        expect((await service.reserveUpload(actor)).route).toBe("guest");
-        expect(await service.finishUpload(reservation.allocation)).toBe(false);
-        expect((await current()).phase).toBe("ready");
+        await finish(a);
+        const first = await current(),
+            deadline = await uses();
+        expect(first.phase).toBe("ready");
+        await service.withUpload(actor, async (volume) => {
+            expect(volume.receipt).toBe(receipt);
+            expect(await current()).toEqual(first);
+        });
+        expect(await uses()).toEqual(deadline);
+        expect(createCount).toBe(1);
     });
+
+    it("only the owning backend can reap a cold reservation after the writer releases its lock", async () => {
+        const lock = (await fileLock(service.options.fileLocks!, w))!;
+        const [{ target }] = await sql(
+            "SELECT * FROM pma_platform.bind_workspace($1,null,'local',$2)",
+            w,
+            storage.poolId,
+        );
+        try {
+            await service.sweep();
+            expect((await current()).allocation_id).toBe(target);
+        } finally {
+            await lock.close();
+        }
+        const other = new ResourceManager({ ...service.options, backend: "other" });
+        await other.sweep();
+        expect((await current()).allocation_id).toBe(target);
+        await service.sweep();
+        expect(await current()).toBeUndefined();
+        const [newOwner] = await sql(
+            "SELECT * FROM pma_platform.bind_workspace($1,null,'local',$2)",
+            w,
+            storage.poolId,
+        );
+        await service.reconcile(target);
+        expect((await current()).allocation_id).toBe(newOwner.target);
+        await service.sweep();
+        expect(await current()).toBeUndefined();
+    });
+
     it("shares concurrent first use, keeps the other Turn, and retires only once", async () => {
         const [a, b] = [await start(), await start()];
         const [l, r] = await Promise.all([binding(a.turn.id), binding(b.turn.id)]);
@@ -197,8 +252,13 @@ describe.skipIf(!db)("workspace ownership", () => {
         await sql("update pma_platform.workspace_allocations set recheck_id=null where recheck_id=$1", old);
         expect((await current()).recheck_id).toBeTruthy();
         expect(
-            (await sql("select route from pma_platform.bind_workspace($1,null,'local',$2)", w, storage.poolId))[0]
-                .route,
+            (
+                await sql(
+                    "select route from pma_platform.bind_workspace($1,null,'local',$2)",
+                    w,
+                    storage.poolId,
+                )
+            )[0].route,
         ).toBe("unavailable");
         await Promise.all([finish(a), finish(b)]);
         await expire();
@@ -290,7 +350,9 @@ describe.skipIf(!db)("workspace ownership", () => {
             expect(await client(r)).toBe("duplicate");
             await expect.poll(async () => (await current()).recheck_id).toBeTruthy();
             await expect
-                .poll(async () => JSON.parse((await sql("select result from pma_platform.tool_operations"))[0].result))
+                .poll(async () =>
+                    JSON.parse((await sql("select result from pma_platform.tool_operations"))[0].result),
+                )
                 .toMatchObject({ isError: true, text: expect.stringContaining("Outcome unknown") });
             expect(sent).toBe(1);
         } finally {

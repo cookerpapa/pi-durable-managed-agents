@@ -1,4 +1,7 @@
 import { EventEmitter, once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { checkLockDirectory, fileLock } from "./file-lock.ts";
+import { ControlError } from "./tenant-control.ts";
 import type { Pool, PoolClient } from "pg";
 import { verifyMount, type Instance, type SandboxProvider } from "./sandbox-provider.ts";
 import { WorkspaceStorage, type Volume } from "./workspace-storage.ts";
@@ -13,7 +16,9 @@ type Allocation = {
     storage_receipt: string | null;
     deleted_at: Date | null;
 };
+export type FileOwner = { tenantId: string; userId: string; workspaceId: string };
 export type ManagerOptions = {
+    fileLocks?: string;
     pool: Pool;
     storage: WorkspaceStorage;
     provider: SandboxProvider;
@@ -43,6 +48,7 @@ export class ResourceManager {
 
     async start() {
         await this.options.storage.check();
+        if (this.options.fileLocks) await checkLockDirectory(this.options.fileLocks);
         await this.listen();
         this.timer = setInterval(() => this.wake(), 1000);
         this.wake();
@@ -111,9 +117,9 @@ export class ResourceManager {
         }
         const { rows } = await pool.query<{ allocation_id: string }>(
             "SELECT allocation_id FROM pma_platform.workspace_allocations WHERE backend_id=$1 " +
-                "AND (phase IN ('reserved','starting','retiring') OR recheck_id IS NOT NULL) " +
+                "AND (phase IN ('reserved','starting','retiring') OR recheck_id IS NOT NULL OR ($3 AND phase='upload')) " +
                 "AND ($2::uuid IS NULL OR allocation_id>$2) ORDER BY allocation_id LIMIT 32",
-            [backend, this.cursor],
+            [backend, this.cursor, Boolean(this.options.fileLocks)],
         );
         this.cursor = rows.length === 32 ? rows.at(-1)!.allocation_id : null;
         for (let i = 0; i < rows.length && !this.stopping; i += 4) {
@@ -127,7 +133,9 @@ export class ResourceManager {
         );
         this.cleanupCursor = deleted.rowCount === 16 ? deleted.rows.at(-1)!.workspace_id : null;
         for (const row of deleted.rows)
-            await this.cleanup(row.workspace_id).catch(() => this.options.onError?.("Workspace cleanup still pending"));
+            await this.cleanup(row.workspace_id).catch(() =>
+                this.options.onError?.("Workspace cleanup still pending"),
+            );
     }
 
     // Serialize storage preparation and physical cleanup across service restarts.
@@ -140,7 +148,9 @@ export class ResourceManager {
         };
         db.on("error", onError);
         try {
-            if (!(await db.query("SELECT pg_try_advisory_lock(hashtextextended($1, 52)) AS ok", [w])).rows[0].ok)
+            if (
+                !(await db.query("SELECT pg_try_advisory_lock(hashtextextended($1, 52)) AS ok", [w])).rows[0].ok
+            )
                 return;
             try {
                 await db.query("SET synchronous_commit=on");
@@ -186,16 +196,38 @@ export class ResourceManager {
             | undefined;
     }
 
-    /** Internal file service only. A crashed uploader keeps its reservation until verified closed. */
-    async reserveUpload(owner: {
-        tenantId: string;
-        userId: string;
-        workspaceId: string;
-    }): Promise<
-        | { route: "direct"; allocation: string; volume: Volume }
-        | { route: "guest"; target: Instance }
-        | { route: "wait" | "unavailable" }
-    > {
+    async withUpload<T>(owner: FileOwner, publish: (volume: Volume, lock: number) => Promise<T>): Promise<T> {
+        const { fileLocks } = this.options;
+        if (!fileLocks) throw Error("File service disabled");
+        const until = Date.now() + 5000;
+        do {
+            const guard = await fileLock(fileLocks, owner.workspaceId);
+            if (!guard) {
+                await delay(50);
+                continue;
+            }
+            let waiting: string;
+            try {
+                const route = await this.reserveUpload(owner);
+                if (route.route === "wait") waiting = route.id;
+                else {
+                    try {
+                        return await publish(route.volume, guard.fd);
+                    } finally {
+                        if (route.allocation) await this.finishUpload(route.allocation);
+                    }
+                }
+            } finally {
+                await guard.close();
+            }
+            await this.waitForChange(waiting, Math.min(750, Math.max(1, until - Date.now())));
+        } while (!this.stopping && Date.now() < until);
+        throw Error("Workspace busy");
+    }
+
+    private async reserveUpload(
+        owner: FileOwner,
+    ): Promise<{ route: "publish"; allocation?: string; volume: Volume } | { route: "wait"; id: string }> {
         const { pool, backend, storage } = this.options;
         const w = owner.workspaceId;
         const route = await inTransaction(pool, "write", async (db) => {
@@ -206,36 +238,52 @@ export class ResourceManager {
                     "AND w.deleted_at IS NULL AND m.disabled_at IS NULL FOR SHARE OF m",
                 [w, owner.tenantId, owner.userId],
             );
-            if (!checked.rowCount) throw Error("Workspace unavailable");
+            if (!checked.rowCount) throw new ControlError(404);
             return (
-                await db.query("SELECT * FROM pma_platform.bind_workspace($1,NULL,$2,$3)", [w, backend, storage.poolId])
+                await db.query("SELECT * FROM pma_platform.bind_workspace($1,NULL,$2,$3)", [
+                    w,
+                    backend,
+                    storage.poolId,
+                ])
             ).rows[0];
         });
-        if (route.route === "guest")
-            return { route: "guest", target: { allocation: route.target, instance: route.instance } };
-        if (route.route === "wait") return { route: "wait" };
-        if (route.route !== "direct" && route.route !== "initialize") return { route: "unavailable" };
+        if (route.route === "wait") return { route: "wait", id: route.target };
+        if (route.route === "guest") {
+            const item = await this.load(route.target);
+            if (
+                !item?.storage_receipt ||
+                item.phase !== "ready" ||
+                item.deleted_at ||
+                item.recheck_id ||
+                item.workspace_id !== w ||
+                item.instance_id !== route.instance
+            )
+                throw Error("Workspace unavailable");
+            return { route: "publish", volume: await storage.volume(w, item.storage_receipt) };
+        }
+        if (route.route !== "direct" && route.route !== "initialize") throw Error("Workspace unavailable");
         try {
             const item = await this.load(route.target);
             if (!item || item.deleted_at) throw Error("Upload no longer authorized");
             const volume = await storage.volume(w, item.storage_receipt);
-            await inTransaction(pool, "write", async (db) => {
-                const checked = await db.query(
-                    "UPDATE pma_platform.workspaces w SET storage_receipt=$2 WHERE w.workspace_id=$1 " +
-                        "AND (storage_receipt IS NULL OR storage_receipt=$2) AND deleted_at IS NULL " +
-                        "AND EXISTS (SELECT FROM pma_platform.workspace_allocations WHERE workspace_id=$1 AND allocation_id=$3 AND phase='upload')",
-                    [w, volume.receipt, route.target],
-                );
-                if (!checked.rowCount) throw Error("Upload no longer authorized");
-            });
-            return { route: "direct", allocation: route.target, volume };
+            if (!item.storage_receipt)
+                await inTransaction(pool, "write", async (db) => {
+                    const checked = await db.query(
+                        "UPDATE pma_platform.workspaces w SET storage_receipt=$2 WHERE w.workspace_id=$1 " +
+                            "AND (storage_receipt IS NULL OR storage_receipt=$2) AND deleted_at IS NULL " +
+                            "AND EXISTS (SELECT FROM pma_platform.workspace_allocations WHERE workspace_id=$1 AND allocation_id=$3 AND phase='upload')",
+                        [w, volume.receipt, route.target],
+                    );
+                    if (!checked.rowCount) throw Error("Upload no longer authorized");
+                });
+            return { route: "publish", allocation: route.target, volume };
         } catch (e) {
             await this.finishUpload(route.target);
             throw e;
         }
     }
 
-    async finishUpload(id: string) {
+    private async finishUpload(id: string) {
         return inTransaction(
             this.options.pool,
             "write",
@@ -273,7 +321,19 @@ export class ResourceManager {
     private async manage(id: string) {
         const { provider, backend, storage } = this.options;
         const initial = await this.load(id);
-        if (!initial || initial.phase === "upload") return;
+        if (!initial) return;
+        if (initial.phase === "upload") {
+            if (!this.options.fileLocks) return;
+            const guard = await fileLock(this.options.fileLocks, initial.workspace_id);
+            if (guard) {
+                try {
+                    await this.finishUpload(id);
+                } finally {
+                    await guard.close();
+                }
+            }
+            return;
+        }
         return this.exclusive(initial.workspace_id, async (db) => {
             const row = await this.load(id, db);
             if (!row || row.phase === "upload") return;

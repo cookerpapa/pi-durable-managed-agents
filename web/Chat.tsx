@@ -5,6 +5,7 @@ import {
     ChevronDown,
     CornerRightUp,
     Folder,
+    FolderOpen,
     ListEnd,
     PanelLeftOpen,
     Play,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 import type { AgentSelection, AgentSettings, ModelChoice, Mail, Mode, Session, Workspace } from "./model.ts";
 import { api, explain, Refusal, useFeed } from "./feed.ts";
+import { WorkspaceFiles } from "./WorkspaceFiles.tsx";
 import { Logo, Thread } from "./Thread.tsx";
 
 type Settings = { workspaceId: string; cwd: string };
@@ -31,6 +33,7 @@ type Props = {
     base: string;
     session?: Session;
     title: string;
+    filesEnabled: boolean;
     models: ModelChoice[];
     workspaces: Workspace[];
     drafts: Map<string, Draft>;
@@ -378,6 +381,7 @@ export function Chat({
     title,
     models,
     workspaces,
+    filesEnabled,
     drafts,
     reload,
     open,
@@ -392,6 +396,7 @@ export function Chat({
     const [error, fail] = useState("");
     const [busy, wait] = useState(false);
     const [workspace, choose] = useState(false);
+    const [files, browse] = useState<string>();
     const [instructions, customize] = useState<string>();
     const local = draft.agent ?? {
         modelId: models[0].id,
@@ -580,6 +585,11 @@ export function Chat({
                     <ChevronDown />
                 </button>
                 <span className="fill" />
+                {filesEnabled && name && (
+                    <button className="browse" title="工作区文件" onClick={() => browse(workspaceId)} disabled={busy}>
+                        <FolderOpen /> 文件
+                    </button>
+                )}
                 <button className="icon mobile" title="新会话" onClick={() => open("")}>
                     <Plus />
                 </button>
@@ -695,6 +705,23 @@ export function Chat({
                     save={(instructions) => setAgent({ instructions })}
                     close={() => customize(undefined)}
                 />
+            )}
+            {files && files === workspaceId && name && (
+                <Dialog title="工作区文件" close={() => browse(undefined)}>
+                    <WorkspaceFiles
+                        base={base + "workspaces/" + workspaceId}
+                        name={name}
+                        insert={(path) => {
+                            browse(undefined);
+                            setDraft((old) => ({
+                                ...old,
+                                text: [old.text, path].filter(Boolean).join("\n"),
+                                retry: undefined,
+                            }));
+                            requestAnimationFrame(() => input.current?.focus());
+                        }}
+                    />
+                </Dialog>
             )}
             {workspace && (
                 <ChooseWorkspace

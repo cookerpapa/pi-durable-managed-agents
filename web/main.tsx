@@ -340,6 +340,7 @@ function Client({
                         session={session}
                         title={session ? label(session) : "新会话"}
                         workspaces={data.workspaces}
+                        filesEnabled={user.workspaceFiles}
                         models={user.models}
                         drafts={drafts.current}
                         reload={reload}

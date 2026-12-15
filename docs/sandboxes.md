@@ -32,6 +32,29 @@ Build each image at a new immutable path. Set `PMA_BOXLITE_IMAGE` for future all
 
 On the Worker, supply `PMA_SANDBOX_URL=http://127.0.0.1:8321` and the same `PMA_SANDBOX_SECRET_FILE` via a dedicated secret mount in addition to the regular Worker settings. Use an authenticated private network and TLS proxy between hosts. The service binds `PMA_SANDBOX_HOST` and `PMA_SANDBOX_PORT`, defaulting to loopback and 8321. The private POST /tools endpoint requires a separate bearer secret of at least 32 characters. Never expose it to the browser, the model, a workspace, or Guest. The service validates command size, arguments, operation hash, deadline and the current Turn authorization. A rolled-back admission for another backend can be forwarded once to the URL in the trusted JSON map `PMA_SANDBOX_PEERS`. All peers must use the same storage pool, DB and service secret. Run one BoxLite service per dedicated runtime home.
 
+## Workspace files in the browser
+
+For the single-host directory pool, enable the file API on both the sandbox and accounts roles. The sandbox service uses its existing listener. Keep the secret distinct from tool, model, authentication and live stream credentials. Give the accounts role only the file credential for this service. Keep the secret and locks outside every workspace.
+
+```sh
+# Run once as the sandbox service user
+umask 077
+mkdir -m 700 "$base/file-locks"
+openssl rand -hex 48 > "$base/files.secret"
+# Sandbox
+export PMA_FILES_LOCK_DIR="$base/file-locks"
+export PMA_FILES_SECRET_FILE="$base/files.secret"
+# Accounts on the same host, using its own read-only mount of the same credential
+export PMA_FILES_URL=http://127.0.0.1:8321
+export PMA_FILES_SECRET_FILE=/run/secrets/files
+```
+
+Use a stable absolute lock directory owned by this backend, mode 0700. Keep the same lock files across restarts. The backend must have /usr/bin/flock, /usr/bin/python3, /proc, and Linux storage supporting anonymous temporary files, hard link publication and directory fsync. This path has been exercised with local ext4 and BoxLite. Check the storage semantics before enabling it on a different filesystem. Private HTTP is limited to loopback. For a separate host use HTTPS to the managing backend. File operations do not forward to tool peers.
+
+The accounts role authenticates each operation and streams the request or response. Allow 256 MiB uploads and disable request buffering at the reverse proxy. The sandbox service checks workspace assignment and the login again before publishing a new name. Only the completed file is visible to the Guest. Browsing an empty workspace does not prepare the volume. First upload prepares storage without allocating a VM. An interrupted transfer leaves no partial file name. If publication succeeds but the reply is lost, list the directory and check the file before retrying.
+
+Drain file requests before removing the configuration. Confirm no upload reservation remains on this backend. Removing the settings and restarting both services hides the file browser and leaves all workspace data in place.
+
 ## Shared CephFS
 
 Provision a filesystem and a dedicated subvolume group. Mount its root at the same absolute path on all eligible nodes. Restrict infrastructure access to the mount. Supply an installed `ceph` CLI with narrowly scoped subvolume management credentials to the sandbox service. Set `PMA_STORAGE_TYPE=cephfs`, `PMA_STORAGE_ROOT`, `PMA_STORAGE_POOL_ID`, `PMA_CEPH_FS`, and `PMA_CEPH_GROUP`. Ensure the service UID can create the pool marker and access the data directories. Initialize once before starting the first service. Nodes must verify that the mount is available before accepting placement. Never fall back to a local directory if a network mount is lost.
@@ -62,7 +85,7 @@ The API key goes only to the management endpoint. The [Cube envd Process API](ht
 - The frozen cwd is the initial working directory. The VM filesystem outside /workspace is temporary. A short allocation label on each result makes changes visible. Missing directories and failed commands return tool errors. Use the workspace selection endpoint to change cwd while idle.
 - When a Turn completes, a PG trigger sets its use's release time to 30 minutes later. An indexed sweep retires an instance only after its last use expires. The scheduler is unchanged. Notifications accelerate handoff. Polling covers time passing and missed notifications. Use a session-capable PG connection pool for this service, including LISTEN and advisory locks.
 - Unavailable instances retain ownership. A stale check cannot clear a newer outage. The BoxLite adapter checks the exact native identity before stopping it. On Linux it verifies exit of the dedicated BoxLite PID namespace, including detached bubblewrap supervisors left alive by the SDK. It uses a pidfd, matching box sockets, supervisor identity and log inode. Run with visibility of its own child processes. A cleanup failure keeps the allocation blocked.
-- Monitor reserved, starting, retiring, upload, non-null recheck_id and soft-deleted workspaces with a pool ID. On an unresolved outage isolate the old host and positively verify the physical instance, pending create requests, and all remaining writers before operator repair. Never repoint a backend ID to a different runtime home or drop an ownership row on timeout. A crashed file service must establish closure before calling finishUpload. reserveUpload and finishUpload are trusted internal coordination APIs only.
+- Monitor reserved, starting, retiring, upload, non-null recheck_id and soft-deleted workspaces with a pool ID. On an unresolved outage isolate the old host and positively verify the physical instance, pending create requests, and all remaining writers before operator repair. Never repoint a backend ID to a different runtime home or drop an ownership row on timeout. The original backend checks the local writer lock before releasing a crashed upload reservation. Keep the lock directory available for recovery.
 - For upgrades, drain all Workers and existing jobs before migrating. Apply the same revision to all roles. The migration replaces the tool admission function and installs workspace ownership. Before removing an execution backend, retire its allocations while the service and management credentials are still available.
 
 ## Acceptance

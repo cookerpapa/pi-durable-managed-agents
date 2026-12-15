@@ -5,6 +5,8 @@ import { type ManagerOptions, ResourceManager } from "./resource-manager.ts";
 import { ToolExecutor, type ToolRequest, type Admission } from "./tool-executor.ts";
 import { ToolReplies } from "./tool-replies.ts";
 import { runGuest, sessionLabel, type Instance, type Result } from "./sandbox-provider.ts";
+import { serveFiles } from "./workspace-files.ts";
+import { ControlError } from "./tenant-control.ts";
 import { isToolRequest } from "./sandbox-tools.ts";
 
 const outcomes: Admission[] = ["accepted", "duplicate", "expired", "closed", "conflict", "fenced", "stopped"];
@@ -40,12 +42,22 @@ export function sandboxClient(url: string, secret: string, forwarded = false) {
     };
 }
 
-type Options = ManagerOptions & { secret: string; host?: string; port?: number; peers?: Record<string, string> };
+type Options = ManagerOptions & {
+    secret: string;
+    fileSecret?: string;
+    host?: string;
+    port?: number;
+    peers?: Record<string, string>;
+};
 const failed = (text: string): Result => ({ text, isError: true });
 
 export async function startSandboxService(options: Options) {
     const { pool, backend, provider, storage, secret } = options;
     if (secret.length < 32) throw Error("Dedicated sandbox secret is required");
+    if (options.fileSecret !== undefined &&
+        (!options.fileLocks || options.fileSecret.length < 32 || options.fileSecret === secret))
+        throw Error("Use a dedicated file credential and lock directory");
+    const fileKey = options.fileSecret && Buffer.from("Bearer " + options.fileSecret);
     const manager = new ResourceManager(options);
     const replies = new ToolReplies(pool);
     const pending = new Set<Promise<void>>();
@@ -124,10 +136,24 @@ export async function startSandboxService(options: Options) {
             }
         }
     }
-    const server = createServer({ requestTimeout: 15000, maxHeaderSize: 4096 }, async (req, res) => {
+    const limits = { headersTimeout: 15000, requestTimeout: fileKey ? 300000 : 15000, maxHeaderSize: fileKey ? 16384 : 4096 };
+    const server = createServer(limits, async (req, res) => {
         const auth = Buffer.from(req.headers.authorization ?? "");
-        if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) {
+        const files = req.url?.startsWith("/files?");
+        const token = files ? fileKey : expected;
+        if (!token || auth.length !== token.length || !timingSafeEqual(auth, token)) {
             res.writeHead(401).end();
+            return;
+        }
+        if (!stopped && files) {
+            try {
+                await serveFiles(manager, req, res);
+            } catch (error) {
+                if (res.headersSent || res.destroyed) return res.destroy();
+                const { code } = error as NodeJS.ErrnoException;
+                const status = code === "ENOSPC" || code === "EDQUOT" ? 507 : 503;
+                res.writeHead(error instanceof ControlError ? error.status : status).end();
+            }
             return;
         }
         if (stopped || req.url !== "/tools" || req.method !== "POST") {

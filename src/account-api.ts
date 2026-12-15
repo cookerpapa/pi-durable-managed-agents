@@ -5,6 +5,7 @@ import { choices, type SessionDefaults } from "./agent-settings.ts";
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { SessionEvents } from "./session-events.ts";
 import type { LiveAccess } from "./live-session.ts";
+import { fileClient, type FileService } from "./file-transfer.ts";
 import { serveWeb } from "./web.ts";
 import { transcriptPage } from "./transcript.ts";
 
@@ -28,8 +29,11 @@ async function parseBody(req: IncomingMessage) {
     return body as Record<string, unknown>;
 }
 
-export function createAccountServer(options: AccountOptions & { defaults: SessionDefaults; live?: LiveAccess }) {
+export function createAccountServer(
+    options: AccountOptions & { defaults: SessionDefaults; live?: LiveAccess; files?: FileService },
+) {
     const auth = accountAuthentication(options);
+    const files = options.files && fileClient(options.files);
     const wake = new SessionWakeNotifier(options.pool.options);
     const control = new TenantControl(options.pool, options.defaults, wake);
     const events = new SessionEvents(options.pool, options.live);
@@ -54,9 +58,20 @@ export function createAccountServer(options: AccountOptions & { defaults: Sessio
         const identity = await auth.authenticate(cookie);
         if (!identity) throw new ControlError(401);
         if (method === "GET" && path.length === 2 && path[1] === "me")
-            return Response.json({ userId: identity.userId, username: identity.username, spaces: await control.spaces(identity.userId), models: choices(options.defaults) });
+            return Response.json({
+                userId: identity.userId,
+                username: identity.username,
+                spaces: await control.spaces(identity.userId),
+                models: choices(options.defaults),
+                workspaceFiles: !!files,
+            });
         if (path[1] !== "tenants" || path.length < 4) throw new ControlError(404);
         const actor = { tenantId: uuid(path[2]), userId: identity.userId };
+        if (path.length === 6 && path[3] === "workspaces" && (path[5] === "files" || path[5] === "download")) {
+            if (!files) throw new ControlError(404);
+            const owner = { ...actor, loginId: identity.loginId, workspaceId: uuid(path[4]) };
+            return files(req, res, owner, path[5] === "download");
+        }
         if (method === "GET" && path.length === 6 && path[3] === "sessions") {
             const query = new URLSearchParams(req.url?.split("?")[1]);
             const id = uuid(path[4]);

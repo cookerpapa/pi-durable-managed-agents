@@ -1202,3 +1202,122 @@ form textarea.instructions:focus {
         max-width: 28%;
     }
 }
+
+.browse {
+    flex: none;
+    font-size: 13px;
+    color: #555b6b;
+    padding: 6px 10px;
+    border-radius: 9px;
+}
+.browse:hover {
+    background: var(--paper);
+}
+dialog:has(.files) {
+    width: min(610px, 94vw);
+    padding: 22px;
+}
+.files {
+    margin-top: 19px;
+}
+.files-bar {
+    border: 1px solid var(--edge);
+    background: var(--paper);
+    border-radius: 13px;
+    padding: 8px;
+}
+.files-bar .icon,
+.file-row .icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+}
+.files-bar .primary {
+    padding: 6px 12px;
+    min-height: 35px;
+    flex: none;
+}
+.files-path {
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 530;
+}
+.files-path > *,
+.file-row bdi {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: pre;
+}
+.files-path bdi {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 3.3em;
+    overflow: auto;
+    scrollbar-width: thin;
+}
+.files-list {
+    margin: 10px 0;
+    height: clamp(125px, 39dvh, 330px);
+    overflow-y: auto;
+    scrollbar-width: thin;
+}
+.files-list p {
+    color: var(--dim);
+    text-align: center;
+    padding: 28px 0;
+}
+.files-list p[role="alert"] {
+    color: #ad433f;
+}
+.files.dragging .files-list {
+    background: var(--tint);
+    border-radius: 9px;
+    outline: 1px dashed var(--accent);
+}
+.file-row {
+    min-height: 45px;
+    padding: 6px 5px 6px 10px;
+    border-bottom: 1px solid #f1f1f4;
+}
+.file-folder {
+    width: 100%;
+    justify-content: flex-start;
+    min-height: 32px;
+}
+.file-folder svg,
+.file-insert,
+.file-row a:hover {
+    color: var(--accent);
+}
+.file-insert {
+    font-size: 13px;
+    flex: none;
+}
+.file-insert:hover {
+    text-decoration: underline;
+}
+.files-notice {
+    border-top: 1px solid var(--edge);
+    padding-top: 12px;
+    max-height: 14dvh;
+    overflow: auto;
+    font-size: 13px;
+    color: #626977;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+}
+@media (max-width: 540px) {
+    dialog:has(.files) {
+        padding: 15px;
+    }
+    .files .row {
+        gap: 6px;
+    }
+    .files-path {
+        font-size: 12px;
+    }
+    .file-row {
+        padding-left: 3px;
+    }
+}

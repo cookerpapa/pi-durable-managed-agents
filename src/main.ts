@@ -38,6 +38,12 @@ function onShutdown(stop: () => Promise<void>): void {
 const mode = process.argv[2] ?? "worker";
 const databaseUrl = required("PMA_DATABASE_URL");
 const sandboxSecret = async () => (await readFile(required("PMA_SANDBOX_SECRET_FILE"), "utf8")).trim();
+const fileSecret = async () => {
+    if (!process.env.PMA_FILES_SECRET_FILE) return;
+    const secret = (await readFile(required("PMA_FILES_SECRET_FILE"), "utf8")).trim();
+    if (secret.length < 32) throw new Error("Use a private file service secret of at least 32 characters");
+    return secret;
+};
 const workerSecret = async () => (await readFile(required("PMA_WORKER_SECRET_FILE"), "utf8")).trim();
 const liveSecret = async () => {
     if (!process.env.PMA_LIVE_SECRET_FILE) return;
@@ -68,7 +74,9 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         const { createAccountServer }=await import("./account-api.ts");
         const { openaiDefaults } = await import("./agent-settings.ts");
         const secret = await liveSecret();
+        const files = await fileSecret();
         const api=createAccountServer({
+            files: files ? { url: required("PMA_FILES_URL"), secret: files } : undefined,
             ...await login(),allowRegistration:process.env.PMA_ALLOW_REGISTRATION==="true",
             live: secret ? {secret, schedulerUrl:required("PMA_SCHEDULER_URL")} : undefined,
             defaults:openaiDefaults(required("PMA_MODEL_ID"), process.env.PMA_MODEL_IDS),
@@ -125,7 +133,10 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
                 apiKey:(await readFile(required("PMA_CUBE_KEY_FILE"),"utf8")).trim(),
                 receipts:required("PMA_CUBE_RECEIPTS"),
             });
+        const files = await fileSecret();
         const service=await startSandboxService({
+            fileSecret: files,
+            fileLocks: files ? required("PMA_FILES_LOCK_DIR") : undefined,
             pool,storage,provider,backend,secret:await sandboxSecret(),
             host:process.env.PMA_SANDBOX_HOST??"127.0.0.1",port:positiveInteger("PMA_SANDBOX_PORT",8321),
             peers:process.env.PMA_SANDBOX_PEERS?JSON.parse(process.env.PMA_SANDBOX_PEERS):undefined,

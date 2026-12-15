@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID as uuid } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
@@ -97,7 +97,44 @@ try {
     await once(reserve, "listening");
     const port = (reserve.address() as AddressInfo).port;
     const origin = "http://127.0.0.1:" + port;
+    const image = process.env.PMA_TEST_BOXLITE_IMAGE;
+    async function sandbox(image: string) {
+        const root = await mkdtemp(join(tmpdir(), "web-guest-"));
+        const key = uuid(),
+            fileSecret = uuid();
+        const fileLocks = join(root, "locks");
+        await mkdir(fileLocks, { mode: 0o700 });
+        const storage = new WorkspaceStorage({ poolId: uuid(), root });
+        await storage.initialize();
+        const provider = await boxliteProvider({ home: join(root, "runtime"), image, cpus: 1, memoryMib: 512 });
+        const service = await startSandboxService({
+            pool,
+            secret: key,
+            fileSecret,
+            fileLocks,
+            backend: "browser",
+            storage,
+            provider,
+            onError,
+        });
+        cleanup.push(async () => {
+            try {
+                await pool.query(
+                    "UPDATE pma_platform.sandbox_turn_uses SET release_at=now()-interval '1 second' WHERE release_at IS NOT NULL",
+                );
+                await service.manager.sweep();
+            } finally {
+                await service.close();
+            }
+            assert.equal((await pool.query("SELECT FROM pma_platform.workspace_allocations")).rowCount, 0);
+            await rm(root, { recursive: true });
+        });
+        const url = "http://127.0.0.1:" + service.port;
+        return { submit: sandboxClient(url, key), files: { url, secret: fileSecret } };
+    }
+    const transport = image ? await sandbox(image) : undefined;
     const api = createAccountServer({
+        files: transport?.files,
         pool,
         origin,
         allowRegistration: true,
@@ -153,6 +190,29 @@ try {
     await visible(".welcome");
     console.log("Browser login, workspace, queued mail and Stop passed");
 
+    async function upload(name: string, value: string) {
+        await button("上传").waitFor();
+        await p.waitForFunction(() => !!document.querySelector("dialog .primary:enabled"));
+        await p.locator('dialog input[type="file"]').setInputFiles({
+            name,
+            mimeType: "text/plain",
+            buffer: Buffer.from(value),
+        });
+        await p.locator(".file-row").filter({ hasText: name }).waitFor();
+    }
+    if (transport) {
+        const count = async () => (await pool.query("SELECT FROM pma_platform.turns")).rowCount;
+        const before = await count();
+        await input.fill("分析这个文件");
+        await p.getByTitle("工作区文件", { exact: true }).click();
+        await upload("hello.txt", "web-to-guest");
+        await button("引用").click();
+        assert.equal(await input.inputValue(), "分析这个文件\n/workspace/hello.txt");
+        assert.equal(await count(), before);
+        assert.equal((await pool.query("SELECT FROM pma_platform.workspace_allocations")).rowCount, 0);
+        await input.fill("");
+        console.log("Cold web upload and path insertion passed without scheduling a Turn or allocating a VM");
+    }
     const models = createModels();
     const faux = fauxProvider({
         provider: model.provider,
@@ -183,36 +243,6 @@ try {
     );
     const kafka = brokers ? await connectKafkaWriter(brokers, topic) : undefined;
     if (kafka) cleanup.push(() => kafka.disconnect());
-    const image = process.env.PMA_TEST_BOXLITE_IMAGE;
-    async function sandbox(image: string) {
-        const root = await mkdtemp(join(tmpdir(), "web-guest-"));
-        const key = uuid();
-        const storage = new WorkspaceStorage({ poolId: uuid(), root });
-        await storage.initialize();
-        const provider = await boxliteProvider({ home: join(root, "runtime"), image, cpus: 1, memoryMib: 512 });
-        const service = await startSandboxService({
-            pool,
-            secret: key,
-            backend: "browser",
-            storage,
-            provider,
-            onError,
-        });
-        cleanup.push(async () => {
-            try {
-                await pool.query(
-                    "UPDATE pma_platform.sandbox_turn_uses SET release_at=now()-interval '1 second' WHERE release_at IS NOT NULL",
-                );
-                await service.manager.sweep();
-            } finally {
-                await service.close();
-            }
-            assert.equal((await pool.query("SELECT FROM pma_platform.workspace_allocations")).rowCount, 0);
-            await rm(root, { recursive: true });
-        });
-        return sandboxClient("http://127.0.0.1:" + service.port, key);
-    }
-    const transport = image ? await sandbox(image) : undefined;
     const worker = startSessionWorker({
         pool,
         models,
@@ -220,7 +250,7 @@ try {
         schedulerUrl,
         live: { secret: liveSecret },
         kafka,
-        sessionExtensions: transport ? (jobs) => [sandboxTools(jobs, transport)] : undefined,
+        sessionExtensions: transport ? (jobs) => [sandboxTools(jobs, transport.submit)] : undefined,
         agent: { model },
         maxSessions: 2,
         leaseMs: 30000,
@@ -298,10 +328,39 @@ try {
 
     if (transport) {
         faux.setResponses([
-            answer(tool("bash", { command: "pwd" }), { stopReason: "toolUse" }),
+            answer(
+                tool("bash", {
+                    command:
+                        "pwd; cat hello.txt; mkdir -p reports; echo guest-ok > reports/result.txt; for ((i=0; i<150; i++)); do if [[ -f reports/说明.txt ]]; then cat reports/说明.txt; break; fi; sleep 0.1; done",
+                }),
+                { stopReason: "toolUse" },
+            ),
             answer("当前工作目录是 `/workspace`。"),
         ]);
         await send("查看当前工作目录");
+        const {
+            rows: [home],
+        } = await pool.query("SELECT tenant_id,workspace_id FROM pma_platform.workspaces WHERE name='Default'");
+        const files = "/v1/tenants/" + home.tenant_id + "/workspaces/" + home.workspace_id + "/files";
+        await visible(".work");
+        for (let attempt = 0; attempt < 40; attempt++) {
+            const listing = await p.request.get(origin + files);
+            assert.equal(listing.status(), 200);
+            if ((await listing.json()).items.some((item: { name: string }) => item.name === "reports")) break;
+            await p.waitForTimeout(200);
+        }
+        const allocation = async () =>
+            (
+                await pool.query(
+                    "SELECT allocation_id FROM pma_platform.workspace_allocations WHERE phase='ready'",
+                )
+            ).rows;
+        const prior = await allocation();
+        assert.equal(prior.length, 1);
+        await p.getByTitle("工作区文件", { exact: true }).click();
+        await button("reports").click();
+        await upload("说明.txt", "warm");
+        await p.locator("dialog").getByTitle("关闭").click();
         await p.locator(".work button").filter({ hasText: "已完成" }).click();
         await p.locator(".output pre").last().filter({ hasText: "/workspace" }).waitFor();
         await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
@@ -316,6 +375,33 @@ try {
                 document.querySelector(".bottom")!.getBoundingClientRect().top,
         );
         await shot("tool");
+        assert.match(await p.locator(".output pre").last().innerText(), /web-to-guestwarm/);
+        await p.getByTitle("工作区文件", { exact: true }).click();
+        await button("reports").click();
+        await p.getByText("说明.txt", { exact: true }).waitFor();
+        await p.waitForFunction(() => !!document.querySelector("dialog .primary:enabled"));
+        await shot("files");
+        await p.setViewportSize({ width: 360, height: 740 });
+        await shot("files-mobile");
+        assert.ok(await p.locator("dialog").evaluate((el) => el.scrollWidth <= el.clientWidth));
+        await p.setViewportSize({ width: 1440, height: 940 });
+        await upload("说明.txt", "replacement");
+        await p.getByText(/已保留原文件/).waitFor();
+        for (const [name, value] of [
+            ["result.txt", "guest-ok\n"],
+            ["说明.txt", "warm"],
+        ]) {
+            const downloading = p.waitForEvent("download");
+            await p.locator(".file-row").filter({ hasText: name }).getByTitle("下载").click();
+            const file = await downloading;
+            assert.equal(file.suggestedFilename(), name);
+            assert.equal(await readFile(await file.path(), "utf8"), value);
+        }
+        assert.deepEqual(await allocation(), prior);
+        await p.getByTitle("上一级").click();
+        await button("reports").waitFor();
+        await p.locator("dialog").getByTitle("关闭").click();
+        console.log("Live workspace upload, conflict, folder navigation and guest file download passed");
         console.log("BoxLite guest result remained on its call after refresh");
     }
     const retained = (await pool.query("SELECT session_id FROM pma_platform.sessions WHERE auto_wake_paused"))

@@ -34,7 +34,7 @@ export type Session = {
 };
 export type Workspace = { workspaceId: string; name: string };
 export type Space = { tenantId: string; personal: boolean; name: string };
-export type Account = { userId: string; username: string; spaces: Space[]; models: ModelChoice[] };
+export type Account = { workspaceFiles: boolean; userId: string; username: string; spaces: Space[]; models: ModelChoice[] };
 
 function merge(previous: Entry[], latest: Entry[]) {
     if (!latest.length) return previous;
