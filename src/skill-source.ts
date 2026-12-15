@@ -75,32 +75,35 @@ export function skillRequest(value: unknown): SkillRequest {
     return { action, source, scope, ...(ref !== undefined && { ref }) };
 }
 
-async function get(url: string, limit: number, signal: AbortSignal, accept: string) {
-    const request = async () => {
-        const response = await fetch(url, {
+async function get(url: string, limit: number, signal: AbortSignal, accept: string, fallback?: string) {
+    const request = async (target: string, media: string, timeout: number) => {
+        const response = await fetch(target, {
             redirect: "error",
-            signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-            headers: { accept, "user-agent": "pi-managed-agents" },
+            signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+            headers: { accept: media, "user-agent": "pi-managed-agents" },
         });
         if (!response.ok || !response.body) {
             await response.body?.cancel();
             if (response.status >= 500) throw Error("GitHub temporarily unavailable");
             throw new ControlError(response.status === 404 ? 404 : 503);
         }
-        return response.body;
+        let size = 0;
+        const chunks: Buffer[] = [];
+        for await (const data of response.body) {
+            size += data.byteLength;
+            if (size > limit) throw new ControlError(413);
+            chunks.push(Buffer.from(data));
+        }
+        return Buffer.concat(chunks);
     };
-    const body = await request().catch((error) => {
+    try {
+        return await request(url, accept, fallback ? 6000 : 15000);
+    } catch (error) {
         if (signal.aborted || error instanceof ControlError) throw error;
-        return request();
-    });
-    let size = 0;
-    const chunks: Buffer[] = [];
-    for await (const data of body) {
-        size += data.byteLength;
-        if (size > limit) throw new ControlError(413);
-        chunks.push(Buffer.from(data));
+        return fallback
+            ? request(fallback, "application/vnd.github.raw+json", 15000)
+            : request(url, accept, 15000);
     }
-    return Buffer.concat(chunks);
 }
 
 export async function githubSkill(source: string, ref = "HEAD") {
@@ -133,7 +136,7 @@ export async function githubSkill(source: string, ref = "HEAD") {
         if (!item.path.startsWith(prefix) || item.type === "tree") continue;
         const file = item.path.slice(prefix.length);
         check(item.type === "blob" && ["100644", "100755"].includes(item.mode) && validPath(file));
-        check(Number.isSafeInteger(item.size) && item.size >= 0);
+        check(/^[0-9a-f]{40}$/.test(item.sha) && Number.isSafeInteger(item.size) && item.size >= 0);
         bytes += item.size;
         if (item.size > 2 << 20 || bytes > 8 << 20 || sources.length >= 128) throw new ControlError(413);
         sources.push({ file, sha: item.sha, size: item.size, mode: item.mode });
@@ -153,7 +156,13 @@ export async function githubSkill(source: string, ref = "HEAD") {
                     commit +
                     "/" +
                     path.split("/").map(encodeURIComponent).join("/");
-                const data = await get(url, item.size, signal, "application/octet-stream");
+                const data = await get(
+                    url,
+                    item.size,
+                    signal,
+                    "application/octet-stream",
+                    api + "/git/blobs/" + item.sha,
+                );
                 check(
                     data.length === item.size &&
                         createHash("sha1")

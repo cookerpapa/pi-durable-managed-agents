@@ -53,6 +53,24 @@ it("resolves the ref once and checks only matching files from the immutable tree
         { path: "SKILL.md", data: Buffer.from(text).toString("base64"), executable: false },
     ]);
 });
+it("can recover a raw download failure by fetching the exact Git blob", async () => {
+    const requests: string[] = [];
+    const fetcher = vi.fn(async (url: string, options: RequestInit) => {
+        requests.push(url);
+        if (url.endsWith("/commits/HEAD")) return new Response(commit);
+        if (url.includes("/git/trees/")) return Response.json({ tree: [file] });
+        if (url.startsWith("https://raw.githubusercontent.com/"))
+            throw new TypeError("temporary connection failure");
+        expect(url).toBe("https://api.github.com/repos/example/skills/git/blobs/" + sha);
+        expect(new Headers(options.headers).get("accept")).toBe("application/vnd.github.raw+json");
+        return new Response(text);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const result = await githubSkill("example/skills/skills/demo");
+    expect(result.files).toHaveLength(1);
+    expect(requests).toHaveLength(4);
+});
+
 it.each([
     { truncated: true },
     { mode: "120000" },
