@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { migratePostgres, PlatformMailbox, PlatformTurns, SessionLeases, startSessionWorker, startWakeScheduler } from "../src/index.ts";
+import { pendingKafkaFences } from "../src/session-leases.ts";
 import { startFencePublisher } from "../src/fence-publisher.ts";
 import { inTransaction } from "../src/postgres.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
@@ -227,8 +228,13 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
             await delay(230);
             expect(worker.retiring).toBe(false);
             await pool.query("UPDATE pma_platform.turns SET lease_until=clock_timestamp() WHERE session_id=$1", [stuck.sessionId]);
-            await pool.query("SELECT pma_platform.expire_turn_leases(128)");
-            await kafka.publish({ kind: "fence", sessionId: stuck.sessionId, epoch: "2" });
+            // A concurrent heartbeat can make SKIP LOCKED miss the first expiry sweep.
+            const fence = { kind: "fence" as const, sessionId: stuck.sessionId, epoch: "2" };
+            await expect.poll(async () => {
+                await pool.query("SELECT pma_platform.expire_turn_leases(128)");
+                return pendingKafkaFences(pool, 128, topic);
+            }).toEqual([fence]);
+            await kafka.publish(fence);
             await expect.poll(() => cancelled).toBe(true);
             if (scenario === "closes") {
                 await delay(240);
