@@ -1,13 +1,17 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import { skillRequest } from "./skill-source.ts";
 import type { SessionJobs } from "./tool-replies.ts";
 import type { Admission, ToolRequest } from "./tool-executor.ts";
 
 const path = Type.String({ minLength: 1, maxLength: 4096 });
 const parameters = {
     bash: Type.Object(
-        { command: Type.String({ minLength: 1 }), timeout: Type.Optional(Type.Integer({ minimum: 1, maximum: 600 })) },
+        {
+            command: Type.String({ minLength: 1 }),
+            timeout: Type.Optional(Type.Integer({ minimum: 1, maximum: 600 })),
+        },
         { additionalProperties: false },
     ),
     read: Type.Object(
@@ -48,7 +52,10 @@ const envelope = Type.Object(
         ),
         epoch,
         leaseId: uuid,
-        command: Type.Object({ name: Type.String(), arguments: Type.Object({}) }, { additionalProperties: false }),
+        command: Type.Object(
+            { name: Type.String(), arguments: Type.Object({}) },
+            { additionalProperties: false },
+        ),
     },
     { additionalProperties: false },
 );
@@ -56,6 +63,16 @@ const envelope = Type.Object(
 export function isToolRequest(value: unknown): value is ToolRequest {
     if (!Value.Check(envelope, value)) return false;
     const { command, address } = value;
+    if (command.name === "skill") {
+        try {
+            const { action } = skillRequest(command.arguments);
+            return (
+                (action === "install" || action === "remove") && address.deadline <= Date.now() + 120000 + 5000
+            );
+        } catch {
+            return false;
+        }
+    }
     return (
         address.deadline <= Date.now() + 720000 &&
         names.some((name) => name === command.name && Value.Check(parameters[name], command.arguments)) &&
@@ -77,7 +94,10 @@ export function sandboxTools(jobs: SessionJobs, submit: (request: ToolRequest) =
                     if (Buffer.byteLength(JSON.stringify(command)) > 80000)
                         return {
                             output: [
-                                { type: "text" as const, text: "Tool input exceeds 80,000 bytes. Use smaller edits." },
+                                {
+                                    type: "text" as const,
+                                    text: "Tool input exceeds 80,000 bytes. Use smaller edits.",
+                                },
                             ],
                             isError: true,
                         };

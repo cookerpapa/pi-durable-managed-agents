@@ -12,6 +12,7 @@ npm ci --prefix runtimes --ignore-scripts
 export PMA_DATABASE_URL='postgresql:///managed'
 base="$(mktemp -d "$HOME/.cache/pma-local.XXXXXXXX")"
 mkdir -m 700 "$base/pool" "$base/runtime"
+# Install Debian 13 python3-pip-whl or set PMA_PIP_WHEEL to its verified 25.1.1 wheel.
 python3 -I scripts/build-guest.py "$base/image-v1"
 umask 077
 openssl rand -hex 32 > "$base/sandbox.secret"
@@ -26,9 +27,23 @@ node src/main.ts sandbox
 
 Keep the pool ID, paths and backend name stable across restarts. Run init-storage once on an empty dedicated pool. It refuses to overwrite an existing identity. The directory backend is for a single host. Do not put the runtime home or credentials inside a workspace.
 
+The builder needs npm bundled with Node, Git with HTTPS support and standard templates, curl, Debian Mozilla roots, and the Debian 13 pip 25.1.1 wheel (python3-pip-whl 25.1.1+dfsg-1). It checks the wheel SHA256 before unpacking. The sandbox host requires system Python 3 with PyYAML (tested with Debian python3-yaml 6.0.2). Skill metadata parsing uses the non-constructing BaseLoader in a bounded helper.
+
 The development image includes `/usr/bin/node`, `/bin/bash`, `/bin/sleep`, Git, basic Unix utilities and the build interpreter as `/usr/bin/python3`. Use the system interpreter. The script includes its standard library and native dependencies, excluding host site packages and user configuration. Supply additional packages in a custom image if needed.
 
 Build each image at a new immutable path. Set `PMA_BOXLITE_IMAGE` for future allocations and restart the sandbox service after draining tool calls. Existing guests retain their image until the resource manager releases them. Default VM size is 2 CPUs and 1024 MiB. Set `PMA_BOXLITE_CPUS` and `PMA_BOXLITE_MEMORY_MIB` to change future allocations.
+
+## Public IPv4 and private ingress
+
+Use a dedicated sandbox host with no routed Guest IPv6. BoxLite receives a nonempty allowlist of IPv4 ranges. Cube receives explicit deny ranges, no public ingress and no template allows. The adapters exclude non-public, special-purpose, metadata, and local interface networks. Add platform endpoints, cloud-specific addresses, other nodes, private overlays with public numbering and public NAT addresses to `PMA_SANDBOX_DENY_CIDRS` on the sandbox service. Use a comma-separated list of IPv4 CIDRs, including /32 for a single IP. Keep provider-native isolation and infrastructure firewall rules in force. Check effective policies on every execution node. A public destination may receive source code. DNS is not a content filter.
+
+On systemd-resolved hosts where the BoxLite shim cannot resolve public names, give **only the sandbox service** an NSS configuration with `hosts: files dns`. Preserve the remaining entries from the host. A service drop-in can use `BindReadOnlyPaths=/etc/pma-local/sandbox-nsswitch.conf:/etc/nsswitch.conf`. Do not overwrite the host file. Before enabling users, test HTTPS and a dedicated local canary, check protected ranges and verify the second mount is read-only. Drain all existing allocations before changing mounts, network rules or the Guest image. Verify provider deletion before forgetting ownership.
+
+### Skill storage and authorization
+
+The pool root holds `.pma-skills/<tenant UUID>/<member UUID>/data` outside all writable volumes. Grant only the exact member directory as a read-only host mount. Preserve this directory when exporting the pool. Files are shared independently of workspace or Session lifetime. Under CephFS every manager and Cubelet must see the same pool paths. Keep the service-owned parents inaccessible to Guests. Guest setup probes the workspace identity, the member directory and its read-only enforcement.
+
+Worker discovery uses the existing internal sandbox credential and a live claim. Mutations use ordinary operation admission, bounded waits and stored replies. The browser uses a separate file credential and the signed-in member. A public GitHub installation requires outbound HTTPS to api.github.com and raw.githubusercontent.com from the sandbox service. A package must fit 128 regular files, 2 MiB per file, 8 MiB total and a 128 KiB SKILL.md. Symlinks, special files, truncated trees and directory overwrites are refused. The helper stages beside the mounted data directory, then publishes by Linux renameat2 with RENAME_NOREPLACE. Only complete folders become visible. After a hard kill, private staging remnants can be removed with the service drained. A lost reply may mean an installation succeeded. Inspect the catalog before retrying. Rollback requires draining the same roles and restoring matching configuration, image and code, keeping existing workspace and member data.
 
 On the Worker, supply `PMA_SANDBOX_URL=http://127.0.0.1:8321` and the same `PMA_SANDBOX_SECRET_FILE` via a dedicated secret mount in addition to the regular Worker settings. Use an authenticated private network and TLS proxy between hosts. The service binds `PMA_SANDBOX_HOST` and `PMA_SANDBOX_PORT`, defaulting to loopback and 8321. The private POST /tools endpoint requires a separate bearer secret of at least 32 characters. Never expose it to the browser, the model, a workspace, or Guest. The service validates command size, arguments, operation hash, deadline and the current Turn authorization. A rolled-back admission for another backend can be forwarded once to the URL in the trusted JSON map `PMA_SANDBOX_PEERS`. All peers must use the same storage pool, DB and service secret. Run one BoxLite service per dedicated runtime home.
 
@@ -69,7 +84,7 @@ Each workspace gets a distinct CephFS subvolume on demand. Management uses the p
 
 ## CubeSandbox 0.9.0
 
-Use the same CephFS mount on the manager and every eligible Cubelet. Explicitly allow the storage prefix for Cube's host-mount facility. Restrict the CubeAPI endpoint to the trusted service. Provide a pinned template with a non-root guest user and Node 24 at /usr/bin/node. Enable private ingress and the native envd Process API. The adapter requests no outbound access, no automatic restart and no native idle expiry. It requires the corresponding runtime detail and private traffic credential before use.
+Use the same CephFS mount on the manager and every eligible Cubelet. Explicitly allow the storage prefix for Cube's host-mount facility. Restrict the CubeAPI endpoint to the trusted service. Provide a pinned template with a non-root guest user and Node 24 at /usr/bin/node. Enable private ingress and the native envd Process API. The adapter requests public egress with private exclusions, no automatic restart and no native idle expiry. Cube detail must expose the effective deny list and have no overriding allow entries or proxy rules. It requires the corresponding runtime detail and private traffic credential before use.
 
 | Setting | Meaning |
 |---|---|

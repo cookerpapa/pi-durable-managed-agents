@@ -7,6 +7,7 @@ import { SessionEvents } from "./session-events.ts";
 import type { LiveAccess } from "./live-session.ts";
 import { fileClient, type FileService } from "./file-transfer.ts";
 import { ScheduleError } from "./schedule-time.ts";
+import { skillEndpoint } from "./skill-client.ts";
 import { serveWeb } from "./web.ts";
 import { transcriptPage } from "./transcript.ts";
 
@@ -45,7 +46,8 @@ export function createAccountServer(
             throw new ControlError(403);
         const path = req.url?.split("?")[0].split("/").slice(1) ?? [];
         if (path[0] !== "v1") {
-            if (method === "GET" && await serveWeb(req.url!.split("?")[0], res, !!options.allowRegistration)) return;
+            if (method === "GET" && (await serveWeb(req.url!.split("?")[0], res, !!options.allowRegistration)))
+                return;
             throw new ControlError(404);
         }
         const cookie = req.headers.cookie ?? "";
@@ -68,6 +70,14 @@ export function createAccountServer(
             });
         if (path[1] !== "tenants" || path.length < 4) throw new ControlError(404);
         const actor = { tenantId: uuid(path[2]), userId: identity.userId };
+        if (path.length === 6 && path[3] === "workspaces" && path[5] === "skills") {
+            if (!options.files) throw new ControlError(404);
+            const viewer = { ...actor, loginId: identity.loginId, workspaceId: uuid(path[4]) };
+            const command = method === "GET" ? { action: "list" } : await parseBody(req);
+            return Response.json(
+                await skillEndpoint(options.files.url, options.files.secret, { viewer, command }, true),
+            );
+        }
         if (path.length === 6 && path[3] === "workspaces" && (path[5] === "files" || path[5] === "download")) {
             if (!files) throw new ControlError(404);
             const owner = { ...actor, loginId: identity.loginId, workspaceId: uuid(path[4]) };
@@ -78,16 +88,28 @@ export function createAccountServer(
             const id = uuid(path[4]);
             if (path[5] === "messages") {
                 const before = query.has("before") ? Number(query.get("before")) : undefined;
-                if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new ControlError(400);
+                if (before !== undefined && (!Number.isSafeInteger(before) || before < 1))
+                    throw new ControlError(400);
                 return Response.json((await transcriptPage(options.pool, actor, id, before)).page);
             }
             if (path[5] === "events") {
                 const pending = query.getAll("pending");
                 if (pending.length > 128) throw new ControlError(400);
-                return events.subscribe(res, { ...identity, ...actor }, id, pending.map(uuid), query.get("live") === "1");
+                return events.subscribe(
+                    res,
+                    { ...identity, ...actor },
+                    id,
+                    pending.map(uuid),
+                    query.get("live") === "1",
+                );
             }
         }
-        const data = await control.request(actor, method, path.slice(3), method === "POST" ? await parseBody(req) : {});
+        const data = await control.request(
+            actor,
+            method,
+            path.slice(3),
+            method === "POST" ? await parseBody(req) : {},
+        );
         return Response.json(data);
     }
     const server = createServer(async (req, res) => {
@@ -98,7 +120,8 @@ export function createAccountServer(
             res.statusCode = reply.status;
             const cookies = reply.headers.getSetCookie();
             if (cookies.length) res.setHeader("Set-Cookie", cookies);
-            if (reply.headers.has("content-type")) res.setHeader("Content-Type", reply.headers.get("content-type")!);
+            if (reply.headers.has("content-type"))
+                res.setHeader("Content-Type", reply.headers.get("content-type")!);
             res.end(Buffer.from(await reply.arrayBuffer()));
         } catch (error) {
             if (res.headersSent || res.destroyed) return res.destroy();

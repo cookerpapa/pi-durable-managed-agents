@@ -2,6 +2,8 @@
 import gzip
 import hashlib
 import json
+import os
+import zipfile
 import re
 import shutil
 import subprocess
@@ -51,6 +53,38 @@ def binary(root, src, dest):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(lib, target)
 
+def development_tools(root):
+    git = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip())
+    binary(root, git/"git-remote-http", root/"usr/lib/git-core/git-remote-http")
+    (root/"usr/lib/git-core/git-remote-https").symlink_to("git-remote-http")
+    shutil.copytree("/usr/share/git-core/templates", root/"usr/share/git-core/templates")
+    ca = root/"etc/ssl/certs/ca-certificates.crt"
+    ca.parent.mkdir(parents=True)
+    certs = sorted(Path("/usr/share/ca-certificates/mozilla").glob("*.crt"))
+    if not certs:
+        raise RuntimeError("Install the distribution CA certificates")
+    ca.write_bytes(b"\n".join(f.read_bytes() for f in certs))
+    (root/"usr/lib/ssl").mkdir(exist_ok=True)
+    (root/"usr/lib/ssl/cert.pem").symlink_to("/etc/ssl/certs/ca-certificates.crt")
+    (root/"usr/lib/ssl/certs").symlink_to("/etc/ssl/certs")
+    (root/"usr/bin/env").symlink_to("/bin/env")
+    (root/"etc/nsswitch.conf").write_text("hosts: files dns\n")
+    npm = Path(shutil.which("npm")).resolve().parents[1]
+    if json.loads((npm/"package.json").read_text())["name"] != "npm":
+        raise RuntimeError("Use the npm bundled with Node")
+    shutil.copytree(npm, root/"usr/lib/node_modules/npm", symlinks=True)
+    for cmd in ("npm", "npx"):
+        (root/"usr/bin"/cmd).symlink_to(f"../lib/node_modules/npm/bin/{cmd}-cli.js")
+    wheel = Path(os.environ.get("PMA_PIP_WHEEL", "/usr/share/python-wheels/pip-25.1.1-py3-none-any.whl"))
+    if digest(wheel.read_bytes()) != "sha256:20568e5d750393b2a331d6b261886cbe5d62aca3f54d49a39815b7474d34cd9c":
+        raise RuntimeError("Expected the pinned Debian 13 python3-pip-whl")
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(root/"usr/lib/python3/dist-packages")
+    for name in ("pip", "pip3"):
+        script = root/"usr/bin"/name
+        script.write_text('#!/bin/sh\nexec /usr/bin/python3 -m pip "$@"\n')
+        script.chmod(0o755)
+
 def python_runtime(root):
     version = f"python{sys.version_info.major}.{sys.version_info.minor}"
     binary(root, sys.executable, root / "usr/bin" / version)
@@ -77,9 +111,10 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / directory).mkdir(parents=True, exist_ok=True)
     (root/"etc/passwd").write_text("root:x:0:0:root:/root:/bin/bash\nuser:x:1000:1000:user:/home/user:/bin/bash\n")
     (root/"etc/group").write_text("root:x:0:\nuser:x:1000:\n")
-    for cmd in "node bash sleep cat id pwd ls env cp mv rm mkdir touch head tail wc grep sed tr find date uname printf git".split():
+    for cmd in "node bash sleep cat id pwd ls env cp mv rm mkdir touch head tail wc grep sed tr find date uname printf git curl tar gzip ln chmod".split():
         binary(root, shutil.which(cmd), root / ("usr/bin" if cmd == "node" else "bin") / cmd)
     python_runtime(root)
+    development_tools(root)
     (root/"bin/sh").symlink_to("bash")
     archive = Path(tmp)/"image.tar"
     with tarfile.open(archive,"w") as tar:

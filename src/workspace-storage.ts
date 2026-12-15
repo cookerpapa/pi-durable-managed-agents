@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { uuid } from "./tenant-control.ts";
 
 const execute = promisify(execFile);
-export type Volume = { workspaceId: string; receipt: string; path: string };
+export type Volume = { workspaceId: string; receipt: string; path: string; skills?: string };
 export type StorageOptions = { root: string; poolId: string; ceph?: { filesystem: string; group: string } };
 
 async function createMarker(path: string, identity: string) {
@@ -41,13 +41,17 @@ export class WorkspaceStorage {
         if (
             this.root === "/" ||
             !options.root.startsWith("/") ||
-            (this.ceph && ![this.ceph.filesystem, this.ceph.group].every((s) => /^[a-zA-Z0-9_][\w.-]*$/.test(s)))
+            (this.ceph &&
+                ![this.ceph.filesystem, this.ceph.group].every((s) => /^[a-zA-Z0-9_][\w.-]*$/.test(s)))
         )
             throw Error("Invalid workspace storage configuration");
     }
 
     private async checkRoot() {
-        if ((await realpath(this.root)) !== this.root || (this.ceph && (await statfs(this.root)).type !== 0x00c36400))
+        if (
+            (await realpath(this.root)) !== this.root ||
+            (this.ceph && (await statfs(this.root)).type !== 0x00c36400)
+        )
             throw Error("Wrong workspace mount");
     }
 
@@ -85,6 +89,26 @@ export class WorkspaceStorage {
         if (!path.startsWith(this.root + sep) || (this.ceph && !path.split(sep).includes(id)))
             throw Error("Unexpected workspace location");
         return path;
+    }
+
+    async userSkills(tenantId: string, userId: string, create = true): Promise<string | undefined> {
+        await this.check();
+        let folder = this.root;
+        for (const part of [".pma-skills", uuid(tenantId), uuid(userId), "data"]) {
+            folder = join(folder, part);
+            if (create)
+                await mkdir(folder, { mode: 0o700 }).catch((e) => {
+                    if (e.code !== "EEXIST") throw e;
+                });
+            try {
+                if ((await realpath(folder)) !== folder || !(await stat(folder)).isDirectory())
+                    throw Error("Unexpected personal skill directory");
+            } catch (e) {
+                if (!create && (e as NodeJS.ErrnoException).code === "ENOENT") return;
+                throw e;
+            }
+        }
+        return folder;
     }
 
     async volume(workspaceId: string, expected: string | null): Promise<Volume> {

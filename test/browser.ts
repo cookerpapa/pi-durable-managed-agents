@@ -21,6 +21,7 @@ import { runKafkaProjector } from "../src/kafka-projector.ts";
 
 import { boxliteProvider } from "../src/boxlite.ts";
 import { WorkspaceStorage } from "../src/workspace-storage.ts";
+import { skillCatalog } from "../src/skill-client.ts";
 import { sandboxTools } from "../src/sandbox-tools.ts";
 import { sandboxClient, startSandboxService } from "../src/sandbox-service.ts";
 
@@ -130,7 +131,7 @@ try {
             await rm(root, { recursive: true });
         });
         const url = "http://127.0.0.1:" + service.port;
-        return { submit: sandboxClient(url, key), files: { url, secret: fileSecret } };
+        return { submit: sandboxClient(url, key), catalog: skillCatalog(url,key), files: { url, secret: fileSecret } };
     }
     const transport = image ? await sandbox(image) : undefined;
     const api = createAccountServer({
@@ -250,6 +251,7 @@ try {
         schedulerUrl,
         live: { secret: liveSecret },
         kafka,
+        skills: transport,
         sessionExtensions: transport ? (jobs) => [sandboxTools(jobs, transport.submit)] : undefined,
         agent: { model },
         maxSessions: 2,
@@ -482,6 +484,91 @@ try {
         assert.equal(await input.inputValue(), "草稿");
         await input.fill("");
         console.log("Workspace picker, directory failure, rebind and retirement passed");
+
+        const prompts: string[] = [];
+        const skillInput = "---\nname: pdf\ndescription: Review PDF files.\n---\nPRIVATE_SKILL_BODY";
+        const localInput = "---\nname: review\ndescription: Check local changes.\n---\nLOCAL_BODY";
+        const inspect = (messages: readonly { role: string }[]) => {
+            prompts.push(JSON.stringify(messages.filter((m) => m.role === "system").at(-1)));
+        };
+        let got = "";
+        faux.setResponses([
+            answer(
+                [
+                    tool("write", { path: "/workspace/packages/pdf/SKILL.md", content: skillInput }),
+                    tool("write", { path: "/workspace/packages/review/SKILL.md", content: localInput }),
+                ],
+                { stopReason: "toolUse" },
+            ),
+            answer(tool("skill", { action: "install", source: "/workspace/packages/pdf", scope: "user" }), {
+                stopReason: "toolUse",
+            }),
+            ({ messages }) => {
+                inspect(messages);
+                return answer(tool("read", { path: "/skills/pdf/SKILL.md" }), { stopReason: "toolUse" });
+            },
+            ({ messages }) => {
+                got = JSON.stringify(messages.filter((m) => m.role === "toolResult").at(-1));
+                return answer("已安装文档技能。");
+            },
+        ]);
+        await send("安装我的文档处理技能");
+        await p.getByText("已安装文档技能。", { exact: true }).waitFor({ timeout: 26000 });
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        assert.ok(prompts[0].includes("/skills/pdf/SKILL.md") && !prompts[0].includes("PRIVATE_SKILL_BODY"));
+        assert.ok(got.includes("PRIVATE_SKILL_BODY"));
+        await button("管理 Skill").click();
+        await p.locator(".skill-item").filter({ hasText: "pdf" }).waitFor();
+        await button("安装 Skill").click();
+        await p.locator('dialog [name="source"]').fill("/workspace/packages/review");
+        assert.equal(await p.locator('dialog [name="scope"]').inputValue(), "workspace");
+        await shot("skill-install");
+        await button("确认安装").click();
+        await p.locator(".skill-item").filter({ hasText: "/workspace/.agents/skills/review/" }).waitFor();
+        await shot("skills");
+        await p.setViewportSize({ width: 390, height: 844 });
+        await shot("skills-mobile");
+        assert.ok(await p.locator("dialog").evaluate((el) => el.scrollWidth <= el.clientWidth));
+        await p.setViewportSize({ width: 1440, height: 940 });
+        await p.locator("dialog").getByTitle("关闭").click();
+        faux.setResponses([
+            ({ messages }) => {
+                inspect(messages);
+                return answer("已查看全部技能。");
+            },
+        ]);
+        await send("列出当前技能");
+        await p.getByText("已查看全部技能。", { exact: true }).waitFor();
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        assert.ok(
+            prompts[1].includes("/skills/pdf/SKILL.md") &&
+                prompts[1].includes("/workspace/.agents/skills/review/"),
+        );
+        await editWorkspace();
+        await p.locator("dialog select").selectOption({ label: "pi-durable" });
+        await button("保存").click();
+        await p.locator("header .location").filter({ hasText: "pi-durable" }).waitFor();
+        faux.setResponses([
+            ({ messages }) => {
+                inspect(messages);
+                return answer("已验证技能切换。");
+            },
+        ]);
+        await send("检查切换后的技能");
+        await p.getByText("已验证技能切换。", { exact: true }).waitFor();
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        assert.ok(
+            prompts[2].includes("/skills/pdf/SKILL.md") &&
+                !prompts[2].includes("/workspace/.agents/skills/review/"),
+        );
+        await button("管理 Skill").click();
+        await button("卸载 /skills/pdf/SKILL.md").click();
+        await button("确认卸载").click();
+        await p.getByText("还没有 Skill").waitFor();
+        await p.locator("dialog").getByTitle("关闭").click();
+        console.log(
+            "Agent Skill install, immediate prompt, lazy read, web install, workspace switching and removal passed",
+        );
     }
     await p.locator(".new").click();
     await visible(".welcome");

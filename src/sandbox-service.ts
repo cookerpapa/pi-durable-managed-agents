@@ -5,6 +5,7 @@ import { type ManagerOptions, ResourceManager } from "./resource-manager.ts";
 import { ToolExecutor, type ToolRequest, type Admission } from "./tool-executor.ts";
 import { ToolReplies } from "./tool-replies.ts";
 import { runGuest, sessionLabel, type Instance, type Result } from "./sandbox-provider.ts";
+import { serveSkills } from "./skill-service.ts";
 import { serveFiles } from "./workspace-files.ts";
 import { ControlError } from "./tenant-control.ts";
 import { isToolRequest } from "./sandbox-tools.ts";
@@ -54,8 +55,10 @@ const failed = (text: string): Result => ({ text, isError: true });
 export async function startSandboxService(options: Options) {
     const { pool, backend, provider, storage, secret } = options;
     if (secret.length < 32) throw Error("Dedicated sandbox secret is required");
-    if (options.fileSecret !== undefined &&
-        (!options.fileLocks || options.fileSecret.length < 32 || options.fileSecret === secret))
+    if (
+        options.fileSecret !== undefined &&
+        (!options.fileLocks || options.fileSecret.length < 32 || options.fileSecret === secret)
+    )
         throw Error("Use a dedicated file credential and lock directory");
     const fileKey = options.fileSecret && Buffer.from("Bearer " + options.fileSecret);
     const manager = new ResourceManager(options);
@@ -92,7 +95,9 @@ export async function startSandboxService(options: Options) {
             return { ...result, text: "[Sandbox " + sessionLabel(id) + "] " + notice + result.text };
         } catch {
             await manager.unavailable(target);
-            return failed("Guest response lost. Outcome unknown. Inspect the workspace before repeating the action.");
+            return failed(
+                "Guest response lost. Outcome unknown. Inspect the workspace before repeating the action.",
+            );
         }
     }
 
@@ -110,9 +115,12 @@ export async function startSandboxService(options: Options) {
                 } catch {
                     result = failed("Tool delivery could not be verified. Outcome unknown.");
                 }
-                await replies.accept(address, result.cwdUnavailable && workspace
-                    ? { text: result.text, isError: true, unavailableDirectory: workspace }
-                    : result);
+                await replies.accept(
+                    address,
+                    result.cwdUnavailable && workspace
+                        ? { text: result.text, isError: true, unavailableDirectory: workspace }
+                        : result,
+                );
             };
             const promise = run().catch(() => options.onError?.("Failed to save a sandbox reply"));
             pending.add(promise);
@@ -121,7 +129,35 @@ export async function startSandboxService(options: Options) {
         { backend, storage: storage.poolId },
     );
 
+    const installer = new ToolExecutor(pool, async ({ address, command }) => {
+        const job = async () => {
+            let result: Result;
+            try {
+                const installed = await serveSkills(manager, { job: address }, command.arguments);
+                result = { text: JSON.stringify(installed), isError: false };
+            } catch (error) {
+                const code = error instanceof ControlError ? error.status : 503;
+                result = failed(
+                    code === 409
+                        ? "Skill already exists or workspace changed. No overwrite."
+                        : code === 404
+                          ? "Skill or source not found or unavailable."
+                          : code === 400
+                            ? "Invalid package, path or SKILL.md."
+                            : code === 413
+                              ? "Skill exceeds size limits."
+                              : "Could not confirm Skill operation. Refresh the list to check.",
+                );
+            }
+            await replies.accept(address, result);
+        };
+        const promise = job().catch(() => options.onError?.("Failed to save Skill reply"));
+        pending.add(promise);
+        void promise.finally(() => pending.delete(promise));
+    });
+
     async function submit(request: ToolRequest, forwarded: boolean): Promise<Admission> {
+        if (request.command.name === "skill") return installer.submit(request);
         const until = Math.min(Date.now() + 10000, request.address.deadline!);
         for (;;) {
             try {
@@ -130,7 +166,13 @@ export async function startSandboxService(options: Options) {
                 const { code, detail } = e as { code?: string; detail?: string };
                 if (code === "PMA91") return "expired";
                 if (code === "PMA92") return "fenced";
-                if (code === "PMA93" && !forwarded && detail && options.peers && Object.hasOwn(options.peers, detail))
+                if (
+                    code === "PMA93" &&
+                    !forwarded &&
+                    detail &&
+                    options.peers &&
+                    Object.hasOwn(options.peers, detail)
+                )
                     return sandboxClient(options.peers[detail], secret, true)(request);
                 if (code !== "PMA90") throw e; // Only a proven rollback may be retried.
                 if (stopped || Date.now() >= until) return "expired";
@@ -138,11 +180,16 @@ export async function startSandboxService(options: Options) {
             }
         }
     }
-    const limits = { headersTimeout: 15000, requestTimeout: fileKey ? 300000 : 15000, maxHeaderSize: fileKey ? 16384 : 4096 };
+    const limits = {
+        headersTimeout: 15000,
+        requestTimeout: fileKey ? 300000 : 15000,
+        maxHeaderSize: fileKey ? 16384 : 4096,
+    };
     const server = createServer(limits, async (req, res) => {
         const auth = Buffer.from(req.headers.authorization ?? "");
         const files = req.url?.startsWith("/files?");
-        const token = files ? fileKey : expected;
+        const browserSkills = req.url === "/files/skills";
+        const token = files || browserSkills ? fileKey : expected;
         if (!token || auth.length !== token.length || !timingSafeEqual(auth, token)) {
             res.writeHead(401).end();
             return;
@@ -158,7 +205,8 @@ export async function startSandboxService(options: Options) {
             }
             return;
         }
-        if (stopped || req.url !== "/tools" || req.method !== "POST") {
+        const catalog = req.url === "/skills";
+        if (stopped || (!browserSkills && !catalog && req.url !== "/tools") || req.method !== "POST") {
             res.writeHead(404).end();
             return;
         }
@@ -173,7 +221,18 @@ export async function startSandboxService(options: Options) {
                 }
                 chunks.push(chunk);
             }
-            const request: unknown = JSON.parse(Buffer.concat(chunks).toString());
+            const body = JSON.parse(Buffer.concat(chunks).toString());
+            if (browserSkills || catalog) {
+                if (!body || (browserSkills ? !body.viewer : !body.lease)) throw new ControlError(400);
+                const data = await serveSkills(
+                    manager,
+                    browserSkills ? { viewer: body.viewer } : { lease: body.lease },
+                    browserSkills ? body.command : { action: "list" },
+                );
+                res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
+                return;
+            }
+            const request: unknown = body;
             if (!isToolRequest(request)) {
                 res.writeHead(400).end();
                 return;
@@ -181,7 +240,7 @@ export async function startSandboxService(options: Options) {
             const decision = await submit(request, !!req.headers["pma-forwarded"]);
             res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ decision }));
         } catch (e) {
-            res.writeHead(e instanceof SyntaxError ? 400 : 503).end();
+            res.writeHead(e instanceof ControlError ? e.status : e instanceof SyntaxError ? 400 : 503).end();
         }
     });
     try {

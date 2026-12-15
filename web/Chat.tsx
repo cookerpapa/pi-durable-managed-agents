@@ -3,6 +3,7 @@ import {
     ArrowDown,
     ArrowUpLeft,
     ArrowUp,
+    BookOpen,
     CalendarClock,
     ChevronDown,
     CornerRightUp,
@@ -24,6 +25,7 @@ import { api, explain, Refusal, useFeed } from "./feed.ts";
 import { WorkspaceFiles } from "./WorkspaceFiles.tsx";
 import { Logo, Thread } from "./Thread.tsx";
 
+const Skills = lazy(() => import("./Skills.tsx"));
 const Schedules = lazy(() => import("./Schedules.tsx"));
 
 type Settings = { workspaceId: string; cwd: string };
@@ -518,6 +520,7 @@ export function Chat({
     const [busy, wait] = useState(false);
     const [workspace, choose] = useState(false);
     const [showPlans, plans] = useState(false);
+    const [skills, manageSkills] = useState<string>();
     const [files, browse] = useState<string>();
     const [instructions, customize] = useState<string>();
     const local = draft.agent ?? {
@@ -725,6 +728,11 @@ export function Chat({
                     <ChevronDown />
                 </button>
                 <span className="fill" />
+                {filesEnabled && name && (
+                    <button className="browse skills-open" aria-label="管理 Skill" title="管理 Skill" onClick={()=>manageSkills(workspaceId)}>
+                        <BookOpen/><span>Skill</span>
+                    </button>
+                )}
                 {path && (
                     <button className="browse plans-open" title="定时任务" aria-label="定时任务" onClick={()=>plans(true)}>
                         <CalendarClock /><span>定时任务</span>
@@ -861,6 +869,13 @@ export function Chat({
                     </div>
                 </div>
             </div>
+            {skills && skills === workspaceId && name && (
+                <Dialog title="管理 Skill" close={()=>manageSkills(undefined)}>
+                    <Suspense fallback={<p className="muted">正在读取目录…</p>}>
+                        <Skills path={base+"workspaces/"+workspaceId+"/skills"} workspace={name}/>
+                    </Suspense>
+                </Dialog>
+            )}
             {path && showPlans && (
                 <Dialog title="定时任务" close={()=>plans(false)}>
                     <Suspense fallback={<p className="muted">正在读取计划…</p>}>

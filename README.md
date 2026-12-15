@@ -6,6 +6,33 @@ This prototype runs Pi Durable 1.10.0 with direct PostgreSQL and Kafka-backed im
 
 Use the [sandbox runbook](docs/sandboxes.md) to start the private execution service and enable Bash, read, write and edit on Workers. [Workspace ownership](docs/adr/0004-workspace-sandboxes.md) covers shared compute, persistence, handoff and idle expiry. Pure conversation does not allocate a VM.
 
+## Skills and public development networking
+
+New managed sandboxes have outbound public IPv4 access with private ingress. Read the [sandbox network and image requirements](docs/sandboxes.md#public-ipv4-and-private-ingress) before upgrading. A program in the Guest can transmit workspace data to a public server. Only run trusted projects and install packages from trusted authors.
+
+**管理 Skill** in the workspace header lists and manages folders. The default scope is the current workspace. Choosing `user` intentionally shares a Skill with all that member's workspaces in the selected space. The Agent can select this scope directly. Each Skill folder needs a UTF-8 [SKILL.md](https://agentskills.io/specification) with YAML name and description. Keep the name lowercase, up to 64 letters or digits with single hyphens between words. Include scripts and reference files in the directory.
+
+| Location | Visibility |
+|---|---|
+| `/workspace/.agents/skills/review/SKILL.md` | Writable by agents using that workspace, including children |
+| `/skills/pdf/SKILL.md` | Read-only Guest mount for this tenant and user |
+
+The Worker discovers direct subdirectories on the first model request of each claim, including a warm claim, and after successful tool changes. A cached Pi section contains metadata and absolute paths. Both scopes remain visible when names coincide. The model is instructed to prefer the workspace copy and call `read` for the relevant instructions. A branch or user fork discovers the catalog at its own workspace. Deleting a Session leaves files alone.
+
+The following examples show individual tool calls.
+
+```jsonl
+{"action":"install","source":"anthropics/skills/skills/pdf","scope":"user","ref":"main"}
+{"action":"install","source":"/workspace/my-packages/review"}
+{"action":"list"}
+{"action":"refresh"}
+{"action":"remove","name":"review","scope":"workspace"}
+```
+
+The `skill` tool accepts one object per call. For GitHub, supply owner/repository plus an optional directory and ref, or paste a public GitHub tree link. For refs containing a slash, use the separate ref field. No GitHub credentials are sent. A successful remote installation reports the selected commit. Same-scope name collisions are refused. Remove deletes the entire named folder. Old Guest paths can remain cached for several seconds after removal or replacement. Historical prompts and previous tool reads remain in history. They cannot restore a deleted package.
+
+Agents can also clone into a temporary directory with Bash and copy a complete package into the workspace Skill directory. Call `skill` with `action: "refresh"` after manual edits, or after web changes that need to be visible in the current Turn. The next fresh claim picks them up automatically. The manager never runs package scripts. All Agent shell activity stays in Guest.
+
 ## Accounts and private workspaces
 
 The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/docs/plugins/username) with PostgreSQL. Keep the authentication secret on this role and the provisioning console. No separate identity service is required. Set the following environment variables.
@@ -40,6 +67,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 |---|---|
 | POST `/members/{userId}/add`, `/disable`, `/enable` | Enterprise admin only. Add an existing user or change their membership. Send an empty JSON object |
 | GET or POST `/workspaces` | List private workspaces or create one with a name |
+| GET or POST `/workspaces/{id}/skills` | List both Skill scopes or apply a Skill command through the authenticated file service |
 | GET `/workspaces/{id}/files?path=…&after=…` | List up to 200 entries in name order. Each item has `name`, `kind` and byte `size` for regular files. Pass the returned `after` for another page until null |
 | POST `/workspaces/{id}/files?path=…` | Create one file in an existing directory. Send raw `application/octet-stream` bytes with Content-Length up to 256 MiB. Returns 201 with `path`, `size` and `sha256`. An existing name returns 409 |
 | GET `/workspaces/{id}/download?path=…` | Stream a regular file as an attachment |

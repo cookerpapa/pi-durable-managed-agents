@@ -22,6 +22,7 @@ import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
 import { BranchWaits } from "./branch-waits.ts";
+import { skillExtension, type SkillAccess } from "./skill-tool.ts";
 import { agentControl } from "./agent-control.ts";
 import { createSubagentExtension } from "./subagent.ts";
 import { WorkerPreviews, type WorkerPreviewOptions } from "./worker-preview.ts";
@@ -41,6 +42,7 @@ type WorkerOptions = {
     models: Models;
     agent: AgentChange;
     extensions?: readonly Extension[];
+    skills?: SkillAccess;
     sessionExtensions?: (jobs: SessionJobs) => readonly Extension[];
     underMemoryPressure?: () => boolean;
     memoryCheckMs?: number;
@@ -339,6 +341,7 @@ export function startSessionWorker(options: WorkerOptions) {
             }
             const jobs = new SessionJobs(options.pool, lease, refuse, owner.short);
             registry.install(jobs.extension());
+            if (lease.managed && options.skills) registry.install(skillExtension(options.skills,lease,jobs));
             for (const extension of options.sessionExtensions?.(jobs) ?? []) registry.install(extension);
             for (const extension of options.extensions ?? []) registry.install(extension);
             const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, mailHints,

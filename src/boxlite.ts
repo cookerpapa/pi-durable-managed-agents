@@ -5,9 +5,15 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { realpath, readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { publicEgress } from "./public-egress.ts";
 import { label, type Instance, type SandboxProvider } from "./sandbox-provider.ts";
 
-type Info = { id: string; name?: string; image: string; state: { running: boolean; status: string; pid?: number } };
+type Info = {
+    id: string;
+    name?: string;
+    image: string;
+    state: { running: boolean; status: string; pid?: number };
+};
 type Box = {
     id: string;
     start(): Promise<void>;
@@ -51,8 +57,12 @@ export async function boxliteProvider(options: {
     image: string;
     cpus?: number;
     memoryMib?: number;
+    denyCidrs?: string[];
 }): Promise<SandboxProvider> {
-    const { JsBoxlite } = createRequire(new URL("../runtimes/package.json", import.meta.url))("@boxlite-ai/boxlite");
+    publicEgress(options.denyCidrs);
+    const { JsBoxlite } = createRequire(new URL("../runtimes/package.json", import.meta.url))(
+        "@boxlite-ai/boxlite",
+    );
     const image = await realpath(options.image);
     const rt: Runtime = new JsBoxlite({ homeDir: options.home });
     async function exact({ allocation, instance }: Instance) {
@@ -77,8 +87,16 @@ export async function boxliteProvider(options: {
                     detach: true,
                     entrypoint: ["/bin/sleep"],
                     cmd: ["infinity"],
-                    volumes: [{ hostPath: volume.path, guestPath: "/workspace", readOnly: false }],
-                    network: { outbound: { mode: "disabled" }, inbound: { mode: "disabled" } },
+                    volumes: [
+                        { hostPath: volume.path, guestPath: "/workspace", readOnly: false },
+                        ...(volume.skills
+                            ? [{ hostPath: volume.skills, guestPath: "/skills", readOnly: true }]
+                            : []),
+                    ],
+                    network: {
+                        outbound: { mode: "enabled", allowNet: publicEgress(options.denyCidrs).allow },
+                        inbound: { mode: "disabled" },
+                    },
                 },
                 label(allocation),
             );

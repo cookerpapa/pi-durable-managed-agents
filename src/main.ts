@@ -1,5 +1,6 @@
 import { memoryPressure } from "./worker-capacity.ts";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createServer } from "node:http";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
@@ -122,25 +123,46 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         const runtime=required("PMA_SANDBOX_RUNTIME");
         if(runtime!=="boxlite" && runtime!=="cube")throw Error("Unknown sandbox runtime");
         if(runtime==="cube" && kind!=="cephfs")throw Error("Cube requires a shared CephFS mount");
-        const provider=runtime==="boxlite"?
-            await (await import("./boxlite.ts")).boxliteProvider({
-                home:required("PMA_BOXLITE_HOME"), image:required("PMA_BOXLITE_IMAGE"),
-                cpus:positiveInteger("PMA_BOXLITE_CPUS",2),memoryMib:positiveInteger("PMA_BOXLITE_MEMORY_MIB",1024)
-            }):
-            await (await import("./cube.ts")).cubeProvider({
-                api:required("PMA_CUBE_API"),envd:required("PMA_CUBE_ENVD_URL"),
-                template:required("PMA_CUBE_TEMPLATE"),user:required("PMA_CUBE_USER"),
-                apiKey:(await readFile(required("PMA_CUBE_KEY_FILE"),"utf8")).trim(),
-                receipts:required("PMA_CUBE_RECEIPTS"),
-            });
+        const denyCidrs = process.env.PMA_SANDBOX_DENY_CIDRS?.split(",").map((s) => s.trim());
+        const provider =
+            runtime === "boxlite"
+                ? await (
+                      await import("./boxlite.ts")
+                  ).boxliteProvider({
+                      denyCidrs,
+                      home: required("PMA_BOXLITE_HOME"),
+                      image: required("PMA_BOXLITE_IMAGE"),
+                      cpus: positiveInteger("PMA_BOXLITE_CPUS", 2),
+                      memoryMib: positiveInteger("PMA_BOXLITE_MEMORY_MIB", 1024),
+                  })
+                : await (
+                      await import("./cube.ts")
+                  ).cubeProvider({
+                      denyCidrs,
+                      api: required("PMA_CUBE_API"),
+                      envd: required("PMA_CUBE_ENVD_URL"),
+                      template: required("PMA_CUBE_TEMPLATE"),
+                      user: required("PMA_CUBE_USER"),
+                      apiKey: (await readFile(required("PMA_CUBE_KEY_FILE"), "utf8")).trim(),
+                      receipts: required("PMA_CUBE_RECEIPTS"),
+                  });
         const files = await fileSecret();
-        const service=await startSandboxService({
+        const fileLocks =
+            process.env.PMA_FILES_LOCK_DIR ||
+            join(required(runtime === "cube" ? "PMA_CUBE_RECEIPTS" : "PMA_BOXLITE_HOME"), ".pma-file-locks");
+        await mkdir(fileLocks, { mode: 0o700, recursive: true });
+        const service = await startSandboxService({
             fileSecret: files,
-            fileLocks: files ? required("PMA_FILES_LOCK_DIR") : undefined,
-            pool,storage,provider,backend,secret:await sandboxSecret(),
-            host:process.env.PMA_SANDBOX_HOST??"127.0.0.1",port:positiveInteger("PMA_SANDBOX_PORT",8321),
-            peers:process.env.PMA_SANDBOX_PEERS?JSON.parse(process.env.PMA_SANDBOX_PEERS):undefined,
-            onError:message=>console.error(message)
+            fileLocks,
+            pool,
+            storage,
+            provider,
+            backend,
+            secret: await sandboxSecret(),
+            host: process.env.PMA_SANDBOX_HOST ?? "127.0.0.1",
+            port: positiveInteger("PMA_SANDBOX_PORT", 8321),
+            peers: process.env.PMA_SANDBOX_PEERS ? JSON.parse(process.env.PMA_SANDBOX_PEERS) : undefined,
+            onError: (message) => console.error(message),
         });
         console.log("Sandbox execution service listening on port "+service.port);
         onShutdown(async()=>{await service.close();await pool.end();});
@@ -258,13 +280,22 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     }
     const memoryLimit = process.env.PMA_WORKER_MEMORY_MIB
         ? positiveInteger("PMA_WORKER_MEMORY_MIB", 1) * 1024 * 1024 : undefined;
-    const sandbox=process.env.PMA_SANDBOX_URL
-        ? (await import("./sandbox-service.ts")).sandboxClient(process.env.PMA_SANDBOX_URL, await sandboxSecret())
-        : undefined;
+    const endpoint = process.env.PMA_SANDBOX_URL;
+    const token = endpoint ? await sandboxSecret() : undefined;
+    const sandbox =
+        endpoint && token ? (await import("./sandbox-service.ts")).sandboxClient(endpoint, token) : undefined;
+    const skills =
+        endpoint && token && sandbox
+            ? {
+                  submit: sandbox,
+                  catalog: (await import("./skill-client.ts")).skillCatalog(endpoint, token),
+              }
+            : undefined;
     const { sandboxTools }=await import("./sandbox-tools.ts");
     const secret = await liveSecret();
     const worker = startSessionWorker({
         live: secret ? {secret,host:process.env.PMA_LIVE_HOST,port:positiveInteger("PMA_LIVE_PORT",8322)} : undefined,
+        skills,
         sessionExtensions:sandbox ? jobs=>[sandboxTools(jobs,sandbox)] : undefined,
         pool,
         models,

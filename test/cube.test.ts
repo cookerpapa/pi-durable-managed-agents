@@ -25,7 +25,7 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
         execution: any,
         deleteCode = 404;
     let valid = true,
-        networking = false,
+        networking = true,
         complete = true;
     const calls: string[] = [];
     const server = createServer(async (req, res) => {
@@ -40,7 +40,13 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
                 creation = JSON.parse(raw.toString());
                 return res
                     .writeHead(201)
-                    .end(JSON.stringify({ sandboxID: instance, trafficAccessToken: traffic, clientID: "request" }));
+                    .end(
+                        JSON.stringify({
+                            sandboxID: instance,
+                            trafficAccessToken: traffic,
+                            clientID: "request",
+                        }),
+                    );
             }
             if (req.method === "DELETE") return res.writeHead(deleteCode).end();
             return res.end(
@@ -50,7 +56,7 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
                     state: "running",
                     endAtStatus: "never",
                     allowInternetAccess: networking,
-                    network: { allowPublicTraffic: false },
+                    network: creation.network,
                     metadata: { pmaAllocation: valid ? allocation : "other" },
                 }),
             );
@@ -81,17 +87,22 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
             await provider.create(allocation, {
                 workspaceId: randomUUID(),
                 path: "/volumes/test/data",
+                skills: "/private/tenant/member/data",
                 receipt: randomUUID(),
             }),
         ).toBe(instance);
         expect(creation).toMatchObject({
             timeout: -1,
             restartPolicy: "Never",
-            network: { allowPublicTraffic: false, denyOut: ["0.0.0.0/0"] },
-            allow_internet_access: false,
+            network: {
+                allowPublicTraffic: false,
+                denyOut: expect.arrayContaining(["10.0.0.0/8", "169.254.0.0/16", "127.0.0.0/8"]),
+            },
+            allow_internet_access: true,
         });
         expect(JSON.parse(creation.metadata["host-mount"])).toEqual([
             { hostPath: "/volumes/test/data", mountPath: "/workspace", readOnly: false },
+            { hostPath: "/private/tenant/member/data", mountPath: "/skills", readOnly: true },
         ]);
         const other = await cubeProvider(config);
         expect(await other.find(allocation)).toBe(instance);
@@ -100,9 +111,14 @@ it("uses Cube private ingress, validates the pinned instance and consumes the Co
         valid = false;
         expect(await other.inspect(target)).toBe("unknown");
         valid = true;
-        networking = true;
-        expect(await other.inspect(target)).toBe("unknown");
         networking = false;
+        expect(await other.inspect(target)).toBe("unknown");
+        networking = true;
+        creation.network.allowOut = ["10.0.0.0/8"];
+        expect(await other.inspect(target)).toBe("unknown");
+        delete creation.network.allowOut;
+        creation.network.denyOut = creation.network.denyOut.filter((x: string) => x !== "169.254.0.0/16");
+        expect(await other.inspect(target)).toBe("unknown");
         const cmd = { args: ["-v"], timeout: 5000 };
         expect(await other.execute(target, cmd)).toBe("guest reply");
         expect(execution).toMatchObject({ process: { cmd: "/usr/bin/node", args: cmd.args }, stdin: false });

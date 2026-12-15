@@ -34,11 +34,26 @@ export async function verifyMount(provider: SandboxProvider, target: Instance, v
     const value = randomUUID();
     const file = join(volume.path, name);
     await writeFile(file, value, { flag: "wx", mode: 0o644 });
+    let checkedSkills = false;
     try {
+        if (volume.skills) {
+            await writeFile(join(volume.skills, name), value, { flag: "wx", mode: 0o644 });
+            checkedSkills = true;
+        }
         const output = await provider.execute(
             target,
             guestProcess(
-                "import {readFileSync} from 'node:fs';const name=JSON.parse(Buffer.from(process.argv[1],'base64'));process.stdout.write(readFileSync('/workspace/'+name))",
+                `import {readFileSync,openSync} from "node:fs";
+                 import {networkInterfaces} from "node:os";
+                 const name=JSON.parse(Buffer.from(process.argv[1],"base64"));
+                 const data=readFileSync("/workspace/"+name);
+                 if (Object.values(networkInterfaces()).flat().some(a=>a.family==="IPv6"&&!a.internal&&!a.address.startsWith("fe80:"))) throw Error("Unexpected IPv6 network");
+                 if (${!!volume.skills}){
+                     if(!data.equals(readFileSync("/skills/"+name))) throw Error("Incorrect skills mount");
+                     try{openSync("/skills/"+name,"r+");throw Error("Writable skills mount")}
+                     catch(e){if(e.code!=="EROFS")throw e}
+                 }
+                 process.stdout.write(data)`,
                 name,
                 10000,
             ),
@@ -46,6 +61,7 @@ export async function verifyMount(provider: SandboxProvider, target: Instance, v
         if (output !== value) throw Error("Workspace identity not confirmed");
     } finally {
         await unlink(file);
+        if (checkedSkills && volume.skills) await unlink(join(volume.skills, name));
     }
 }
 
@@ -70,7 +86,8 @@ export async function runGuest(
     )
         throw Error("Invalid tool reply");
     return {
-        text: result.text, isError: result.isError,
+        text: result.text,
+        isError: result.isError,
         ...(result.isError && result.cwdUnavailable === true && { cwdUnavailable: true as const }),
     };
 }

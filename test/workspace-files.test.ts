@@ -9,6 +9,12 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createAccountServer } from "../src/account-api.ts";
 import { provisionUser } from "../src/authentication.ts";
+import { SessionLeases } from "../src/session-leases.ts";
+import { PlatformTurns } from "../src/platform-turns.ts";
+import { commandHash } from "../src/tool-executor.ts";
+import { skillCatalog } from "../src/skill-client.ts";
+import { sandboxClient } from "../src/sandbox-service.ts";
+import type { TaskId } from "@earendil-works/pi-durable";
 import { migratePostgres } from "../src/postgres.ts";
 import { startSandboxService } from "../src/sandbox-service.ts";
 import { WorkspaceStorage } from "../src/workspace-storage.ts";
@@ -103,6 +109,57 @@ describe.skipIf(!base)("workspace file service", () => {
         await admin.query("DROP DATABASE " + database);
         await admin.end();
         await rm(root, { recursive: true });
+    });
+
+    it("installs Skill folders atomically, scopes them by owner and needs no VM", async () => {
+        const w = await dir(),
+            sibling = await dir();
+        const skills = (w: string, body?: object, login = cookie) =>
+            action(endpoint(w) + "/skills", body, login);
+        const getItems = async (w: string) => {
+            const r = await skills(w);
+            expect(r.status).toBe(200);
+            return (await r.json()).items;
+        };
+        expect(await getItems(w)).toEqual([]);
+        expect(await readdir(root)).not.toContain(w);
+        await upload(w, "start", new Uint8Array(1));
+        const base = join(root, w, "data", "pkg");
+        await mkdir(join(base, "scripts"), { recursive: true });
+        const header = "---\nname: review\ndescription: Code review\n---\nRead only on demand.";
+        await writeFile(join(base, "SKILL.md"), header);
+        await writeFile(join(base, "scripts", "example.sh"), "echo example", { mode: 0o755 });
+        const install = { action: "install", source: "/workspace/pkg" };
+        expect((await skills(w, install, other)).status).toBe(404);
+        expect((await skills(w, { ...install, source: "/workspace/../pkg" })).status).toBe(400);
+        const pair = await Promise.all([skills(w, install), skills(w, install)]);
+        expect(pair.map((r) => r.status).sort()).toEqual([200, 409]);
+        expect((await get(w, ".agents/skills/review/scripts/example.sh")).status).toBe(200);
+        expect(await getItems(sibling)).toEqual([]);
+        const promote = { ...install, scope: "user" };
+        expect((await skills(w, promote)).status).toBe(200);
+        expect((await skills(w, promote)).status).toBe(409);
+        expect(await getItems(w)).toMatchObject([
+            { scope: "workspace", name: "review", path: "/workspace/.agents/skills/review/SKILL.md" },
+            { scope: "user", name: "review", path: "/skills/review/SKILL.md" },
+        ]);
+        expect(await getItems(sibling)).toMatchObject([{ scope: "user", name: "review" }]);
+        expect((await skills(sibling, undefined, other)).status).toBe(404);
+        const otherTenant = (await (await action("me", undefined, other)).json()).spaces[0].tenantId;
+        const path = "tenants/" + otherTenant + "/workspaces";
+        const [otherSpace] = await (await action(path, undefined, other)).json();
+        expect(
+            (await (await action(path + "/" + otherSpace.workspaceId + "/skills", undefined, other)).json())
+                .items,
+        ).toEqual([]);
+        expect((await skills(w, { action: "remove", name: "review" })).status).toBe(200);
+        expect((await skills(sibling, { action: "remove", name: "review", scope: "user" })).status).toBe(200);
+        await symlink("/etc/passwd", join(base, "bad"));
+        expect((await skills(w, promote)).status).toBe(400);
+        expect((await skills(w, install)).status).toBe(400);
+        expect(await getItems(w)).toEqual([]);
+        expect(await getItems(sibling)).toEqual([]);
+        expect((await pool.query("SELECT FROM pma_platform.workspace_allocations")).rowCount).toBe(0);
     });
 
     it("streams a binary file through the signed-in account without a VM or Turn", async () => {
@@ -245,6 +302,54 @@ describe.skipIf(!base)("workspace file service", () => {
         expect((await list(w)).items).toEqual([]);
         expect(await readdir(join(root, w, "incoming"))).toEqual([]);
         expect((await upload(w, "slow", Buffer.from("retry"))).status).toBe(201);
+    });
+
+    it("checks Worker ownership, accepts one Skill operation and denies another after Stop", async () => {
+        const w = await dir();
+        await upload(w, "seed", new Uint8Array(1));
+        const originDir = join(root, w, "data", "demo");
+        await mkdir(originDir);
+        await writeFile(join(originDir, "SKILL.md"), "---\nname: demo\ndescription: A test\n---\nbody");
+        const sessionId = uuid();
+        const first = await action("tenants/" + tenant + "/sessions", {
+            sessionId,
+            requestKey: uuid(),
+            workspaceId: w,
+            content: "test",
+            mode: "steer",
+        });
+        expect(first.status).toBe(200);
+        const [lease] = await new SessionLeases(pool, 30000).claimBatch(1, [], sessionId);
+        const catalog = skillCatalog(privateUrl, secret);
+        expect(await catalog(lease)).toEqual([]);
+        await expect(catalog({ ...lease, leaseId: uuid() })).rejects.toThrow();
+        await expect(skillCatalog(privateUrl, fileSecret)(lease)).rejects.toThrow();
+        const send = sandboxClient(privateUrl, secret);
+        const command = { name: "skill", arguments: { action: "install", source: "/workspace/demo" } };
+        const address = {
+            sessionId,
+            epoch: lease.epoch,
+            taskId: 12 as TaskId,
+            id: uuid(),
+            deadline: Date.now() + 90000,
+            commandHash: commandHash(command),
+        };
+        const request = { address, epoch: lease.epoch, leaseId: lease.leaseId, command };
+        expect(await send(request)).toBe("accepted");
+        expect(await send(request)).toBe("duplicate");
+        await expect
+            .poll(async () => await catalog(lease))
+            .toMatchObject([{ name: "demo", scope: "workspace" }]);
+        expect(
+            (await pool.query("SELECT FROM pma_platform.tool_operations WHERE session_id=$1", [sessionId]))
+                .rowCount,
+        ).toBe(1);
+        const turns = new PlatformTurns(pool);
+        await turns.requestStop(sessionId, lease.turn.id);
+        expect(await send({ ...request, address: { ...address, taskId: 13 as TaskId, id: uuid() } })).toBe(
+            "stopped",
+        );
+        await expect(catalog(lease)).rejects.toThrow();
     });
 
     it("rechecks the login when the last bytes arrive", async () => {

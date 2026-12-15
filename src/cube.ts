@@ -1,5 +1,6 @@
 import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { publicEgress } from "./public-egress.ts";
 import { uuid } from "./tenant-control.ts";
 import type { Instance, SandboxProvider } from "./sandbox-provider.ts";
 
@@ -10,6 +11,7 @@ export type CubeOptions = {
     envd: string;
     user: string;
     receipts: string;
+    denyCidrs?: string[];
 };
 type Receipt = { sandboxID: string; trafficAccessToken?: string; envdAccessToken?: string };
 
@@ -52,7 +54,8 @@ function output(data: Buffer) {
         if (offset + len > data.length) break;
         const envelope = JSON.parse(data.toString("utf8", offset, offset + len));
         offset += len;
-        if (flags === 2 && !envelope.error && exited && offset === data.length) return Buffer.concat(chunks).toString();
+        if (flags === 2 && !envelope.error && exited && offset === data.length)
+            return Buffer.concat(chunks).toString();
         if (flags !== 0 || !envelope.event || exited) break;
         const { start, data: payload, end } = envelope.event;
         if (start && !started) started = true;
@@ -76,7 +79,8 @@ export async function cubeProvider(config: CubeOptions): Promise<SandboxProvider
     url(config.envd.replace("{id}", "example"));
     await mkdir(config.receipts, { recursive: true, mode: 0o700 });
     const dir = await stat(config.receipts);
-    if (dir.mode & 0o077 || dir.uid !== process.getuid?.()) throw Error("Private Cube receipt directory required");
+    if (dir.mode & 0o077 || dir.uid !== process.getuid?.())
+        throw Error("Private Cube receipt directory required");
     const path = (id: string) => join(config.receipts, uuid(id) + ".json");
     const control = (route: string, method = "GET", value?: unknown) =>
         fetch(new URL(route, api), {
@@ -91,6 +95,7 @@ export async function cubeProvider(config: CubeOptions): Promise<SandboxProvider
         if (!/^[A-Za-z0-9_-]{1,128}$/.test(info?.sandboxID ?? "")) throw Error("Invalid Cube receipt");
         return info;
     }
+    const { deny } = publicEgress(config.denyCidrs);
     async function exact(target: Instance) {
         const info = await receipt(target.allocation);
         if (info.sandboxID !== target.instance) throw Error("Cube identity mismatch");
@@ -104,8 +109,8 @@ export async function cubeProvider(config: CubeOptions): Promise<SandboxProvider
                 restartPolicy: "Never",
                 autoPause: false,
                 autoResume: false,
-                allow_internet_access: false,
-                network: { allowPublicTraffic: false, denyOut: ["0.0.0.0/0"] },
+                allow_internet_access: true,
+                network: { allowPublicTraffic: false, denyOut: deny },
                 metadata: {
                     pmaAllocation: allocation,
                     "host-mount": JSON.stringify([
@@ -114,6 +119,9 @@ export async function cubeProvider(config: CubeOptions): Promise<SandboxProvider
                             mountPath: "/workspace",
                             readOnly: false,
                         },
+                        ...(volume.skills
+                            ? [{ hostPath: volume.skills, mountPath: "/skills", readOnly: true }]
+                            : []),
                     ]),
                 },
             });
@@ -142,11 +150,17 @@ export async function cubeProvider(config: CubeOptions): Promise<SandboxProvider
         },
         async inspect(target) {
             await exact(target);
-            const detail = JSON.parse((await body(await control("/sandboxes/" + target.instance), 262144)).toString());
+            const detail = JSON.parse(
+                (await body(await control("/sandboxes/" + target.instance), 262144)).toString(),
+            );
             if (
                 detail.sandboxID !== target.instance ||
                 detail.metadata?.pmaAllocation !== target.allocation ||
-                detail.allowInternetAccess !== false ||
+                detail.allowInternetAccess !== true ||
+                !Array.isArray(detail.network?.denyOut) ||
+                !deny.every((range) => detail.network.denyOut.includes(range)) ||
+                (detail.network.allowOut?.length ?? 0) > 0 ||
+                (detail.network.rules?.length ?? 0) > 0 ||
                 detail.network?.allowPublicTraffic !== false ||
                 detail.endAtStatus !== "never"
             )
@@ -159,7 +173,10 @@ export async function cubeProvider(config: CubeOptions): Promise<SandboxProvider
             if (!token) throw Error("Missing private ingress credential");
             const host = url(config.envd.replace("{id}", target.instance));
             const input = Buffer.from(
-                JSON.stringify({ process: { cmd: "/usr/bin/node", args: process.args, cwd: "/" }, stdin: false }),
+                JSON.stringify({
+                    process: { cmd: "/usr/bin/node", args: process.args, cwd: "/" },
+                    stdin: false,
+                }),
             );
             const head = Buffer.alloc(5);
             head.writeUInt32BE(input.length, 1);

@@ -85,15 +85,17 @@ function Tool({ call, running, nav }: { call: ToolPart; running: boolean; nav: N
     const mail = name === "send_message";
     const destination = agentLink(nav, result?.agentSessionId, created);
     const verb =
-        name === "schedule"
-            ? "定时任务"
-            : created
-              ? "创建 Agent"
-              : mail
-                ? "发送消息"
-                : name === "list_agents"
-                  ? "查看 Agent 列表"
-                  : name;
+        name === "skill"
+            ? "Skill"
+            : name === "schedule"
+              ? "定时任务"
+              : created
+                ? "创建 Agent"
+                : mail
+                  ? "发送消息"
+                  : name === "list_agents"
+                    ? "查看 Agent 列表"
+                    : name;
     const hint =
         destination?.address ?? args?.command ?? args?.path ?? args?.name ?? args?.target ?? args?.task;
     const Icon = created

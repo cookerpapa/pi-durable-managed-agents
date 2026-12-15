@@ -10,6 +10,8 @@ import { inTransaction } from "./postgres.ts";
 type Allocation = {
     allocation_id: string;
     workspace_id: string;
+    tenant_id: string;
+    assigned_user_id: string;
     phase: "reserved" | "starting" | "ready" | "retiring" | "upload";
     instance_id: string | null;
     recheck_id: string | null;
@@ -27,7 +29,7 @@ export type ManagerOptions = {
 };
 
 const allocationSql =
-    "SELECT a.*, w.storage_receipt,w.deleted_at FROM pma_platform.workspace_allocations a " +
+    "SELECT a.*, w.storage_receipt,w.deleted_at,w.tenant_id,w.assigned_user_id FROM pma_platform.workspace_allocations a " +
     "JOIN pma_platform.workspaces w USING(workspace_id) WHERE backend_id=$1 AND storage_pool_id=$2 AND allocation_id=$3";
 
 export class ResourceManager {
@@ -344,6 +346,7 @@ export class ResourceManager {
             let verified = false;
             if (row.phase === "reserved") {
                 const volume = await storage.volume(w, row.storage_receipt);
+                volume.skills = await storage.userSkills(row.tenant_id, row.assigned_user_id);
                 if (!row.storage_receipt)
                     await db.query(
                         "UPDATE pma_platform.workspaces SET storage_receipt=$3 WHERE workspace_id=$1 AND storage_pool_id=$2 AND storage_receipt IS NULL",
@@ -362,6 +365,8 @@ export class ResourceManager {
                 if (!instance || !row.storage_receipt) return;
                 // A name lookup alone cannot authorize ownership, even for cleanup.
                 const original = await storage.volume(w, row.storage_receipt);
+                original.skills = await storage.userSkills(row.tenant_id, row.assigned_user_id, false);
+                if (!original.skills) return;
                 await verifyMount(provider, { allocation: id, instance }, original);
                 verified = true;
             }
@@ -395,7 +400,11 @@ export class ResourceManager {
             }
             if (!current.storage_receipt) return;
             const volume = await storage.volume(w, current.storage_receipt);
-            if (!verified) await verifyMount(provider, target, volume);
+            if (!verified) {
+                volume.skills = await storage.userSkills(row.tenant_id, row.assigned_user_id, false);
+                if (!volume.skills) return;
+                await verifyMount(provider, target, volume);
+            }
             const ready = await db.query(
                 "UPDATE pma_platform.workspace_allocations SET phase='ready',recheck_id=NULL WHERE allocation_id=$1 " +
                     "AND backend_id=$2 AND instance_id=$3 AND phase IN ('starting','ready') AND recheck_id IS NOT DISTINCT FROM $4",
