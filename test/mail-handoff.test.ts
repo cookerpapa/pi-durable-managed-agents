@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { ROOT_CONVERSATION_ID, type Harness } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, hook, ToolTask, type Harness, type HookRegistration } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -35,7 +35,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         await admin.end();
     });
 
-    async function scenario(subagents = false, secondModel = false) {
+    async function scenario(subagents = false, secondModel = false, initialHooks?: HookRegistration[]) {
         const sessionId = randomUUID();
         const target = { sessionId, conversationId: ROOT_CONVERSATION_ID };
         const records: ProjectionRecord[] = [];
@@ -65,13 +65,14 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             "SELECT id, state FROM pma_platform.turns WHERE session_id=$1", [sessionId],
         )).rows;
         let executions = 0;
-        async function open(lease: TurnClaim) {
+        async function open(lease: TurnClaim, hooks?: HookRegistration[]) {
             const storage = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
             let harness: Harness;
             const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease,
                 undefined, undefined, undefined, storage.beginReservedDelivery.bind(storage), async () => (await turns.settings(target)) ?? {});
             const direct = agentControl(pool,lease);
             const opened = await openHarness(storage, {
+                hooks,
                 models: secondModel ? [{id:"faux-1"}, {id:"faux-2",reasoning:true}] : undefined,
                 subagents: subagents ? {...direct,async submit(...args) {
                     if (args[1].cutSeq) await flush();
@@ -86,7 +87,7 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         await turns.configure(target, { model: { provider: "pma-test", modelId: "faux-1" } });
         const first = await send("M1");
         const [a] = await leases.claimBatch(1, [], sessionId);
-        const initial = await open(a);
+        const initial = await open(a, initialHooks);
         const takeover = async (prefix: number) => {
             await initial.harness.close(context);
             // Keep only the writes which the first process managed to send.
@@ -245,6 +246,79 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             await next.harness.close(context);
         }
     });
+
+    it.each(["handoff", "stop"])(
+        "preserves order across %s between a plan change and its result",
+        async (mode) => {
+            let paused = false;
+            const { initial, start, takeover, records, flush, sessionId, turn } = await scenario(true, false, [
+                hook(ToolTask, {
+                    async afterTool(c, result, _api, ctx) {
+                        if (c.id === "pause" && !result.isError) {
+                            paused = true;
+                            await new Promise<void>((resolve) =>
+                                ctx.abortSignal!.addEventListener("abort", () => resolve(), { once: true }),
+                            );
+                        }
+                        return undefined;
+                    },
+                }),
+            ]);
+            const plan = async () =>
+                (
+                    await pool.query("SELECT id,paused FROM pma_platform.schedules WHERE session_id=$1", [
+                        sessionId,
+                    ])
+                ).rows;
+            initial.faux.setResponses([
+                fauxAssistantMessage(
+                    fauxToolCall("schedule", {
+                        action: "create",
+                        name: "check",
+                        message: "verify",
+                        after: "30m",
+                    }),
+                    { stopReason: "toolUse" },
+                ),
+                fauxAssistantMessage(
+                    [
+                        { ...fauxToolCall("schedule", { action: "pause", name: "check" }), id: "pause" },
+                        { ...fauxToolCall("schedule", { action: "resume", name: "check" }), id: "resume" },
+                        { ...fauxToolCall("schedule", { action: "list" }), id: "list" },
+                    ],
+                    { stopReason: "toolUse" },
+                ),
+            ]);
+            await initial.delivery.start(context, false);
+            initial.harness.resume();
+            await expect.poll(() => paused).toBe(true);
+            const before = await plan();
+            expect(before).toEqual([{ id: expect.any(String), paused: true }]);
+            if (mode === "stop") {
+                await new PlatformTurns(pool).requestStop(sessionId, turn);
+                await initial.root.abort(context, { background: true });
+                await initial.harness.close(context);
+                await flush();
+                expect(await plan()).toEqual(before);
+                return;
+            }
+            const next = await takeover(records.length);
+            try {
+                next.faux.setResponses([fauxAssistantMessage("continued")]);
+                await start(next);
+                await flush();
+                expect(await plan()).toEqual([{ id: before[0].id, paused: false }]);
+                const history = (await next.root.entries({ order: "ascending" }, 50, undefined, context)).items;
+                const results = history.flatMap((e) => e.model ?? []).filter((m) => m.role === "toolResult");
+                expect(results.slice(1).map((m) => m.toolCallId)).toEqual(["pause", "resume", "list"]);
+                expect(results.every((m) => !m.isError)).toBe(true);
+                const list = results.at(-1)!.content[0];
+                expect(list.type === "text" && JSON.parse(list.text)).toMatchObject(await plan());
+            } finally {
+                await next.harness.close(context);
+            }
+        },
+    );
 
     it("replays the original reminder receipt and absolute instant after a handoff", async () => {
         const { sessionId, initial, start, records, takeover, flush } = await scenario(true);

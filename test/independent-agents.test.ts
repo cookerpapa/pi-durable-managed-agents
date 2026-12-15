@@ -470,60 +470,243 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(rows.map(m => typeof m.body === "string" ? m.body : m.body[1].text)).toEqual(["new task", "updated"]);
     });
 
-    it("confirms parallel mail at admission even when a Tool Result arrives late", async () => {
+    it.each([false, true])(
+        "orders sends across aliases without blocking plan changes or ordinary tools (Kafka %s)",
+        async (kafka) => {
+            const { create, open, flush } = setup(kafka);
+            const id = randomUUID();
+            await create(id, "start");
+            let release!: () => void;
+            const hold = new Promise<void>((resolve) => {
+                release = resolve;
+            });
+            const completed = new Set<string>();
+            const a = await open(id, [
+                hook(ToolTask, {
+                    async beforeTool(c) {
+                        if (c.id === "slow") await hold;
+                        if (c.id === "blocked") return { block: "reject the middle call" };
+                    },
+                    async afterTool(c) {
+                        completed.add(c.id);
+                        return undefined;
+                    },
+                }),
+            ]);
+            a.faux.setResponses([
+                delegate("helper", "fresh"),
+                msg(
+                    [
+                        { ...send("helper", "slow", "followUp"), id: "slow" },
+                        { ...send("helper", "never"), id: "blocked" },
+                        { ...send("/helper", "fast"), id: "fast" },
+                        {
+                            ...call("schedule", {
+                                action: "create",
+                                name: "check",
+                                after: "30m",
+                                message: "verify",
+                            }),
+                            id: "plan",
+                        },
+                        { ...call("echo", { text: "independent" }), id: "echo" },
+                    ],
+                    { stopReason: "toolUse" },
+                ),
+                msg("done"),
+            ]);
+            const running = a.start();
+            try {
+                await expect
+                    .poll(() => ["plan", "echo", "blocked"].every((key) => completed.has(key)))
+                    .toBe(true);
+                const [child] = await listAgents(pool, id);
+                expect(await letters(child.sessionId)).toHaveLength(1);
+                expect(completed.has("fast")).toBe(false);
+            } finally {
+                release();
+                await running;
+                await a.harness.close(ctx);
+            }
+            await flush();
+            const [child] = await listAgents(pool, id);
+            const rows = await letters(child.sessionId);
+            expect(rows.map((m) => (typeof m.body === "string" ? m.body : m.body.at(-1).text))).toEqual([
+                "assignment helper",
+                "slow",
+                "fast",
+            ]);
+            expect(rows.map((m) => m.mode)).toEqual(["followUp", "followUp", "steer"]);
+            expect(rows.every((m) => m.sender_id === id)).toBe(true);
+            expect(
+                (await pool.query("SELECT FROM pma_platform.turns WHERE session_id=$1", [child.sessionId]))
+                    .rowCount,
+            ).toBe(1);
+        },
+    );
+
+    it("waits through a delayed mail result before the next delivery", async () => {
         const { create, open, flush } = setup(true);
         const id = randomUUID();
         await create(id, "start");
         let release!: () => void;
-        const hold = new Promise<void>((done) => {
-            release = done;
+        const hold = new Promise<void>((resolve) => {
+            release = resolve;
         });
-        let admitted!: () => void;
-        const firstSent = new Promise<void>((resolve) => {
-            admitted = resolve;
-        });
+        const events: string[] = [];
         const a = await open(id, [
             hook(ToolTask, {
-                async beforeTool(c) {
-                    if (c.id === "fast") await firstSent;
-                    return undefined;
-                },
-                async afterTool(call) {
-                    if (call.id === "slow") {
-                        admitted();
+                async afterTool(c) {
+                    if (c.id === "first") {
+                        events.push("admitted");
                         await hold;
+                        events.push("released");
                     }
-                    if (call.id === "fast") setTimeout(release, 15);
+                    if (c.id === "second") events.push("second");
                     return undefined;
                 },
             }),
         ]);
         a.faux.setResponses([
-            delegate("helper"),
+            delegate("helper", "fresh"),
             msg(
                 [
-                    { ...send("helper", "slow"), id: "slow" },
-                    { ...send("helper", "fast"), id: "fast" },
+                    { ...send("helper", "first"), id: "first" },
+                    { ...send("helper", "second"), id: "second" },
                 ],
                 { stopReason: "toolUse" },
             ),
             msg("done"),
         ]);
-        await a.start();
-        await a.harness.close(ctx);
+        const running = a.start();
+        try {
+            await expect.poll(() => events.includes("admitted")).toBe(true);
+            const [child] = await listAgents(pool, id);
+            expect(await letters(child.sessionId)).toHaveLength(2);
+        } finally {
+            release();
+            await running;
+            await a.harness.close(ctx);
+        }
         await flush();
-        const [b] = await listAgents(pool, id);
-        const saved = await letters(b.sessionId);
-        expect(saved.map((m) => (typeof m.body === "string" ? m.body : m.body.at(-1).text))).toEqual([
-            "assignment helper",
-            "slow",
-            "fast",
-        ]);
-        expect(saved.every((m) => m.sender_id === id)).toBe(true);
-        expect(
-            (await pool.query("SELECT id FROM pma_platform.turns WHERE session_id=$1", [b.sessionId])).rowCount,
-        ).toBe(1);
+        expect(events).toEqual(["admitted", "released", "second"]);
     });
+
+    it.each([false, true])(
+        "orders schedule reads and writes even if the first call is slow (Kafka %s)",
+        async (kafka) => {
+            const { create, open, flush } = setup(kafka);
+            const id = randomUUID();
+            await create(id, "start");
+            let release!: () => void;
+            const hold = new Promise<void>((resolve) => {
+                release = resolve;
+            });
+            const done: string[] = [];
+            const a = await open(id, [
+                hook(ToolTask, {
+                    async beforeTool(c) {
+                        if (c.id === "pause") await hold;
+                        return undefined;
+                    },
+                    async afterTool(c) {
+                        done.push(c.id);
+                        return undefined;
+                    },
+                }),
+            ]);
+            a.faux.setResponses([
+                msg(call("schedule", { action: "create", name: "daily", message: "check", after: "30m" }), {
+                    stopReason: "toolUse",
+                }),
+                msg(
+                    [
+                        { ...call("schedule", { action: "pause", name: "daily" }), id: "pause" },
+                        { ...call("schedule", { action: "list" }), id: "paused" },
+                        { ...call("schedule", { action: "resume", name: "daily" }), id: "resume" },
+                        { ...call("schedule", { action: "list" }), id: "enabled" },
+                        { ...call("list_agents", {}), id: "directory" },
+                    ],
+                    { stopReason: "toolUse" },
+                ),
+                msg("done"),
+            ]);
+            const running = a.start();
+            try {
+                await expect.poll(() => done.includes("directory")).toBe(true);
+                expect(done).not.toContain("paused");
+            } finally {
+                release();
+                await running;
+            }
+            try {
+                const history = (await a.root.entries({ order: "ascending" }, 50, undefined, ctx)).items;
+                const results = history
+                    .flatMap((e) => e.model ?? [])
+                    .filter((m) => m.role === "toolResult")
+                    .filter((m) => m.toolName === "schedule");
+                expect(results.slice(1).map((m) => m.toolCallId)).toEqual([
+                    "pause",
+                    "paused",
+                    "resume",
+                    "enabled",
+                ]);
+                for (const [index, paused] of [
+                    [2, true],
+                    [4, false],
+                ] as const) {
+                    const text = results[index].content[0];
+                    assert(text.type === "text");
+                    expect(JSON.parse(text.text)).toMatchObject([{ name: "daily", paused }]);
+                }
+            } finally {
+                await a.harness.close(ctx);
+            }
+            await flush();
+        },
+    );
+
+    it.each(["pause", "resume", "delete", "update"])(
+        "rejects a same-response %s by name after attempted creation",
+        async (action) => {
+            const { create, open, flush } = setup(true);
+            const id = randomUUID();
+            await create(id, "start");
+            const a = await open(id);
+            const make = (name: string) =>
+                call("schedule", { action: "create", name, after: "30m", message: "original" });
+            const change = (name: string) =>
+                call("schedule", { action, name, ...(action === "update" && { message: "wrong target" }) });
+            a.faux.setResponses([
+                msg(make("old"), { stopReason: "toolUse" }),
+                msg(
+                    [
+                        make(" old "),
+                        make("new"),
+                        change("old"),
+                        change(" new "),
+                        call("schedule", { action: "list" }),
+                    ],
+                    { stopReason: "toolUse" },
+                ),
+                msg("done"),
+            ]);
+            await a.start();
+            await a.harness.close(ctx);
+            await flush();
+            const errors = await sqlErrors(pool, id);
+            expect(errors.filter((e) => e.includes("already in use"))).toHaveLength(1);
+            expect(errors.filter((e) => e.includes("intended schedule ID"))).toHaveLength(2);
+            expect(
+                (
+                    await pool.query(
+                        "SELECT name,message,paused FROM pma_platform.schedules WHERE session_id=$1 ORDER BY name",
+                        [id],
+                    )
+                ).rows,
+            ).toEqual(["new", "old"].map((name) => ({ name, message: "original", paused: false })));
+        },
+    );
 
     it.each(["missing", "outside", "conflict"])(
         "returns a direct tool error without bouncing or waking the sender on %s",

@@ -10,6 +10,12 @@ Return the current address with the claim and render it in a Pi system section. 
 
 Use the open Session's authenticated live stream for coalesced family invalidations. Reload the assigned family on subscription, reconnect or change. Only the selected Session streams content. Creation and delivery receipts confirm their own operations independently of subsequent work.
 
+## Order within a model response
+
+All schedule operations, including list, run in model order. Direct messages form a second independent ordered group across all recipients. Each tool consults the current Pi tool slots and waits for earlier unfinished tasks of its own kind before reading plans or starting an operation. An earlier failure settles that position. Reject name-based changes to a plan after an attempt to create that name in the same response. Use the returned ID in a later response. This also protects a pre-existing plan after a name conflict.
+
+The groups share no cursor or lock for ordering. Keep independent sandbox calls, delegation and directory reads parallel. Pi's sequential mode would serialize the whole batch. Waiting on a sleeping branch would also prevent the Worker from yielding its slot. Existing admission, replay and mailbox adoption rules apply.
+
 ## Agent tools and branch waits
 
 The [agent tools](../../README.md#subagents) execute independently of history projection. Replaying Tool Results cannot create children or deliver mail.

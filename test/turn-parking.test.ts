@@ -433,6 +433,33 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         expect((await pool.query("SELECT FROM pi_durable.tasks")).rowCount).toBe(0);
     });
 
+    it("lets a plan finish while a branch waits for history and keeps the slot reclaimable", async () => {
+        const { hooks, addWorker, errors, records } = await lab();
+        hooks.defer = true;
+        const a = target();
+        const { worker, faux } = addWorker(1);
+        faux.setResponses([
+            msg(
+                [
+                    call("subagent", { context: "branch", task: "review", name: "review" }),
+                    call("schedule", { action: "create", name: "daily", message: "review", after: "30m" }),
+                    call("schedule", { action: "list" }),
+                ],
+                { stopReason: "toolUse" },
+            ),
+        ]);
+        await start(a);
+        await expect.poll(() => worker.reclaimableSlots).toBe(1);
+        expect(await listAgents(pool, a.sessionId)).toHaveLength(0);
+        expect(
+            (await pool.query("SELECT name FROM pma_platform.schedules WHERE session_id=$1", [a.sessionId]))
+                .rows,
+        ).toEqual([{ name: "daily" }]);
+        expect(toolWrites(records).filter((t) => t.state.status === "terminal")).toHaveLength(2);
+        expect(toolWrites(records).filter((t) => t.state.status === "sleeping")).toHaveLength(1);
+        expect(errors).toEqual([]);
+    });
+
     it.each([true, false])(
         "waits only for the original branch commit and honours a competing Stop (%s)",
         async (stop) => {

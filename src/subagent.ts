@@ -15,7 +15,8 @@ import {
 } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import { scheduleTool } from "./schedule-tool.ts";
-import { createSendMessageTool, originalCall } from "./send-message.ts";
+import { originalCall } from "./agent-call.ts";
+import { createSendMessageTool } from "./send-message.ts";
 
 export const childInstructions = [
     "You are a subagent. Your assignment is in your latest user message.",
@@ -142,7 +143,7 @@ export function createSubagentExtension(storage: Storage, control: AgentControl)
                 },
             }),
             createSendMessageTool(storage, control),
-            scheduleTool(control),
+            scheduleTool(storage, control),
         ],
     });
 }
