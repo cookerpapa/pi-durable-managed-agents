@@ -4,7 +4,7 @@ Each managed agent has a physical Session, root Conversation, Kafka writer epoch
 
 ## Agent tools and branch waits
 
-**Accepted, pending implementation.** The [current runtime](../../README.md#subagents) projects Tool Results to create children and deliver mail before parking the sender. At cutover, remove those effects from projection.
+The [agent tools](../../README.md#subagents) execute independently of history projection. Replaying Tool Results cannot create children or deliver mail.
 
 After Pi records the operation ID, the Worker's trusted agent tool adapter calls a restricted PostgreSQL function. The function checks the lease, fencing, Stop, deadline and permissions, then commits the change and its receipt together with synchronous commit enabled. Retries use the original operation ID and deadline with the current lease. A completed operation returns its stored result.
 
@@ -12,9 +12,9 @@ After Pi records the operation ID, the Worker's trusted agent tool adapter calls
 
 Try creation immediately. Only a `branch` whose history has yet to reach PostgreSQL waits. End the transaction without reserving a name or creating a child. Pi parks the tool Task with the model request's cutoff Entry ID, its Session commit sequence, operation ID and original deadline.
 
-Every second the adapter checks `pi_durable.sessions.next_seq` in one query per Worker for the distinct parent Sessions with waiting tasks. Skip empty batches and overlapping queries. When `next_seq > cutoff_commit_seq`, signal each matching wait once, even if Pi republishes the sleeping Task. The control function rechecks authority and exact Entry visibility on retry. The original cutoff stays fixed even if projection advances further.
+Every second the adapter checks `pi_durable.sessions.next_seq` in one query per Worker for the distinct parent Sessions with waiting tasks. Skip empty batches and overlapping queries. When `next_seq > cutoff_commit_seq`, signal each matching wait once, even if Pi republishes the sleeping Task. Keep the original 120-second operation deadline across all attempts. The control function rechecks authority and exact Entry visibility on retry. The original cutoff stays fixed even if projection advances further.
 
-Rebuild waits from native Tasks on takeover. Discard local waits on cancellation, expiry or loss of ownership. When projecting an ordered `work_parked`, the existing park check can requeue the original Turn if its history dependency is met. This requires no Projector subscription, per-batch progress trigger, new wait table, column or index.
+Rebuild waits from native Tasks on takeover. Discard local waits on cancellation, expiry or loss of ownership. When projecting an ordered `work_parked`, the existing park check requeues the original Turn if its history dependency is met. This requires no Projector subscription, per-batch progress trigger, new wait table, column or index.
 
 ## History and scheduling
 

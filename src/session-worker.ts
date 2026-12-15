@@ -21,6 +21,8 @@ import { deliverReplies, SessionJobs, ShortToolWaits } from "./tool-replies.ts";
 import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
+import { BranchWaits } from "./branch-waits.ts";
+import { agentControl } from "./agent-control.ts";
 import { createSubagentExtension } from "./subagent.ts";
 import { WorkerPreviews, type WorkerPreviewOptions } from "./worker-preview.ts";
 
@@ -53,6 +55,7 @@ type OwnedSession = PressureSlot & {
     reply: boolean;
     short?: ShortToolWaits;
     freezeMail?: () => void;
+    clearBranches?: () => void;
     epoch: string;
     mailHints: MailHints;
     abort: AbortController;
@@ -99,6 +102,7 @@ export function startSessionWorker(options: WorkerOptions) {
     const models = withCompleteToolCalls(options.models);
     const wake = new SessionWakeNotifier(options.pool.options, options.onError);
     const mailbox = new PlatformMailbox(options.pool, wake);
+    const branches = new BranchWaits(options.pool, options.onError);
     const turns = new PlatformTurns(options.pool);
     const leases = new SessionLeases(options.pool, options.leaseMs, wake, options.kafka?.topic);
     const sessions = new Map<string, OwnedSession>();
@@ -156,6 +160,7 @@ export function startSessionWorker(options: WorkerOptions) {
         reportWaits();
         owner.stop = true;
         owner.freezeMail?.();
+        owner.clearBranches?.();
         owner.events.emit("progress");
     }
 
@@ -295,7 +300,11 @@ export function startSessionWorker(options: WorkerOptions) {
                 if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
             };
             registry.install(workspaceContext(lease.turn.workspace));
-            registry.install(createSubagentExtension(storage));
+            const refuse = (reason: "stopped" | "fenced") => {
+                if (reason === "fenced") loseLease();
+                else stopWork(owner);
+            };
+            registry.install(createSubagentExtension(storage, agentControl(options.pool, lease, refuse)));
             if (kafkaStorage) {
                 const live = kafkaStorage;
                 registry.install(defineExtension({
@@ -327,13 +336,10 @@ export function startSessionWorker(options: WorkerOptions) {
                     owner.reply = true;
                     events.emit("progress");
                 });
-                const jobs = new SessionJobs(options.pool, lease, reason => {
-                    if (reason === "fenced") loseLease();
-                    else stopWork(owner);
-                }, owner.short);
-                registry.install(jobs.extension());
-                for (const extension of options.sessionExtensions(jobs)) registry.install(extension);
             }
+            const jobs = new SessionJobs(options.pool, lease, refuse, owner.short);
+            registry.install(jobs.extension());
+            for (const extension of options.sessionExtensions?.(jobs) ?? []) registry.install(extension);
             for (const extension of options.extensions ?? []) registry.install(extension);
             const delivery = createPlatformMailDelivery(mailbox, lease.sessionId, () => harness!, lease, mailHints,
                 abort.signal, deliveryFailed, kafkaStorage?.beginReservedDelivery.bind(kafkaStorage), async conversationId => ({
@@ -362,7 +368,12 @@ export function startSessionWorker(options: WorkerOptions) {
                 stats.harnessOpens++;
             }
             const current = harness;
-            const busy = (await current.inspect(context)).tasks.length > 0;
+            const tasks = (await current.inspect(context)).tasks;
+            const busy = tasks.length > 0;
+            const waits = branches.attach(lease.sessionId, current, context,
+                () => !owner.stop && !owner.closing && !abort.signal.aborted, deliveryFailed);
+            owner.clearBranches = waits.close;
+            for (const task of tasks) waits.observe(task.record);
             const preview = previews?.attach(lease.sessionId, lease.leaseId, abort.signal,
                 () => !owner.closing && performance.now() < expires && sessions.get(lease.sessionId) === owner,
                 busy ? await current.snapshot(LiveDoc, ROOT_CONVERSATION_ID, context) : undefined);
@@ -375,6 +386,7 @@ export function startSessionWorker(options: WorkerOptions) {
                     preview?.advance(publication);
                     delivery.observe(publication);
                     owner.short?.observe(publication);
+                    for (const change of publication.changes) if (change.type === "task") waits.observe(change.value);
                     if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
                         // The publishing task still counts as active until its invocation unwinds.
                         setImmediate(() => events.emit("progress"));
@@ -454,6 +466,7 @@ export function startSessionWorker(options: WorkerOptions) {
                             durableWait(view,wakeNow.at,owner.wait?.since ?? Date.now());
                         if (owner.wait && (owner.reclaim || stopped || retiring)) {
                             owner.closing=true;
+                            waits.close();
                             delivery.close();
                             const before=committed;
                             watchCleanup();
@@ -490,6 +503,7 @@ export function startSessionWorker(options: WorkerOptions) {
             if (!abort.signal.aborted && !(error instanceof SessionLeaseLost)) options.onError?.(error);
         } finally {
             owner.closing=true;
+            owner.clearBranches?.();
             waiting.delete(owner);
             interruptible.delete(owner);
             owner.wait=undefined;

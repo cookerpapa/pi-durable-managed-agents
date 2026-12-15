@@ -8,6 +8,7 @@ import { createRegistry, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/p
 import { Pool } from "pg";
 import {
     createPlatformMailDelivery,
+    agentControl,
     createSubagentExtension,
     listAgents,
     migratePostgres,
@@ -85,7 +86,7 @@ try {
         const registry = createRegistry();
         const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease);
         registry.install(delivery.extension);
-        registry.install(createSubagentExtension(storage));
+        registry.install(createSubagentExtension(storage, agentControl(pool, lease)));
         const harness = await Harness.open(
             storage,
             {
@@ -110,7 +111,7 @@ try {
             const childRegistry = createRegistry();
             const childMail = createPlatformMailDelivery(mailbox, child.sessionId, () => childHarness, childLease);
             childRegistry.install(childMail.extension);
-            childRegistry.install(createSubagentExtension(childStorage));
+            childRegistry.install(createSubagentExtension(childStorage, agentControl(pool, childLease)));
             const childHarness = await openAgentHarness(
                 childStorage,
                 {
@@ -146,7 +147,9 @@ try {
             }
             const history = await root.entries({}, 50, undefined, context);
             const toolResult = history.items.find((entry) => entry.kind === "pi.tool-result");
-            assert.ok(JSON.stringify(toolResult).includes("Delegation submitted"));
+            const confirmation = toolResult?.model?.[0];
+            assert.ok(confirmation?.role === "toolResult" && !confirmation.isError);
+            assert.ok(JSON.stringify(confirmation.content).includes(child.sessionId));
             assert.ok(!JSON.stringify(toolResult).includes(mode === "branch" ? marker : "ABSENT"));
             console.log(mode + " passed through CLIProxyAPI with model " + modelId);
         } finally {

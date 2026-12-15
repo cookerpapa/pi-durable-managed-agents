@@ -1,4 +1,3 @@
-import { lockAgentRoutes } from "./agent-locks.ts";
 import type { Pool } from "pg";
 import { projectDraft, type DraftStart, type LiveDocuments } from "./kafka-drafts.ts";
 import { applyNativeProjection, canBatchNativeCommit, type NativeCommit } from "./native-projection.ts";
@@ -67,7 +66,6 @@ export class PartitionProjection {
                 position,
             );
             if (rows[0]?.next_offset !== expected.toString()) throw new Error("Kafka projection position changed");
-            await lockAgentRoutes(client, batch.flatMap(({ record }) => record.kind === "commit" ? [record] : []));
             const commits: NativeCommit[] = [];
             async function flush() {
                 if (!commits.length) return;
@@ -118,8 +116,6 @@ export class PartitionProjection {
                 if (record.kind === "work_parked") {
                     if (state.kafka_partition !== this.partition) throw new Error("Session handoff changed partition");
                     await flush();
-                    // Earlier delegations still need their issuing Turn's workspace.
-                    await client.query("SET CONSTRAINTS pi_durable.route_agent_result IMMEDIATE; SET CONSTRAINTS pi_durable.route_agent_result DEFERRED");
                     await db.run("SELECT pma_platform.park_turn($1,$2,$3,$4)", record.epoch, record.leaseId,
                         record.wakeAt === undefined ? null : new Date(record.wakeAt).toISOString());
                     continue;

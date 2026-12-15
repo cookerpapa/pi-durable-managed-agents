@@ -23,7 +23,7 @@ import { commandHash, type Admission, type ToolCommand, type ToolRequest } from 
 
 const ready = defineSignal({ name: "pma.reply", version: 1, schema: Type.Boolean() });
 const memo = "pma.operation";
-type Operation = { id: string; deadline: number | null; epoch: string; commandHash: string };
+type Operation = { tool?: string; id: string; deadline: number | null; epoch: string; commandHash: string };
 export type ReplyAddress = Operation & { sessionId: string; taskId: TaskId };
 type Accepted = "saved" | "late" | "duplicate" | "closed" | "unrecognized" | "conflict";
 
@@ -39,7 +39,7 @@ export function isReplyWait(record: {
     );
 }
 
-type JobReply = string | { text: string; isError: boolean; unavailableDirectory?: WorkspaceChoice };
+type JobReply = string | { text: string; isError: boolean; details?: ToolExecutionResult["details"]; unavailableDirectory?: WorkspaceChoice };
 
 function toolResult(reply: JobReply | undefined, missing: string): ToolExecutionResult {
     if (typeof reply === "object" && reply.isError && reply.unavailableDirectory) {
@@ -51,7 +51,8 @@ function toolResult(reply: JobReply | undefined, missing: string): ToolExecution
         };
     }
     const text = typeof reply === "string" ? reply : reply?.text ?? missing;
-    return { output: [{ type: "text", text }], isError: reply === undefined || (typeof reply !== "string" && reply.isError) };
+    return { output: [{ type: "text", text }], isError: reply === undefined || (typeof reply !== "string" && reply.isError),
+        ...(typeof reply === "object" && reply.details !== undefined && { details: reply.details }) };
 }
 
 export class ToolReplies {
@@ -110,7 +111,7 @@ export class ShortToolWaits {
             // Pi publishes the memo before execute can submit, even if the callback beats the admission ACK.
             const op = task.memos?.[memo] as Operation | undefined;
             const checkpoint = task.state.checkpoint as ToolTaskCheckpoint;
-            if (op && checkpoint.phase === "execute" && checkpoint.replay === "safe" && !checkpoint.wake &&
+            if (op && !op.tool && checkpoint.phase === "execute" && checkpoint.replay === "safe" && !checkpoint.wake &&
                 !this.calls.has(task.id)) this.calls.set(task.id, localReply(op.id));
         }
     }
@@ -189,7 +190,7 @@ export async function deliverReplies(
         if (local?.offer(id, row.operation_id, row.body)) continue;
         const task = await harness.getTask(id, context);
         const op = task?.memos?.[memo] as Operation | undefined;
-        if (task?.kind !== "pi.tool" || op?.id !== row.operation_id || stopping()) continue;
+        if (task?.kind !== "pi.tool" || op?.tool || op?.id !== row.operation_id || stopping()) continue;
         await harness.signal(id, ready, op.id, true, context);
     }
 }

@@ -4,7 +4,7 @@ import { ROOT_CONVERSATION_ID, type Harness } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-    createPlatformMailDelivery, listAgents, migratePostgres, PlatformMailbox, PlatformMailEntry, PlatformTurns,
+    agentControl, createPlatformMailDelivery, listAgents, migratePostgres, PlatformMailbox, PlatformMailEntry, PlatformTurns,
     SessionLeases, type TurnClaim,
 } from "../src/index.ts";
 import { KafkaSessionStorage } from "../src/kafka-storage.ts";
@@ -70,9 +70,13 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             let harness: Harness;
             const delivery = createPlatformMailDelivery(mailbox, sessionId, () => harness, lease,
                 undefined, undefined, undefined, storage.beginReservedDelivery.bind(storage), async () => (await turns.settings(target)) ?? {});
+            const direct = agentControl(pool,lease);
             const opened = await openHarness(storage, {
                 models: secondModel ? [{id:"faux-1"}, {id:"faux-2",reasoning:true}] : undefined,
-                subagents,
+                subagents: subagents ? {...direct,async submit(...args) {
+                    if (args[1].cutSeq) await flush();
+                    return direct.submit(...args);
+                }} : undefined,
                 extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
             });
             harness = opened.harness;
@@ -216,16 +220,23 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
         const cut = records.findIndex(({ record }) => record.kind === "commit" && record.writes.some(w =>
             w.type === "entry" && w.value.kind === "pi.tool-result"));
         expect(cut).toBeGreaterThan(0);
-        expect(await listAgents(pool, sessionId)).toHaveLength(0);
-        const next = await takeover(cut + 1);
+        const before = await listAgents(pool, sessionId);
+        expect(before).toHaveLength(1);
+        const next = await takeover(cut);
         try {
             const agents = await listAgents(pool, sessionId);
-            expect(agents).toHaveLength(1);
+            expect(agents).toEqual(before);
             next.faux.setResponses([fauxAssistantMessage("continued")]);
             await start(next);
             await flush();
             expect(await listAgents(pool, sessionId)).toEqual(agents);
             const child = agents[0];
+            const result = (await next.root.entries({}, 30, undefined, context)).items.find(
+                entry => entry.kind === "pi.tool-result",
+            );
+            expect(result?.model?.[0]).toMatchObject({
+                role: "toolResult", isError: false, details: { sessionId: child.sessionId },
+            });
             expect(child.forkEntryId !== null).toBe(mode === "branch");
             expect((await pool.query("SELECT source,state FROM pma_platform.user_or_agent_messages WHERE session_id=$1",
                 [child.sessionId])).rows).toEqual([{ source: "agent", state: "pending" }]);

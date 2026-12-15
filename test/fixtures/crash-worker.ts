@@ -1,7 +1,7 @@
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { hook, LiveDoc, ToolTask, type LiveState } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
-import { context, openHarness, openTarget, type Target } from "./harness.ts";
+import { echoAgentOperation, context, openHarness, openTarget, type Target } from "./harness.ts";
 
 const target = JSON.parse(process.argv[2]) as Target;
 const mode = process.argv[3];
@@ -10,7 +10,7 @@ const store = await openTarget(target, pool);
 const { harness, root, faux } = await openHarness(store, {
     slow: mode === "partial",
     replay: mode === "unsafe" ? "unsafe" : "safe",
-    subagents: mode === "subagent" || mode === "send_message",
+    subagents: mode === "subagent" || mode === "send_message" ? echoAgentOperation : undefined,
     hooks: mode === "send_message" || mode === "subagent" ? [hook(ToolTask, {
         async afterTool(call, result) {
             if (call.name !== mode || result.isError) return;

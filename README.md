@@ -156,16 +156,16 @@ The Worker streams text and thinking to Pi and forwards tool calls with the succ
 
 ## Subagents
 
-This section describes the current implementation. [ADR-0002](docs/adr/0002-platform-turn-admission.md#agent-tools-and-branch-waits) records the approved change to direct execution and on-demand branch polling.
+[ADR-0002](docs/adr/0002-platform-turn-admission.md#agent-tools-and-branch-waits) describes the admission and recovery rules.
 
-Each managed agent has its own Session UUID, root Conversation, Turn, workspace choice and execution lease. The Worker installs `createSubagentExtension(storage)`. Use `openAgentHarness` for managed storage. On first opening a child, it initializes the root before running Pi so Pi discovers inherited history and its compaction boundary.
+Each managed agent has its own Session UUID, root Conversation, Turn, workspace choice and execution lease. The Worker installs `createSubagentExtension(storage, agentControl(pool, lease))` for the current claim. Use `openAgentHarness` for managed storage. On first opening a child, it initializes the root before running Pi so Pi discovers inherited history and its compaction boundary.
 
 `subagent` takes a task, an optional name unique within the agent family, and a context mode.
 
 - `branch` shares immutable ancestor Entries through the model request's cutoff. It inherits the agent configuration at that Entry. New IDs start above the cutoff. The child's first submission and all new work belong to its own Session.
 - `fresh` starts with an empty transcript and the parent's agent configuration at delegation. Both modes inherit the delegating Turn's workspace and start with a new provider identity.
 
-The tool returns a submission acknowledgment and the allocated Session UUID. Keep that UUID for subsequent messages. An unnamed agent gets `agent-<UUID>`. Use `listAgents(pool, sessionId)` to read the projected family members. The caller must authorize access to the supplied Session.
+On success the child Session, its initial assignment and queued Turn have committed. The parent can continue before the child gets a slot. An unnamed agent gets `agent-<UUID>`. Put initial requirements in `task`. Use the returned Session UUID for subsequent messages. A send to a name being created in the same model response fails before delivery to avoid ambiguity with an existing member. Unrelated tools can run concurrently. Use `listAgents(pool, sessionId)` to read the family members. The caller must authorize access to the supplied Session.
 
 `send_message` accepts a Session UUID, an agent name, `"main"` or `"parent"` in the same family. Only explicit messages pass between agents. A child's final answer stays in its own history.
 
@@ -173,7 +173,11 @@ The tool returns a submission acknowledgment and the allocated Session UUID. Kee
 {"target":"parent","mode":"steer","message":"The tests passed."}
 ```
 
-A Tool Result acknowledges submission. The deferred PG trigger processes successful native results in commit order after fencing. Delegation creates the child and its assignment atomically. A following message can reference the new child even when projection lags. Unavailable recipients and name conflicts produce a single `system` steer back to the sender, including the failed request. The notice wakes an idle sender or waits for its next input boundary. Infrastructure errors roll back projection and the delivery together.
+A successful `send_message` confirms delivery to the recipient mailbox. The recipient adopts the message at its usual boundary. Stop keeps incoming mail pending until the user resumes the agent. Name conflicts and unavailable recipients produce an immediate failed Tool Result and no additional return letter. Parallel sends take mailbox order at admission.
+
+Both tools commit their operation ID, original epoch, command digest and 120-second deadline in the Pi Task. The Worker then calls `pma_platform.run_agent_tool` directly. One synchronous transaction checks ownership, lease, Stop, permissions and deadline, applies the operation and saves the receipt in `tool_operations`. An interrupted Worker retries with the same operation ID and its new lease. The projected terminal Task releases the receipt. Projecting a Tool Result has no dispatch effect.
+
+A `branch` first tries creation. If PostgreSQL has yet to reach the cutoff commit, the attempt leaves no reservation and Pi sleeps the tool. Each Worker groups only waiting parent Sessions into a single progress query once per second. The signal permits a retry, which rechecks the original visible cutoff. Embedded Kafka callers should share one `BranchWaits` per Worker, attach it on claim, observe inspected and newly committed Tasks, and close the registration before releasing the Harness. See [the Worker integration](src/session-worker.ts).
 
 ### Independent history forks
 
@@ -232,9 +236,9 @@ const accepted = await mail.accept(target, {
 });
 ```
 
-Platform ingress accepts user and schedule mail. Agent mail and system notices come from projected tool receipts. The mailbox stores the original `steer` or `followUp` mode.
+Platform ingress accepts user and schedule mail. Agent mail is committed by the agent control function. The mailbox stores the original `steer` or `followUp` mode.
 
-External admission uses one PostgreSQL function call with synchronous commit. Projected mail shares the sender’s transaction and recovery boundary. A Session with pending mail can have one queued or running Turn, with its workspace and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for the root. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending user mail remains editable until reserved.
+External admission uses one PostgreSQL function call with synchronous commit. A Session with pending mail can have one queued or running Turn, with its workspace and working directory frozen when the Turn is created. The delivery receipt identifies the mail. After claiming a Turn and opening the Harness, the Worker recovers outstanding reservations for the root. If the Harness has no active Tasks and no reservations, the Worker reserves the oldest pending mail in the Session. Pending user mail remains editable until reserved.
 
 The Session lock serializes user edits, receipt retirement and admission. A request key binds the original serialized input for a Session, source and sender. A different payload returns PostgreSQL error `PMA04`. Retries preserve later edits to mode and order and never reopen withdrawn mail. The original payload remains available for retries, status and returns to the composer until history removal. Do not time-expire those records independently of the Session.
 
@@ -360,6 +364,8 @@ For each projected partition the first retained offset is the lesser of its PG n
 
 ### Matched upgrade
 
+For the direct agent tool cutover, suspend ingress and drain all queued, running and sleeping Turns. Verify that pending operations, history edits and fences are clear and that projection has reached the end of the old writers' log. Stop the previous roles before migrating. The migration removes the deferred agent routing trigger and replaces the park check. The migration owner can execute `pma_platform.run_agent_tool`. Grant execution only to trusted Worker roles if using separate database roles. Use the same revision for all roles. Restore a matching pre-upgrade database and log position before reverting to a version that dispatches from history.
+
 Drain writers, pending fences and edits before migrating the workspace contract. Upgrade all roles together. Migration removes the old backend field from Session defaults and saved Turn snapshots in one transaction, preserving workspace IDs and directories. The sandbox role owns physical allocation. Drain existing tools before upgrading the admission function.
 
 History ranges require PostgreSQL 14 or newer. Drain writers and pending fences before migrating. The migration expands existing inheritance chains and checks their endpoints in one transaction. Upgrade readers and writers together. Rolling back after editing requires a matching backup taken before cutover.
@@ -400,7 +406,7 @@ Run `npm run test:web` with `PMA_TEST_DATABASE_URL` and Chromium (`PMA_CHROMIUM`
 
 Use a disposable database for testing. The suite creates the `pi_durable`, `pma_platform` and `pma_auth` schemas and leaves randomly named test Sessions in it. The scheduler tests also create and remove temporary databases so their Workers claim only that test's mail. The PostgreSQL test role needs permission to create those databases. With no `PMA_TEST_DATABASE_URL`, the suite runs the SQLite reference checks. The PostgreSQL suite covers the SDK contract, directed wakes, mailbox admission, per-run agent settings, shared Turn workspaces, lease races and takeover with separate Worker processes.
 
-The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the parent sees only the assignment acknowledgment. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
+The live subagent smoke test uses an OpenAI Responses-compatible proxy and a real model. It sends a synthetic marker and verifies that a branch can read it, a fresh child cannot, and the parent sees the creation confirmation and no private child answer. Supply a loopback proxy base URL ending in `/v1`, a file containing the proxy's client key, a model ID from the pinned Pi catalog, and a test PG connection.
 
 ```sh
 PMA_PROXY_BASE_URL=http://127.0.0.1:8317/v1 \

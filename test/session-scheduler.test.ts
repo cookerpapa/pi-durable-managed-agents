@@ -33,7 +33,7 @@ import { PartitionProjection } from "../src/postgres-projector.ts";
 import { readConversationDocument } from "../src/storage.ts";
 import { SESSION_WAKE_CHANNEL } from "../src/session-wake-notifier.ts";
 import { MailHints } from "../src/mail-hints.ts";
-import { openHarness } from "./fixtures/harness.ts";
+import { echoAgentOperation, openHarness } from "./fixtures/harness.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
 const fixture = fileURLToPath(new URL("./fixtures/session-worker-process.ts", import.meta.url));
@@ -733,7 +733,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
 
     it("keeps SDK Conversations usable but refuses non-root mail, settings and platform tools", async () => {
         const address = target();
-        const boot = await openHarness(await PostgresStorage.open(pool, address.sessionId), { subagents: true });
+        const boot = await openHarness(await PostgresStorage.open(pool, address.sessionId), { subagents: echoAgentOperation });
         const model = boot.faux.getModel();
         const agent = { model: { provider: model.provider, modelId: model.id } };
         const child = await boot.harness.createConversation({ ownership: { kind: "ownerless" }, agent }, context);
@@ -1191,8 +1191,8 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             const [b] = agents;
             expect(b.sessionId).not.toBe(a.sessionId);
             expect(b.forkEntryId !== null).toBe(mode === "branch");
-            expect(requests[1]).toContain("Delegation submitted");
-            expect(requests[2]).toContain("Message submitted");
+            expect(requests[1]).toContain("Created helper");
+            expect(requests[2]).toContain("Message delivered to the mailbox of helper");
             expect(requests[3].includes("PARENT_INPUT")).toBe(mode === "branch");
             expect(requests[3]).toContain("CHILD_JOB");
             expect(requests[3]).not.toContain("PARENT_FINISHED");

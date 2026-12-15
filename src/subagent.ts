@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { executeAgentTool, type AgentControl } from "./agent-control.ts";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
@@ -33,17 +33,19 @@ function branchMemo(message: AssistantMessage, callId: string): string {
 }
 
 async function delegation(storage: Storage, api: ToolExecutionApi, context: Context, branch: boolean) {
-    const { owner, response, args } = await originalCall(storage, api, context);
-    if (!branch) return { original: args.task };
+    const { owner, response } = await originalCall(storage, api, context);
+    if (!branch) return;
     const generation = await api.getTask(owner, context);
     const cutoff = generation?.memos?.[branchMemo(response, api.callId)];
     if (typeof cutoff !== "number" || !Number.isSafeInteger(cutoff)) {
         throw new Error("The parent model request has no saved fork point");
     }
-    return { original: args.task, at: cutoff as EntryId };
+    const entry = await storage.entry(api.conversationId, cutoff as EntryId, context);
+    if (!entry) throw Error("Missing branch history");
+    return { cut: cutoff, cutSeq: entry.commitSeq };
 }
 
-export function createSubagentExtension(storage: Storage) {
+export function createSubagentExtension(storage: Storage, control: AgentControl) {
     return defineExtension({
         name: "subagent",
         hooks: [
@@ -76,7 +78,7 @@ export function createSubagentExtension(storage: Storage) {
             defineTool({
                 name: "subagent",
                 description:
-                    "Submit a request for an independent agent. Returns its Session UUID. Failures arrive by mail. Only explicit messages reach you.",
+                    "Create an independent agent and queue its initial task. Put all initial instructions in task. Returns the created Session UUID. Only explicit messages reach you.",
                 parameters: Type.Object({
                     name: Type.Optional(
                         Type.String({
@@ -96,7 +98,7 @@ export function createSubagentExtension(storage: Storage) {
                     if (api.conversationId !== ROOT_CONVERSATION_ID) throw new Error("Delegation requires the Session root");
                     const task = args.task.trim();
                     if (!task) throw new Error("A subagent needs a task");
-                    const { at, original } = await delegation(storage, api, context, args.context === "branch");
+                    const branch = await delegation(storage, api, context, args.context === "branch");
                     const name = args.name?.trim();
                     if (
                         name !== undefined &&
@@ -108,35 +110,13 @@ export function createSubagentExtension(storage: Storage) {
                     ) {
                         throw new Error("Invalid agent name");
                     }
-                    const { sessionId, messageId } = await api.memo(
-                        "pma.child",
-                        { sessionId: randomUUID(), messageId: randomUUID() },
-                        context,
-                    );
-                    const label = name ?? "agent-" + sessionId;
-                    return {
-                        output: [
-                            {
-                                type: "text",
-                                text:
-                                    "Delegation submitted for " +
-                                    label +
-                                    " (Session " +
-                                    sessionId +
-                                    "). Failures will be reported by mail.",
-                            },
-                        ],
-                        details: {
-                            agentChild: {
-                                sessionId, messageId, name: label,
-                                ...(original === args.task ? {} : { task: args.task }),
-                                ...(at === undefined ? {} : { cut: at }),
-                            },
-                        },
-                    };
+                    return executeAgentTool(control, api, context, {
+                        name: "subagent",
+                        arguments: { task: args.task, context: args.context, ...(name && { name }) },
+                    }, branch);
                 },
             }),
-            createSendMessageTool(storage),
+            createSendMessageTool(storage, control),
         ],
     });
 }

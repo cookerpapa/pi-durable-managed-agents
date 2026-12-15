@@ -10,7 +10,7 @@ import { Pool } from "pg";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { workspaceContext } from "../src/workspace-context.ts";
 import { migratePostgres } from "../src/index.ts";
-import { context, openHarness, openTarget, type Target } from "./fixtures/harness.ts";
+import { echoAgentOperation, context, openHarness, openTarget, type Target } from "./fixtures/harness.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
 const fixture = fileURLToPath(new URL("./fixtures/crash-worker.ts", import.meta.url));
@@ -227,7 +227,7 @@ for (const kind of ["sqlite", "postgres"] as const) {
             const { details } = await crashWorker(destination, mode);
             expect(details).toBeDefined();
             const storage = await openTarget(destination, pool);
-            const { harness, root, faux } = await openHarness(storage, { subagents: true });
+            const { harness, root, faux } = await openHarness(storage, { subagents: echoAgentOperation });
             try {
                 faux.setResponses([fauxAssistantMessage("Recovered")]);
                 harness.resume();

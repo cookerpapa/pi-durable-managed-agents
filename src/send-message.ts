@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { executeAgentTool, type AgentControl } from "./agent-control.ts";
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { defineTool, ROOT_CONVERSATION_ID, type EntryId, type Storage, type ToolExecutionApi } from "@earendil-works/pi-durable";
@@ -13,13 +13,13 @@ export async function originalCall(storage: Storage, api: ToolExecutionApi, cont
     const response = entry?.entry.model?.find((m): m is AssistantMessage => m.role === "assistant");
     const call = response?.content.find(p => p.type === "toolCall" && p.id === api.callId);
     if (!response || call?.type !== "toolCall") throw new Error("Missing original platform tool call");
-    return { owner: tool.owner, response, args: call.arguments };
+    return { owner: tool.owner, response };
 }
 
-export function createSendMessageTool(storage: Storage) {
+export function createSendMessageTool(storage: Storage, control: AgentControl) {
     return defineTool({
         name: "send_message",
-        description: "Submit mail to this agent family. Delivery failures arrive as system messages.",
+        description: "Deliver mail within this agent family. Success confirms delivery to the mailbox. Use a new agent's returned Session UUID in a later call.",
         parameters: Type.Object({
             target: Type.String({ minLength: 1, maxLength: 128, description: "Agent Session UUID, name, main or parent." }),
             mode: Type.Union([Type.Literal("steer"), Type.Literal("followUp")]),
@@ -30,19 +30,14 @@ export function createSendMessageTool(storage: Storage) {
             if (api.conversationId !== ROOT_CONVERSATION_ID) throw new Error("Agent mail requires the Session root");
             const target = args.target.trim();
             if (!target || !args.message.trim() || target.includes("\0")) throw new Error("A message needs a target and text");
-            const { args: original } = await originalCall(storage, api, context);
-            const messageId = await api.memo("pma.message", randomUUID(), context);
-            return {
-                output: [
-                    { type: "text", text: "Message submitted for delivery to " + target + ". Failures will be reported by mail." },
-                ],
-                details: {
-                    agentMail: {
-                        messageId, target, mode: args.mode,
-                        ...(original.message === args.message ? {} : { message: args.message }),
-                    },
-                },
-            };
+            const { response } = await originalCall(storage, api, context);
+            if (response.content.some(part => part.type === "toolCall" && part.name === "subagent" &&
+                typeof part.arguments.name === "string" && part.arguments.name.trim() === target)) {
+                throw Error("A same-name agent is being created in this response. Send later using its returned Session UUID.");
+            }
+            return executeAgentTool(control, api, context, {
+                name: "send_message", arguments: { ...args, target },
+            });
         },
     });
 }

@@ -10,7 +10,7 @@ import { runKafkaProjector } from "../src/kafka-projector.ts";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-    migratePostgres,
+    agentControl, listAgents, migratePostgres,
     historyVersion,
     changeHistory,
     PlatformMailbox,
@@ -82,6 +82,28 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         await turns.configure(address, agent);
         return mail.accept(address, user(content));
     }
+
+    it("blocks cutover on live work and removes result routing on existing databases", async () => {
+        const a = target();
+        await start(a);
+        await pool.query(`
+            DROP FUNCTION pma_platform.run_agent_tool(uuid,bigint,jsonb,bigint,uuid,json);
+            CREATE FUNCTION pma_platform.route_agent_result() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'old trigger'; END $$;
+            CREATE CONSTRAINT TRIGGER route_agent_result AFTER INSERT ON pi_durable.entries
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pma_platform.route_agent_result();
+        `);
+        await expect(migratePostgres(pool)).rejects.toThrow("Drain Turns");
+        await turns.requestStop(a.sessionId, (await turns.active(a.sessionId))!.id);
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        const { rows } = await pool.query(`
+            SELECT to_regprocedure('pma_platform.route_agent_result()') IS NULL AS removed,
+                 NOT EXISTS(SELECT FROM pg_trigger WHERE tgname='route_agent_result') AS detached,
+                 to_regprocedure('pma_platform.run_agent_tool(uuid,bigint,jsonb,bigint,uuid,json)') IS NOT NULL AS installed
+        `);
+        expect(rows).toEqual([{ removed: true, detached: true, installed: true }]);
+    });
 
     async function claimJob() {
         const a = target();
@@ -350,34 +372,202 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             : []);
     }
 
-    it.each(["branch", "fresh"])("projects %s before a park in the same batch, also after rollback", async mode => {
-        const { hooks, records, projection, addWorker, errors } = await lab();
-        hooks.defer = true;
-        const workspace = { workspaceId: "one", cwd: "/workspace/src" };
-        const a = target();
-        await turns.configure(a, { ...agent, workspace });
-        const { worker, faux } = addWorker();
-        faux.setResponses([msg(call("subagent", { task: "help", context: mode }), { stopReason: "toolUse" }), runJob()]);
-        await mail.accept(a, user("start"));
-        await expect.poll(() => worker.reclaimableSlots).toBe(1);
-        expect(await worker.stop(2_000)).toBe(true);
-        expect(records.at(-1)?.record.kind).toBe("work_parked");
-        await turns.configure(a, { ...agent, workspace: { ...workspace, workspaceId: "two" } });
-        await pool.query(`CREATE FUNCTION reject_park() RETURNS trigger LANGUAGE plpgsql AS $$
+    it.each(["stop", "lease", "reserved", "deadline"] as const)(
+        "guards direct agent execution against %s before the first projected Task",
+        async (reason) => {
+            const { a, claim, leases, address } = await claimJob();
+            const args = { context: "fresh" as const, task: "demo", name: "review" };
+            const operation = {
+                id: address.id,
+                epoch: claim.epoch,
+                deadline: reason === "deadline" ? Date.now() - 100 : address.deadline!,
+                commandHash: commandHash({ name: "subagent", arguments: args }),
+                tool: "subagent" as const,
+                messageId: randomUUID(),
+                childId: randomUUID(),
+                agent,
+            };
+            if (reason === "lease") await leases.expire(claim);
+            if (reason === "reserved")
+                await pool.query("UPDATE pma_platform.session_fencing SET epoch_reserved=true");
+            if (reason === "stop") await turns.requestStop(a.sessionId, claim.turn.id);
+            expect(await agentControl(pool, claim).submit(address.taskId, operation, args)).toMatchObject({
+                decision: reason === "stop" ? "stopped" : reason === "deadline" ? "expired" : "fenced",
+            });
+            expect(await listAgents(pool, a.sessionId)).toEqual([]);
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+        },
+    );
+
+    it("returns the same stored child on concurrent calls and rejects altered requests", async () => {
+        const { a, claim, address } = await claimJob();
+        const args = { context: "fresh" as const, task: "demo", name: "review" };
+        const operation = {
+            id: address.id,
+            epoch: claim.epoch,
+            deadline: address.deadline!,
+            commandHash: commandHash({ name: "subagent", arguments: args }),
+            tool: "subagent" as const,
+            messageId: randomUUID(),
+            childId: randomUUID(),
+            agent,
+        };
+        const control = agentControl(pool, claim);
+        const receipts = await Promise.all(
+            Array.from({ length: 6 }, () => control.submit(address.taskId, operation, args)),
+        );
+        expect(receipts[0]).toMatchObject({ isError: false, details: { sessionId: operation.childId } });
+        expect(receipts.every((r) => JSON.stringify(r) === JSON.stringify(receipts[0]))).toBe(true);
+        const changed = { ...args, task: "different" };
+        expect(
+            await control.submit(
+                address.taskId,
+                { ...operation, commandHash: commandHash({ name: "subagent", arguments: changed }) },
+                changed,
+            ),
+        ).toMatchObject({ decision: "conflict" });
+        expect(await listAgents(pool, a.sessionId)).toHaveLength(1);
+        expect(
+            (await pool.query("SELECT FROM pma_platform.user_or_agent_messages WHERE source='agent'")).rowCount,
+        ).toBe(1);
+        expect((await pool.query("SELECT FROM pi_durable.tasks")).rowCount).toBe(0);
+    });
+
+    it.each([true, false])(
+        "waits only for the original branch commit and honours a competing Stop (%s)",
+        async (stop) => {
+            const { hooks, records, projection, addWorker, errors } = await lab();
+            hooks.defer = true;
+            const a = target();
+            const { worker, faux } = addWorker(2);
+            faux.setResponses([
+                msg(call("subagent", { context: "branch", task: "review", name: "review" }), {
+                    stopReason: "toolUse",
+                }),
+                msg("finished"),
+                msg("finished"),
+            ]);
+            await start(a);
+            await expect.poll(() => worker.reclaimableSlots).toBe(1);
+            const asleep = toolWrites(records).find((t) => t.state.status === "sleeping")!;
+            const op = asleep.memos!["pma.operation"] as { id: string; cut: number; cutSeq: number };
+            expect(op.cutSeq).toBeGreaterThan(1);
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+            expect(await listAgents(pool, a.sessionId)).toHaveLength(0);
+            const end =
+                records.findIndex(({ record }) => record.kind === "commit" && record.seq === op.cutSeq) + 1;
+            expect(end).toBeGreaterThan(0);
+            expect(end).toBeLessThan(records.length);
+            if (stop) await turns.requestStop(a.sessionId, (await turns.active(a.sessionId))!.id);
+            await projection.apply(records.slice(0, end));
+            if (stop) {
+                await expect
+                    .poll(() => toolWrites(records).some((t) => t.state.status === "terminal"))
+                    .toBe(true);
+                expect(await listAgents(pool, a.sessionId)).toHaveLength(0);
+            } else {
+                await expect
+                    .poll(() => listAgents(pool, a.sessionId), { timeout: 5000 })
+                    .toMatchObject([{ name: "review", forkEntryId: op.cut }]);
+                expect(
+                    (await pool.query("SELECT operation_id FROM pma_platform.tool_operations")).rows,
+                ).toEqual([{ operation_id: op.id }]);
+                expect((await pool.query(`SELECT FROM pi_durable.tasks WHERE kind='"pi.tool"'`)).rowCount).toBe(
+                    0,
+                );
+            }
+            await expect
+                .poll(() =>
+                    records.some(
+                        ({ record }) =>
+                            record.kind === "commit" &&
+                            record.writes.some(
+                                (w) =>
+                                    w.type === "submission" && ["unanswered", "done"].includes(w.value.status),
+                            ),
+                    ),
+                )
+                .toBe(true);
+            let from = end;
+            await expect
+                .poll(
+                    async () => {
+                        const to = records.length;
+                        if (to > from) {
+                            await projection.apply(records.slice(from, to));
+                            from = to;
+                        }
+                        return worker.activeSessions;
+                    },
+                    { timeout: 5000 },
+                )
+                .toBe(0);
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+            expect(await listAgents(pool, a.sessionId)).toHaveLength(stop ? 0 : 1);
+            expect(errors).toEqual([]);
+        },
+        12000,
+    );
+
+    it.each(["branch", "fresh"])(
+        "keeps direct %s effects separate from a rolled-back park",
+        async (mode) => {
+            const { hooks, records, projection, addWorker, errors, closeScheduler } = await lab();
+            hooks.defer = true;
+            const workspace = { workspaceId: "one", cwd: "/workspace/src" };
+            const a = target();
+            await turns.configure(a, { ...agent, workspace });
+            const { worker, faux } = addWorker();
+            faux.setResponses([
+                async () => {
+                    if (mode === "fresh") await closeScheduler();
+                    return msg(call("subagent", { task: "help", context: mode }), { stopReason: "toolUse" });
+                },
+                runJob(),
+            ]);
+            await mail.accept(a, user("start"));
+            await expect.poll(() => worker.reclaimableSlots).toBe(1);
+            expect(await worker.stop(2_000)).toBe(true);
+            expect(records.at(-1)?.record.kind).toBe("work_parked");
+            await turns.configure(a, { ...agent, workspace: { ...workspace, workspaceId: "two" } });
+            await pool.query(`CREATE FUNCTION reject_park() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'test rollback'; END $$;
             CREATE TRIGGER reject_park BEFORE UPDATE ON pma_platform.turns
             FOR EACH ROW WHEN (NEW.state='sleeping') EXECUTE FUNCTION reject_park()`);
-        await expect(projection.apply(records)).rejects.toThrow("test rollback");
-        expect((await pool.query("SELECT FROM pma_platform.agent_links")).rowCount).toBe(0);
-        expect((await pool.query("SELECT FROM pi_durable.projection_offsets")).rowCount).toBe(0);
-        await pool.query("DROP TRIGGER reject_park ON pma_platform.turns");
-        await projection.apply(records);
-        const rows = await pool.query(`SELECT workspace_snapshot, state FROM pma_platform.turns
-            WHERE session_id <> $1`, [a.sessionId]);
-        expect(rows.rows).toEqual([{ state: "queued", workspace_snapshot: workspace }]);
-        expect((await turns.active(a.sessionId))?.state).toBe("sleeping");
-        expect(errors).toEqual([]);
-    });
+            await expect(projection.apply(records)).rejects.toThrow("test rollback");
+            expect((await pool.query("SELECT FROM pma_platform.agent_links")).rowCount).toBe(
+                mode === "fresh" ? 1 : 0,
+            );
+            expect((await pool.query("SELECT FROM pi_durable.projection_offsets")).rowCount).toBe(0);
+            await pool.query("DROP TRIGGER reject_park ON pma_platform.turns");
+            await projection.apply(records);
+            const childTurns = async () =>
+                (
+                    await pool.query(
+                        `SELECT workspace_snapshot, state FROM pma_platform.turns
+            WHERE session_id <> $1`,
+                        [a.sessionId],
+                    )
+                ).rows;
+            if (mode === "fresh") {
+                expect(await childTurns()).toEqual([{ state: "queued", workspace_snapshot: workspace }]);
+                expect((await turns.active(a.sessionId))?.state).toBe("sleeping");
+            } else {
+                expect(await childTurns()).toEqual([]);
+                expect((await turns.active(a.sessionId))?.state).toBe("queued");
+                hooks.defer = false;
+                const next = addWorker();
+                next.faux.setResponses([msg("parent done"), msg("child done")]);
+                await expect
+                    .poll(childTurns, { timeout: 6000 })
+                    .toEqual([{ state: "completed", workspace_snapshot: workspace }]);
+                expect(await turns.active(a.sessionId)).toBeUndefined();
+                expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+            }
+            expect(errors).toEqual([]);
+        },
+        12000,
+    );
 
     it.each(["safe", "unsafe"] as const)("handles a reply before admission returns for a %s tool", async replay => {
         const { addWorker, hooks, records, addresses, requests, errors } = await lab();

@@ -37,7 +37,6 @@ import type {
 } from "@earendil-works/pi-durable";
 import { inTransaction, SessionQueries, type SqlValue } from "./postgres.ts";
 import { agentMetadata, initialAgent, type AgentMetadata, branchSegments, readBranch, type Segment } from "./branch-history.ts";
-import { lockAgentRoutes } from "./agent-locks.ts";
 import type { CachedEntry, EntryHistoryCache } from "./entry-history-cache.ts";
 import { assertSessionWrite, ensureSessionFencing, type SessionLease } from "./session-leases.ts";
 
@@ -543,7 +542,6 @@ export class PostgresStorage implements Storage {
 		let nextId = this.nextId;
 		const entries: CachedEntry[] | undefined = this.history ? [] : undefined;
 		const result = await inTransaction<CommitResult>(this.pool, "write", async (client) => {
-			await lockAgentRoutes(client, batches.map(writes => ({ sessionId: this.sessionId, writes })));
 			await assertSessionWrite(client, this.sessionId, this.lease);
 			const transaction = new SessionQueries(client, this.sessionId);
 			const only = batches[0]?.[0];

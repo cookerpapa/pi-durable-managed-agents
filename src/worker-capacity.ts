@@ -1,5 +1,6 @@
 import type { HarnessInspection } from "@earendil-works/pi-durable";
 import { getHeapStatistics } from "node:v8";
+import { historyWait } from "./branch-waits.ts";
 import { isReplyWait } from "./tool-replies.ts";
 
 export type Wait = { since: number; at?: number; signal: boolean };
@@ -12,7 +13,7 @@ export function durableWait(view: HarnessInspection, at: number | undefined, sin
         if (task.state.kind === "waiting" || task.state.kind === "completing") continue;
         if (task.state.kind !== "sleeping" || task.record.state.status !== "sleeping") return;
         if (task.record.state.signals?.length) {
-            if (!isReplyWait(task.record)) return;
+            if (!isReplyWait(task.record) && !historyWait(task.record)) return;
             signal = true;
         } else if (task.state.until === undefined) return;
         sleeping = true;

@@ -14,9 +14,17 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { Pool } from "pg";
 import { Type } from "typebox";
-import { createSubagentExtension, PostgresStorage, openAgentHarness } from "../../src/index.ts";
+import { type AgentControl, createSubagentExtension, PostgresStorage, openAgentHarness } from "../../src/index.ts";
 
 export { context };
+
+// The standalone native tests have no platform lease. Echo the identities across SDK restarts.
+export const echoAgentOperation: AgentControl = {
+    epoch: "1",
+    async submit(_task, op) {
+        return { text: "ok", isError: false, details: { id: op.id, messageId: op.messageId, child: op.childId ?? null } };
+    },
+};
 export type Target = { kind: "sqlite"; path: string } | { kind: "postgres"; sessionId: string };
 
 export async function openTarget(target: Target, pool?: Pool): Promise<Storage> {
@@ -29,7 +37,7 @@ export async function openHarness(storage: Storage, options: {
     slow?: boolean;
     models?: FauxModelDefinition[];
     replay?: "safe" | "unsafe";
-    subagents?: boolean;
+    subagents?: AgentControl;
     hooks?: readonly HookRegistration[];
     extensions?: readonly Extension[];
     execute?: (operationId: string, text: string) => Promise<string>;
@@ -59,7 +67,7 @@ export async function openHarness(storage: Storage, options: {
             },
         })],
     }));
-    if (options.subagents) registry.install(createSubagentExtension(storage));
+    if (options.subagents) registry.install(createSubagentExtension(storage, options.subagents));
     for (const extension of options.extensions ?? []) registry.install(extension);
     const harness = await openAgentHarness(storage, {
         models,

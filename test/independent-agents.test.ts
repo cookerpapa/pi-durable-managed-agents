@@ -19,6 +19,7 @@ import {
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+    agentControl,
     createPlatformMailDelivery,
     forkSession,
     changeHistory,
@@ -41,6 +42,9 @@ import type { KafkaWriter } from "../src/kafka-writer.ts";
 import { PartitionProjection, type ProjectionRecord } from "../src/postgres-projector.ts";
 import { context as ctx, openHarness } from "./fixtures/harness.ts";
 
+const sqlErrors=async(pool:Pool,id:string)=>(await pool.query<{error:string}>(`
+    SELECT record::json#>>'{model,0,content,0,text}' AS error FROM pi_durable.entries WHERE session_id=$1
+    AND record::json#>>'{model,0,isError}'='true'`,[id])).rows.map(r=>r.error);
 const address = (sessionId: string) => ({ sessionId, conversationId: ROOT_CONVERSATION_ID });
 const config = { model: { provider: "pma-test", modelId: "faux-1" }, instructions: "original instructions" };
 const delegate = (name: string, mode = "branch") =>
@@ -110,8 +114,9 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const projector = new PartitionProjection(pool, topic, 0, 0n);
         let projected = 0;
         const flush = async () => {
-            await projector.apply(log.slice(projected));
-            projected = log.length;
+            const end = log.length;
+            await projector.apply(log.slice(projected,end));
+            projected = end;
         };
         const create = async (id: string, input: string) => {
             await turns.configure(address(id), config);
@@ -125,7 +130,18 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
                 : await PostgresStorage.open(pool, id, lease);
             let harness: Harness;
             const delivery = createPlatformMailDelivery(mail, id, () => harness, lease);
-            const opened = await openHarness(store, { hooks, subagents: true, extensions: [delivery.extension] });
+            const direct = agentControl(pool,lease);
+            const opened = await openHarness(store, {
+                hooks,
+                subagents: {
+                    ...direct,
+                    async submit(...args) {
+                        if(kafka && args[1].cutSeq) await flush();
+                        return direct.submit(...args);
+                    },
+                },
+                extensions: [delivery.extension],
+            });
             harness = opened.harness;
             harness.observeCommits({ advance: delivery.observe, end() {} });
             const start = async () => {
@@ -173,7 +189,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         await a.start();
         const provider = await a.harness.snapshot(ProviderDoc, a.root.id, ctx);
         await a.harness.close(ctx);
-        if (kafka) expect(await listAgents(pool, id)).toEqual([]);
+        if (kafka) expect(await listAgents(pool, id)).toHaveLength(1);
         await flush();
         const [b] = await listAgents(pool, id);
         const child = await open(b.sessionId);
@@ -291,7 +307,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         await expect(forkSession(pool, id, through, b.sessionId, config)).rejects.toThrow("already exists");
         await mail.accept(address(target), user("resume"));
         const fork = await open(target);
-        const visible = JSON.stringify((await fork.root.context(ctx)).messages);
+        const visible = JSON.stringify((await fork.root.context(ctx)).messages.filter(m=>m.role!=="system"));
         expect(visible).toContain("visible answer");
         expect(visible).not.toMatch(/hidden answer|later|second answer/);
         expect((await fork.harness.snapshot(AgentDoc, fork.root.id, ctx))?.instructions)
@@ -304,7 +320,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(await turns.active(target)).toBeUndefined();
     });
 
-    it("delivers in both directions under concurrent claims and bounces a retired address", async () => {
+    it("delivers in both directions under concurrent claims and reports a retired address", async () => {
         const { create, open } = setup(false);
         const id = randomUUID();
         await create(id, "start");
@@ -346,8 +362,9 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const again = await open(id);
         again.faux.setResponses([msg(send(child.sessionId, "undeliverable"), { stopReason: "toolUse" }), msg("ok")]);
         await again.start();
+        expect((await again.root.entries({},30,undefined,ctx)).items.some(e=>e.model?.some(m=>m.role==="toolResult"&&m.isError))).toBe(true);
         await again.harness.close(ctx);
-        expect((await letters(id)).filter((m) => m.source === "system")).toHaveLength(1);
+        expect((await letters(id)).filter((m) => m.source === "system")).toHaveLength(0);
         expect(await letters(child.sessionId)).toHaveLength(2);
     });
 
@@ -453,7 +470,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(rows.map(m => typeof m.body === "string" ? m.body : m.body[1].text)).toEqual(["new task", "updated"]);
     });
 
-    it("delivers parallel mail in result order", async () => {
+    it("confirms parallel mail at admission even when a Tool Result arrives late", async () => {
         const { create, open, flush } = setup(true);
         const id = randomUUID();
         await create(id, "start");
@@ -461,10 +478,21 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const hold = new Promise<void>((done) => {
             release = done;
         });
+        let admitted!: () => void;
+        const firstSent = new Promise<void>((resolve) => {
+            admitted = resolve;
+        });
         const a = await open(id, [
             hook(ToolTask, {
+                async beforeTool(c) {
+                    if (c.id === "fast") await firstSent;
+                    return undefined;
+                },
                 async afterTool(call) {
-                    if (call.id === "slow") await hold;
+                    if (call.id === "slow") {
+                        admitted();
+                        await hold;
+                    }
                     if (call.id === "fast") setTimeout(release, 15);
                     return undefined;
                 },
@@ -488,137 +516,159 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const saved = await letters(b.sessionId);
         expect(saved.map((m) => (typeof m.body === "string" ? m.body : m.body.at(-1).text))).toEqual([
             "assignment helper",
-            "fast",
             "slow",
+            "fast",
         ]);
         expect(saved.every((m) => m.sender_id === id)).toBe(true);
-        expect((await pool.query("SELECT id FROM pma_platform.turns WHERE session_id=$1", [b.sessionId])).rowCount).toBe(1);
-    });
-
-    it.each(["missing", "outside", "conflict"])("wakes the finished sender by system steer on %s", async (mode) => {
-        const { create, open, flush } = setup(true);
-        const id = randomUUID(),
-            other = randomUUID();
-        await create(id, "start");
-        if (mode === "outside") await create(other, "private");
-        const a = await open(id);
-        const action =
-            mode === "conflict"
-                ? delegate("helper")
-                : msg(send(other, "failed request", "followUp"), { stopReason: "toolUse" });
-        a.faux.setResponses([...(mode === "conflict" ? [delegate("helper")] : []), action, msg("sender finished")]);
-        await a.start();
-        await a.harness.close(ctx);
-        expect(await letters(id)).toHaveLength(1);
-        await flush();
-        const notices = (await letters(id)).filter((row) => row.source === "system");
-        expect(notices).toEqual([expect.objectContaining({ mode: "steer", state: "pending", sender_id: "platform" })]);
-        expect(notices[0].body).toContain(mode === "conflict" ? "assignment helper" : "failed request");
-        expect((await letters(other)).filter((row) => row.source !== "user")).toEqual([]);
         expect(
-            (await pool.query("SELECT state FROM pma_platform.turns WHERE session_id=$1 ORDER BY created_at", [id])).rows.map(
-                (row) => row.state,
-            ),
-        ).toEqual(["completed", "queued"]);
-        const again = await open(id);
-        let received = "";
-        again.faux.setResponses([
-            ({ messages }) => {
-                received = JSON.stringify(messages.at(-1));
-                return msg("handled");
-            },
-        ]);
-        await again.start();
-        expect((await again.root.entries({}, 30, undefined, ctx)).items).toContainEqual(expect.objectContaining({
-            kind: "pma.mail", data: { source: "system", senderId: "platform", messageId: notices[0].id },
-        }));
-        await again.harness.close(ctx);
-        await flush();
-        expect(received).toContain("System notice");
-        expect((await letters(id)).filter((row) => row.source === "system")).toHaveLength(1);
+            (await pool.query("SELECT id FROM pma_platform.turns WHERE session_id=$1", [b.sessionId])).rowCount,
+        ).toBe(1);
     });
 
-    it.each(["create", "send", "after"])("applies only the prefix before a writer fence at %s", async (cut) => {
-        const { create, open, log, flush, leases } = setup(true);
+    it.each(["missing", "outside", "conflict"])(
+        "returns a direct tool error without bouncing or waking the sender on %s",
+        async (mode) => {
+            const { create, open, flush } = setup(true);
+            const id = randomUUID(),
+                other = randomUUID();
+            await create(id, "start");
+            if (mode === "outside") await create(other, "private");
+            const a = await open(id);
+            const action =
+                mode === "conflict"
+                    ? delegate("helper", "fresh")
+                    : msg(send(other, "failed request", "followUp"), { stopReason: "toolUse" });
+            let last;
+            a.faux.setResponses([
+                ...(mode === "conflict" ? [delegate("helper", "fresh")] : []),
+                action,
+                ({ messages }) => {
+                    last = messages.at(-1);
+                    return msg("handled");
+                },
+            ]);
+            await a.start();
+            await a.harness.close(ctx);
+            expect(last).toMatchObject({ role: "toolResult", isError: true });
+            expect(JSON.stringify(last)).toContain(
+                mode === "conflict" ? "already in use" : "recipient is unavailable",
+            );
+            expect((await letters(other)).filter((m) => m.source !== "user")).toEqual([]);
+            expect(await letters(id)).toHaveLength(1);
+            expect(await listAgents(pool, id)).toHaveLength(mode === "conflict" ? 1 : 0);
+            await flush();
+            expect(await letters(id)).toHaveLength(1);
+            expect(await turns.active(id)).toBeUndefined();
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+            await expect(
+                mail.accept(address(id), { ...user("spoof"), source: "system" as "user" }),
+            ).rejects.toThrow("source");
+        },
+    );
+
+    it("never sends to a namesake created in the same response, even on a name conflict", async () => {
+        const { create, open, flush } = setup(true);
         const id = randomUUID();
-        await create(id, "delegate");
+        await create(id, "start");
         const a = await open(id);
-        a.faux.setResponses([delegate("child"), msg(send("child", "update"), { stopReason: "toolUse" }), msg("done")]);
+        const pair = () =>
+            msg(
+                [
+                    call("subagent", { name: "review", context: "fresh", task: "original" }),
+                    send("review", "ambiguous"),
+                    send("other", "allowed"),
+                ],
+                { stopReason: "toolUse" },
+            );
+        a.faux.setResponses([delegate("other", "fresh"), pair(), pair(), msg("end")]);
         await a.start();
         await a.harness.close(ctx);
-        const positions = log.flatMap(({ record }, i) =>
-            record.kind === "commit" && record.writes.some((w) => w.type === "entry" && w.value.kind === "pi.tool-result")
-                ? [i]
-                : [],
-        );
-        expect(positions).toHaveLength(2);
-        await leases.expire(a.lease);
-        await pool.query("SELECT pma_platform.expire_turn_leases(128)");
-        log.splice(cut === "create" ? positions[0] : positions[1] + Number(cut === "after"), 0, {
-            offset: 0n,
-            record: { kind: "fence", sessionId: id, epoch: "2" },
-        });
-        for (const [i, x] of log.entries()) log[i] = { ...x, offset: BigInt(i) };
+        const [other, review] = await listAgents(pool, id);
+        expect(await letters(review.sessionId)).toHaveLength(1);
+        expect(await letters(other.sessionId)).toHaveLength(3);
         await flush();
-        const children = await listAgents(pool, id);
-        expect(children).toHaveLength(cut === "create" ? 0 : 1);
-        if (children.length) expect(await letters(children[0].sessionId)).toHaveLength(cut === "send" ? 1 : 2);
-        expect((await letters(id)).filter((m) => m.source === "system")).toHaveLength(0);
+        const errors = await sqlErrors(pool, id);
+        expect(errors.filter((s) => s.includes("same-name"))).toHaveLength(2);
+        expect(errors.filter((s) => s.includes("already in use"))).toHaveLength(1);
     });
 
-    it("rolls back the child, delivery, return and cursor together on database failure", async () => {
-        const { create, open, flush, writer } = setup(true);
+    it("commits the new child and its mail before history and never re-executes a replayed result", async () => {
+        const { create, open, flush, log, leases, writer } = setup(true);
         const id = randomUUID();
-        await create(id, "go");
+        await create(id, "start");
         const a = await open(id);
         a.faux.setResponses([
-            delegate("helper"),
-            msg(send("helper", "first"), { stopReason: "toolUse" }),
-            msg(send("missing", "second"), { stopReason: "toolUse" }),
+            delegate("helper", "fresh"),
+            msg(send("helper", "second"), { stopReason: "toolUse" }),
             msg("done"),
         ]);
         await a.start();
         await a.harness.close(ctx);
-        await pool.query(`CREATE FUNCTION fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN RAISE EXCEPTION 'injected write failure'; END $$;
-            CREATE TRIGGER fail_receipt BEFORE INSERT ON pma_platform.user_or_agent_messages
-            FOR EACH ROW WHEN (NEW.source='system') EXECUTE FUNCTION fail_receipt()`);
-        await expect(flush()).rejects.toThrow();
-        expect(await listAgents(pool, id)).toEqual([]);
-        expect(await letters(id)).toHaveLength(1);
-        expect((await pool.query("SELECT * FROM pi_durable.projection_offsets WHERE topic=$1", [writer.topic])).rowCount).toBe(
-            0,
-        );
-        await pool.query("DROP TRIGGER fail_receipt ON pma_platform.user_or_agent_messages");
-        await flush();
         const [child] = await listAgents(pool, id);
-        expect(await letters(child.sessionId)).toHaveLength(2);
-        expect((await letters(id)).filter((m) => m.source === "system")).toHaveLength(1);
+        const saved = await letters(child.sessionId);
+        expect(saved).toHaveLength(2);
+        expect((await pool.query("SELECT FROM pi_durable.entries WHERE session_id=$1", [id])).rowCount).toBe(0);
+        expect(
+            (await pool.query("SELECT FROM pma_platform.tool_operations WHERE result IS NOT NULL")).rowCount,
+        ).toBe(2);
+        const cut = log.findIndex(
+            ({ record }) =>
+                record.kind === "commit" &&
+                record.writes.some(
+                    (w) =>
+                        w.type === "entry" &&
+                        w.value.kind === "pi.tool-result" &&
+                        w.value.model?.[0]?.role === "toolResult" &&
+                        w.value.model[0].toolName === "send_message",
+                ),
+        );
+        expect(cut).toBeGreaterThan(0);
+        await leases.expire(a.lease);
+        await pool.query("SELECT pma_platform.expire_turn_leases(128)");
+        log.splice(cut, 0, { offset: 0n, record: { kind: "fence", sessionId: id, epoch: "2" } });
+        log.forEach((row, i) => {
+            log[i] = { ...row, offset: BigInt(i) };
+        });
+        await flush();
+        expect(await letters(child.sessionId)).toEqual(saved);
+        const [b] = await leases.claimBatch(1, [], id);
+        const next = await open(id, undefined, b);
+        next.faux.setResponses([msg("continued")]);
+        await next.start();
+        await next.harness.close(ctx);
+        await flush();
+        expect(await letters(child.sessionId)).toEqual(saved);
+        expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+        expect(
+            (
+                await pool.query("SELECT next_offset FROM pi_durable.projection_offsets WHERE topic=$1", [
+                    writer.topic,
+                ])
+            ).rows[0].next_offset,
+        ).toBe(String(log.length));
+        expect(await sqlErrors(pool, id)).toEqual([]);
     });
 
-    it("delivers a system steer during the current run and keeps it out of user pending mail", async () => {
-        const { create, open } = setup(false);
+    it("rolls back membership and the operation together on an initial mailbox failure", async () => {
+        const { create, open, flush } = setup(true);
         const id = randomUUID();
         await create(id, "start");
+        await pool.query(`CREATE FUNCTION fail_assignment() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'injected write failure'; END $$;
+            CREATE TRIGGER fail_assignment BEFORE INSERT ON pma_platform.user_or_agent_messages
+            FOR EACH ROW WHEN (NEW.source='agent') EXECUTE FUNCTION fail_assignment()`);
         const a = await open(id);
-        const seen: string[] = [];
-        a.faux.setResponses([
-            msg(send("missing", "please check"), { stopReason: "toolUse" }),
-            ({ messages }) => {
-                seen.push(JSON.stringify(messages.at(-1)));
-                return msg("noticed");
-            },
-        ]);
+        a.faux.setResponses([delegate("helper", "fresh"), msg("end")]);
         await a.start();
         await a.harness.close(ctx);
-        expect(seen).toEqual([expect.stringContaining("Delivery failed")]);
-        expect((await pool.query("SELECT state FROM pma_platform.turns")).rows).toEqual([{ state: "completed" }]);
-        expect((await letters(id)).map((m) => [m.source, m.state])).toEqual([
-            ["user", "handed_off"],
-            ["system", "handed_off"],
-        ]);
-        expect(await mail.pendingUser(address(id), "u")).toEqual([]);
-        await expect(mail.accept(address(id), { ...user("spoof"), source: "system" as "user" })).rejects.toThrow("source");
+        expect(await listAgents(pool, id)).toHaveLength(0);
+        for (const table of ["agent_links", "tool_operations"])
+            expect((await pool.query("SELECT FROM pma_platform." + table)).rowCount).toBe(0);
+        expect((await pool.query("SELECT FROM pma_platform.sessions")).rowCount).toBe(1);
+        await pool.query("DROP TRIGGER fail_assignment ON pma_platform.user_or_agent_messages");
+        await flush();
+        expect(await listAgents(pool, id)).toHaveLength(0);
+        expect(await sqlErrors(pool, id)).toHaveLength(1);
     });
 
     const version = async (id: string) => (await historyVersion(pool, id))!;
@@ -1068,12 +1118,9 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(await listAgents(pool, later)).toEqual([]);
         await expect(mail.accept(address(young), user("late"))).rejects.toThrow("retired");
         await mail.accept(address(root), user("new request"));
-        await answer(root, [delegate("later", "fresh"), msg("done"), msg("notice")]);
-        expect(
-            (await letters(root)).some(
-                (m) => m.source === "system" && JSON.stringify(m.body).includes("already in use"),
-            ),
-        ).toBe(true);
+        await answer(root, [delegate("later", "fresh"), msg("done")]);
+        expect((await sqlErrors(pool,root)).some(t=>t.includes("already in use"))).toBe(true);
+        expect((await letters(root)).some(m=>m.source==="system")).toBe(false);
         if (await turns.active(root)) await answer(root, [msg("settled")]);
         await change(root, "delete");
         await collect();

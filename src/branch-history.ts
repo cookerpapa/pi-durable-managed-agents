@@ -6,7 +6,6 @@ import {
 } from "@earendil-works/pi-durable";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction, SessionQueries } from "./postgres.ts";
-import { lockMemberships } from "./agent-locks.ts";
 import { agentInstructions } from "./agent-harness.ts";
 import type { TurnConfiguration } from "./turn-record.ts";
 
@@ -97,7 +96,11 @@ export async function forkInTransaction(
         throw new HistoryConflict("Invalid fork point");
     if (!config.model?.provider?.trim() || !config.model.modelId?.trim())
         throw new HistoryConflict("A model choice is required");
-    await lockMemberships(client, [source]);
+    await client.query(`
+        SELECT FROM pma_platform.tenant_members m
+        JOIN pma_platform.sessions s ON (s.tenant_id,s.assigned_user_id)=(m.tenant_id,m.user_id)
+        WHERE s.session_id=$1 FOR SHARE OF m
+    `, [source]);
     const db = new SessionQueries(client, source);
     const parent = await db.get(`SELECT f.session_id FROM pma_platform.session_fencing f
         JOIN pma_platform.sessions USING (session_id)

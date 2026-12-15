@@ -38,6 +38,12 @@ BEGIN
     UPDATE pma_platform.turns SET state='queued',wake_at=NULL
     WHERE session_id=s AND state='sleeping' AND (
         stop_requested OR wake_at<=clock_timestamp()
+        OR (TG_TABLE_NAME='turns' AND EXISTS (
+            SELECT FROM pi_durable.tasks t JOIN pi_durable.sessions h USING(session_id)
+            WHERE t.session_id=s AND t.status='sleeping' AND t.kind='"pi.tool"'
+              AND t.record::json #>> '{state,signals,0,signal}'='pma.history'
+              AND h.next_seq > (t.record::json #>> '{memos,pma.operation,cutSeq}')::bigint
+        ))
         OR EXISTS (
             SELECT FROM pma_platform.tool_operations p
             JOIN pi_durable.tasks t ON t.session_id=p.session_id AND t.id=p.task_id
