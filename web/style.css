@@ -1246,6 +1246,14 @@ form textarea.instructions:focus {
 .browse:hover {
     background: var(--paper);
 }
+@media (max-width: 780px) {
+    header .browse span {
+        display: none;
+    }
+    header .browse {
+        padding: 6px;
+    }
+}
 dialog:has(.files) {
     width: min(610px, 94vw);
     padding: 22px;

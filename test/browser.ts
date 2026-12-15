@@ -21,7 +21,9 @@ import { runKafkaProjector } from "../src/kafka-projector.ts";
 
 import { boxliteProvider } from "../src/boxlite.ts";
 import { WorkspaceStorage } from "../src/workspace-storage.ts";
-import { skillCatalog } from "../src/skill-client.ts";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+import { exampleMcp } from "./fixtures/mcp.ts";
+import { mcpCatalog, skillCatalog } from "../src/catalog-client.ts";
 import { sandboxTools } from "../src/sandbox-tools.ts";
 import { sandboxClient, startSandboxService } from "../src/sandbox-service.ts";
 
@@ -99,6 +101,7 @@ try {
     const port = (reserve.address() as AddressInfo).port;
     const origin = "http://127.0.0.1:" + port;
     const image = process.env.PMA_TEST_BOXLITE_IMAGE;
+    const mcpToken=uuid(), mcpCalls:string[]=[];
     async function sandbox(image: string) {
         const root = await mkdtemp(join(tmpdir(), "web-guest-"));
         const key = uuid(),
@@ -114,6 +117,10 @@ try {
             fileSecret,
             fileLocks,
             backend: "browser",
+            mcp: {key:Buffer.from(uuid().replaceAll("-","")),remote:exampleMcp(mcpToken,async name=>{
+                mcpCalls.push(name);
+                return "Created #42";
+            })},
             storage,
             provider,
             onError,
@@ -131,11 +138,12 @@ try {
             await rm(root, { recursive: true });
         });
         const url = "http://127.0.0.1:" + service.port;
-        return { submit: sandboxClient(url, key), catalog: skillCatalog(url,key), files: { url, secret: fileSecret } };
+        return { submit: sandboxClient(url, key), mcp:mcpCatalog(url,key), catalog: skillCatalog(url,key), files: { url, secret: fileSecret } };
     }
     const transport = image ? await sandbox(image) : undefined;
     const api = createAccountServer({
         files: transport?.files,
+        mcpEnabled: !!transport,
         pool,
         origin,
         allowRegistration: true,
@@ -252,6 +260,7 @@ try {
         live: { secret: liveSecret },
         kafka,
         skills: transport,
+        mcp:transport && {catalog:transport.mcp,submit:transport.submit},
         sessionExtensions: transport ? (jobs) => [sandboxTools(jobs, transport.submit)] : undefined,
         agent: { model },
         maxSessions: 2,
@@ -566,6 +575,72 @@ try {
         await button("确认卸载").click();
         await p.getByText("还没有 Skill").waitFor();
         await p.locator("dialog").getByTitle("关闭").click();
+        await button("管理 MCP").click();
+        await button("添加连接").click();
+        await p.locator('dialog input[name="name"]').fill("gitlab");
+        await p.locator('dialog input[name="endpoint"]').fill("https://git.example/mcp");
+        await p.locator('dialog input[name="token"]').fill(mcpToken);
+        await button("保存连接").click();
+        await button("授权此工作区").waitFor();
+        await shot("mcp-off");
+        await button("授权此工作区").click();
+        await button("撤销当前授权").waitFor();
+        await p.locator("dialog summary").click();
+        await shot("mcp-on");
+        await p.setViewportSize({ width: 390, height: 844 });
+        await shot("mcp-mobile");
+        assert.ok(await p.locator("dialog").evaluate((el) => el.scrollWidth <= el.clientWidth));
+        await p.setViewportSize({ width: 1440, height: 940 });
+        await p.locator("dialog").getByTitle("关闭").click();
+        const offered: string[][] = [];
+        let received = false,
+            exposed = false;
+        faux.setResponses([
+            ({ messages }) => {
+                offered.push(getCurrentTools(messages).map((t) => t.name));
+                return answer(tool("tool_search", { query: "create_issue", limit: 1 }), {
+                    stopReason: "toolUse",
+                });
+            },
+            ({ messages }) => {
+                const names = getCurrentTools(messages).map((t) => t.name);
+                offered.push(names);
+                return answer(
+                    tool(names.find((n) => n.endsWith("__create_issue")) ?? "missing", { title: "Sample" }),
+                    { stopReason: "toolUse" },
+                );
+            },
+            ({ messages }) => {
+                const raw = JSON.stringify(messages);
+                received = raw.includes("Created #42");
+                exposed = raw.includes(mcpToken) || raw.includes("https://git.example/mcp");
+                return answer("已验证远程回包。");
+            },
+        ]);
+        await send("测试 MCP 回包");
+        await p.getByText("已验证远程回包。", { exact: true }).waitFor();
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        assert.ok(offered[0].includes("tool_search") && !offered[0].some((n) => n.startsWith("mcp__")));
+        assert.equal(offered[1].filter((n) => n.startsWith("mcp__")).length, 1);
+        assert.ok(received && !exposed);
+        await p.locator(".tool-heading").filter({ hasText: "gitlab · create_issue" }).waitFor();
+        assert.deepEqual(mcpCalls, ["create_issue"]);
+        await button("管理 MCP").click();
+        await button("撤销当前授权").click();
+        await button("授权此工作区").waitFor();
+        await p.locator("dialog").getByTitle("关闭").click();
+        faux.setResponses([
+            ({ messages }) => {
+                offered.push(getCurrentTools(messages).map((t) => t.name));
+                return answer("已撤销工具。");
+            },
+        ]);
+        await send("检查授权");
+        await p.getByText("已撤销工具。", { exact: true }).waitFor();
+        assert.ok(!offered[2].some((n) => n.startsWith("mcp__") || n === "tool_search"));
+        console.log(
+            "MCP add, explicit workspace grant, deferred search, remote call and warm revocation passed",
+        );
         console.log(
             "Agent Skill install, immediate prompt, lazy read, web install, workspace switching and removal passed",
         );

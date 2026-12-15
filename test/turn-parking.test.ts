@@ -29,6 +29,11 @@ import { PartitionProjection, type ProjectionRecord } from "../src/postgres-proj
 import { decodeSessionRecord, encodeSessionRecord, type SessionRecord } from "../src/session-log.ts";
 import { chooseWaits } from "../src/worker-capacity.ts";
 import { startFencePublisher } from "../src/fence-publisher.ts";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+import { context, openHarness } from "./fixtures/harness.ts";
+import { PostgresStorage } from "../src/storage.ts";
+import { installMcp } from "../src/mcp-tools.ts";
+import { SessionJobs, deliverReplies } from "../src/tool-replies.ts";
 import { commandHash } from "../src/tool-executor.ts";
 
 const url = process.env.PMA_TEST_DATABASE_URL;
@@ -124,6 +129,78 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const request: ToolRequest = { address, command, epoch: claim.epoch, leaseId: claim.leaseId };
         return { a, workspace, claim, leases, request, address };
     }
+
+    it("keeps both accepted results on reopen after an MCP grant disappears without offering the tool again", async () => {
+        const a = target();
+        await turns.configure(a, { model: { provider: "pma-test", modelId: "faux-1" } });
+        const letter = await mail.accept(a, user("test"));
+        const leases = new SessionLeases(pool, 30000);
+        const lease = (await leases.claimNext())!;
+        const name = "mcp__test_00000000000000000000__create";
+        const addresses: ReplyAddress[] = [];
+        const executor = new ToolExecutor(pool, async (job) => {
+            addresses.push(job.address);
+        });
+        const jobs = new SessionJobs(pool, lease, () => {
+            throw Error("refused");
+        });
+        const open = async (recover: boolean) => {
+            const db = await PostgresStorage.open(pool, a.sessionId, lease);
+            const owner = await openHarness(db, { extensions: [jobs.extension()] });
+            await installMcp(owner.registry, owner.harness, context, recover, jobs, lease, {
+                catalog: async () =>
+                    recover
+                        ? []
+                        : [
+                              {
+                                  name,
+                                  description: "Create a ticket",
+                                  parameters: { type: "object", properties: {} },
+                              },
+                          ],
+                submit: (request) => executor.submit(request),
+            });
+            return owner;
+        };
+        const first = await open(false);
+        try {
+            await mail.reserveSession(a.sessionId, lease, false);
+            first.faux.setResponses([
+                msg(call("tool_search", { query: "ticket" }), { stopReason: "toolUse" }),
+                msg([call(name, {}), call(name, {})], { stopReason: "toolUse" }),
+            ]);
+            await first.root.submit(
+                { type: "input", content: "test", requestId: "platform-mail:" + letter.id },
+                context,
+            );
+            await expect.poll(() => addresses.length === 2 && !first.harness.wake().active).toBe(true);
+        } finally {
+            await first.harness.close(context);
+        }
+        const next = await open(true);
+        try {
+            let last = "",
+                names: string[] = [];
+            next.faux.setResponses([
+                ({ messages }) => {
+                    names = getCurrentTools(messages).map((t) => t.name);
+                    last = JSON.stringify(messages);
+                    return msg("done");
+                },
+            ]);
+            for (const [i, address] of addresses.entries())
+                expect(await replies.accept(address, "saved-result-" + i)).toBe("saved");
+            await deliverReplies(pool, a.sessionId, next.harness, context, () => false);
+            next.harness.resume();
+            await expect.poll(() => last).toContain("saved-result-1");
+            expect(last).toContain("saved-result-0");
+            expect(names).not.toContain(name);
+            await next.harness.waitForIdle(context);
+            expect(addresses).toHaveLength(2);
+        } finally {
+            await next.harness.close(context);
+        }
+    });
 
     it("admits once across replicas before projection, retains the Turn workspace and only signals real results", async () => {
         const { a, workspace, request, address } = await claimJob();

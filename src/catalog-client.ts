@@ -1,18 +1,26 @@
 import { ControlError } from "./tenant-control.ts";
+import type { McpTool } from "./mcp-remote.ts";
 import type { SkillItem } from "./skill-source.ts";
 import type { SessionLease } from "./session-leases.ts";
 
-export function skillCatalog(url: string, secret: string) {
-    return async ({ sessionId, leaseId, epoch }: SessionLease): Promise<SkillItem[]> => {
-        const result = (await skillEndpoint(url, secret, { lease: { sessionId, leaseId, epoch } })) as {
-            items: SkillItem[];
+function catalog<T>(kind: "skills" | "mcp") {
+    return (url: string, secret: string) =>
+        async ({ sessionId, leaseId, epoch }: SessionLease) => {
+            const result = await catalogEndpoint(url, secret, kind, { lease: { sessionId, leaseId, epoch } });
+            return (result as { items: T[] }).items;
         };
-        return result.items;
-    };
 }
+export const skillCatalog = catalog<SkillItem>("skills");
+export const mcpCatalog = catalog<McpTool>("mcp");
 
-export async function skillEndpoint(url: string, secret: string, request: object, web = false) {
-    const endpoint = new URL(web ? "/files/skills" : "/skills", url);
+export async function catalogEndpoint(
+    url: string,
+    secret: string,
+    kind: "skills" | "mcp",
+    request: object,
+    web = false,
+) {
+    const endpoint = new URL((web ? "/files/" : "/") + kind, url);
     if (
         secret.length < 32 ||
         endpoint.username ||
@@ -22,7 +30,7 @@ export async function skillEndpoint(url: string, secret: string, request: object
             (endpoint.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(endpoint.hostname))
         )
     )
-        throw Error("Invalid Skill endpoint");
+        throw Error("Invalid catalog endpoint");
     const res = await fetch(endpoint, {
         method: "POST",
         redirect: "error",

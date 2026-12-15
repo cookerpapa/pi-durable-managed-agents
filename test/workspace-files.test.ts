@@ -12,7 +12,7 @@ import { provisionUser } from "../src/authentication.ts";
 import { SessionLeases } from "../src/session-leases.ts";
 import { PlatformTurns } from "../src/platform-turns.ts";
 import { commandHash } from "../src/tool-executor.ts";
-import { skillCatalog } from "../src/skill-client.ts";
+import { mcpCatalog, skillCatalog } from "../src/catalog-client.ts";
 import { sandboxClient } from "../src/sandbox-service.ts";
 import type { TaskId } from "@earendil-works/pi-durable";
 import { migratePostgres } from "../src/postgres.ts";
@@ -28,6 +28,9 @@ describe.skipIf(!base)("workspace file service", () => {
     const origin = "https://files.example",
         secret = uuid(),
         fileSecret = uuid();
+    const mcpToken = uuid();
+    const mcpCalls: string[] = [];
+    let beforeCall = async () => {};
     let cookie: string, other: string, tenant: string;
     const action = async (path: string, body?: object, login = cookie) =>
         fetch(url + path, {
@@ -68,6 +71,28 @@ describe.skipIf(!base)("workspace file service", () => {
         sandbox = await startSandboxService({
             pool,
             backend: "files",
+            mcp: {
+                key: randomBytes(32),
+                remote: {
+                    async list({ token }) {
+                        if (token !== mcpToken) throw Error("Unauthorized");
+                        return [
+                            {
+                                name: "create_issue",
+                                description: "Create issue",
+                                parameters: { type: "object", properties: {} },
+                            },
+                        ];
+                    },
+                    async call({ token }, name, _args, _deadline, allowed) {
+                        if (token !== mcpToken) throw Error("Invalid credential");
+                        await beforeCall();
+                        if (!(await allowed())) return { isError: true, text: "Revoked" };
+                        mcpCalls.push(name);
+                        return { text: "Created #42", isError: false };
+                    },
+                },
+            },
             storage,
             fileLocks,
             secret,
@@ -88,7 +113,7 @@ describe.skipIf(!base)("workspace file service", () => {
             secret: uuid(),
             defaults: { agent: { model: { provider: "local", modelId: "test" } } },
         };
-        api = createAccountServer({ ...settings, files: { url: privateUrl, secret: fileSecret } });
+        api = createAccountServer({ ...settings, mcpEnabled:true, files: { url: privateUrl, secret: fileSecret } });
         api.server.listen(0, "127.0.0.1");
         await once(api.server, "listening");
         url = "http://127.0.0.1:" + (api.server.address() as AddressInfo).port + "/v1/";
@@ -350,6 +375,109 @@ describe.skipIf(!base)("workspace file service", () => {
             "stopped",
         );
         await expect(catalog(lease)).rejects.toThrow();
+    });
+
+    it("shares only explicitly granted MCP connections and fences stale tool names", async () => {
+        const a = await dir(),
+            b = await dir();
+        const mcp = (w: string, body?: object, login = cookie) => action(endpoint(w) + "/mcp", body, login);
+        const add = { action: "add", name: "gitlab", endpoint: "https://git.example/mcp", token: mcpToken };
+        const response = await mcp(a, add);
+        expect(response.status).toBe(200);
+        const data = await response.json();
+        expect(JSON.stringify(data)).not.toContain(mcpToken);
+        const [conn] = data.connections;
+        expect(conn).toMatchObject({ enabled: false, authenticated: true, tools: ["create_issue"] });
+        const {
+            rows: [row],
+        } = await pool.query("SELECT credential FROM pma_platform.mcp_connections WHERE id=$1", [conn.id]);
+        expect(row.credential.includes(mcpToken)).toBe(false);
+        const op = (action: string) => ({ action, id: conn.id });
+        expect((await mcp(a, op("grant"), other)).status).toBe(404);
+        const otherTenant = (await (await action("me", undefined, other)).json()).spaces[0].tenantId;
+        const otherPath = "tenants/" + otherTenant + "/workspaces";
+        const [foreign] = await (await action(otherPath, undefined, other)).json();
+        expect(
+            (await action(otherPath + "/" + foreign.workspaceId + "/mcp", op("grant"), other)).status,
+        ).toBe(404);
+        const start = async (workspaceId: string) => {
+            const sessionId = uuid();
+            expect(
+                (
+                    await action("tenants/" + tenant + "/sessions", {
+                        sessionId,
+                        requestKey: uuid(),
+                        workspaceId,
+                        content: "test",
+                        mode: "steer",
+                    })
+                ).status,
+            ).toBe(200);
+            const [lease] = await new SessionLeases(pool, 30000).claimBatch(1, [], sessionId);
+            return lease;
+        };
+        const first = await start(a),
+            second = await start(a),
+            sibling = await start(b);
+        const catalog = mcpCatalog(privateUrl, secret);
+        expect(await catalog(first)).toEqual([]);
+        expect((await mcp(a, op("grant"))).ok).toBe(true);
+        const tools = await catalog(first);
+        expect(tools).toHaveLength(1);
+        expect(JSON.stringify(tools)).not.toContain(mcpToken);
+        expect(JSON.stringify(tools)).not.toContain(add.endpoint);
+        expect(await catalog(second)).toEqual(tools);
+        expect(await catalog(sibling)).toEqual([]);
+        await expect(catalog({ ...first, leaseId: uuid() })).rejects.toThrow();
+        await expect(mcpCatalog(privateUrl, fileSecret)(first)).rejects.toThrow();
+        const send = sandboxClient(privateUrl, secret);
+        async function invoke(taskId: number, name: string, lease = first) {
+            const { sessionId, leaseId, epoch } = lease;
+            const command = { name, arguments: {} };
+            const address = {
+                sessionId,
+                epoch,
+                taskId: taskId as TaskId,
+                id: uuid(),
+                deadline: Date.now() + 50000,
+                commandHash: commandHash(command),
+            };
+            const req = { address, command, epoch, leaseId };
+            expect(await send(req)).toBe("accepted");
+            expect(await send(req)).toBe("duplicate");
+            const result = async () =>
+                (
+                    await pool.query(
+                        "SELECT result FROM pma_platform.tool_operations WHERE session_id=$1 AND task_id=$2",
+                        [sessionId, taskId],
+                    )
+                ).rows[0]?.result;
+            await expect.poll(result).toBeTruthy();
+            return JSON.parse(await result());
+        }
+        expect(await invoke(13, tools[0].name)).toEqual({ isError: false, text: "Created #42" });
+        expect((await invoke(14, tools[0].name, sibling)).isError).toBe(true);
+        beforeCall = async () => {
+            await mcp(a, op("revoke"));
+        };
+        expect((await invoke(15, tools[0].name)).text).toBe("Revoked");
+        beforeCall = async () => {};
+        expect(await catalog(first)).toEqual([]);
+        await mcp(a, op("grant"));
+        expect((await catalog(first))[0].name).not.toBe(tools[0].name);
+        expect((await invoke(16, tools[0].name)).isError).toBe(true);
+        expect(mcpCalls).toEqual(["create_issue"]);
+        await mcp(b, op("grant"));
+        expect((await catalog(sibling))[0].name).not.toBe((await catalog(first))[0].name);
+        expect((await mcp(a, op("refresh"))).ok).toBe(true);
+        expect((await mcp(b, op("delete"))).ok).toBe(true);
+        expect(await catalog(first)).toEqual([]);
+        expect(await catalog(sibling)).toEqual([]);
+        expect(
+            (await pool.query("SELECT FROM pma_platform.mcp_grants WHERE connection_id=$1", [conn.id]))
+                .rowCount,
+        ).toBe(0);
+        expect(await readdir(root)).not.toContain(a);
     });
 
     it("rechecks the login when the last bytes arrive", async () => {

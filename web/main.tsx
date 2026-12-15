@@ -401,6 +401,7 @@ function Client({
                         tree={tree}
                         family={family}
                         filesEnabled={user.workspaceFiles}
+                        mcpEnabled={user.mcpEnabled}
                         models={user.models}
                         drafts={drafts.current}
                         reload={reload}

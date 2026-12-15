@@ -81,6 +81,8 @@ function Tool({ call, running, nav }: { call: ToolPart; running: boolean; nav: N
     const [show, setShow] = useState(false);
     const { result, name } = call;
     const args = call.arguments as Record<string, unknown> | null;
+    const label = name === "tool_search" ? "搜索工具" :
+        name.replace(/^mcp__([a-z][a-z0-9_]{0,19})_[a-f0-9]{20}__(\w+)$/, "$1 · $2");
     const created = name === "subagent";
     const mail = name === "send_message";
     const destination = agentLink(nav, result?.agentSessionId, created);
@@ -95,7 +97,7 @@ function Tool({ call, running, nav }: { call: ToolPart; running: boolean; nav: N
                   ? "发送消息"
                   : name === "list_agents"
                     ? "查看 Agent 列表"
-                    : name;
+                    : label;
     const hint =
         destination?.address ?? args?.command ?? args?.path ?? args?.name ?? args?.target ?? args?.task;
     const Icon = created

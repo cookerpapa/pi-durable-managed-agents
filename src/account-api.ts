@@ -7,7 +7,7 @@ import { SessionEvents } from "./session-events.ts";
 import type { LiveAccess } from "./live-session.ts";
 import { fileClient, type FileService } from "./file-transfer.ts";
 import { ScheduleError } from "./schedule-time.ts";
-import { skillEndpoint } from "./skill-client.ts";
+import { catalogEndpoint } from "./catalog-client.ts";
 import { serveWeb } from "./web.ts";
 import { transcriptPage } from "./transcript.ts";
 
@@ -32,7 +32,7 @@ async function parseBody(req: IncomingMessage) {
 }
 
 export function createAccountServer(
-    options: AccountOptions & { defaults: SessionDefaults; live?: LiveAccess; files?: FileService },
+    options: AccountOptions & { defaults: SessionDefaults; live?: LiveAccess; files?: FileService; mcpEnabled?: boolean },
 ) {
     const auth = accountAuthentication(options);
     const files = options.files && fileClient(options.files);
@@ -67,15 +67,16 @@ export function createAccountServer(
                 spaces: await control.spaces(identity.userId),
                 models: choices(options.defaults),
                 workspaceFiles: !!files,
+                mcpEnabled: !!files && !!options.mcpEnabled,
             });
         if (path[1] !== "tenants" || path.length < 4) throw new ControlError(404);
         const actor = { tenantId: uuid(path[2]), userId: identity.userId };
-        if (path.length === 6 && path[3] === "workspaces" && path[5] === "skills") {
-            if (!options.files) throw new ControlError(404);
+        if (path.length === 6 && path[3] === "workspaces" && (path[5] === "skills" || path[5] === "mcp")) {
+            if (!options.files || (path[5] === "mcp" && !options.mcpEnabled)) throw new ControlError(404);
             const viewer = { ...actor, loginId: identity.loginId, workspaceId: uuid(path[4]) };
             const command = method === "GET" ? { action: "list" } : await parseBody(req);
             return Response.json(
-                await skillEndpoint(options.files.url, options.files.secret, { viewer, command }, true),
+                await catalogEndpoint(options.files.url, options.files.secret, path[5], { viewer, command }, true),
             );
         }
         if (path.length === 6 && path[3] === "workspaces" && (path[5] === "files" || path[5] === "download")) {

@@ -4,6 +4,7 @@ import {
     ArrowUpLeft,
     ArrowUp,
     BookOpen,
+    Plug,
     CalendarClock,
     ChevronDown,
     CornerRightUp,
@@ -25,6 +26,7 @@ import { api, explain, Refusal, useFeed } from "./feed.ts";
 import { WorkspaceFiles } from "./WorkspaceFiles.tsx";
 import { Logo, Thread } from "./Thread.tsx";
 
+const Connections = lazy(() => import("./Connections.tsx"));
 const Skills = lazy(() => import("./Skills.tsx"));
 const Schedules = lazy(() => import("./Schedules.tsx"));
 
@@ -42,6 +44,7 @@ type Props = {
     session?: Session;
     title: string;
     filesEnabled: boolean;
+    mcpEnabled: boolean;
     sessions: Session[];
     tree: SessionTree;
     family: (members: Session[]) => void;
@@ -501,6 +504,7 @@ export function Chat({
     models,
     workspaces,
     filesEnabled,
+    mcpEnabled,
     sessions,
     tree,
     family,
@@ -520,6 +524,7 @@ export function Chat({
     const [busy, wait] = useState(false);
     const [workspace, choose] = useState(false);
     const [showPlans, plans] = useState(false);
+    const [connections, manageConnections] = useState<string>();
     const [skills, manageSkills] = useState<string>();
     const [files, browse] = useState<string>();
     const [instructions, customize] = useState<string>();
@@ -728,13 +733,18 @@ export function Chat({
                     <ChevronDown />
                 </button>
                 <span className="fill" />
+                {mcpEnabled && name && (
+                    <button className="browse" aria-label="管理 MCP" title="管理 MCP" onClick={()=>manageConnections(workspaceId)}>
+                        <Plug/><span>MCP</span>
+                    </button>
+                )}
                 {filesEnabled && name && (
-                    <button className="browse skills-open" aria-label="管理 Skill" title="管理 Skill" onClick={()=>manageSkills(workspaceId)}>
+                    <button className="browse" aria-label="管理 Skill" title="管理 Skill" onClick={()=>manageSkills(workspaceId)}>
                         <BookOpen/><span>Skill</span>
                     </button>
                 )}
                 {path && (
-                    <button className="browse plans-open" title="定时任务" aria-label="定时任务" onClick={()=>plans(true)}>
+                    <button className="browse" title="定时任务" aria-label="定时任务" onClick={()=>plans(true)}>
                         <CalendarClock /><span>定时任务</span>
                     </button>
                 )}
@@ -869,6 +879,13 @@ export function Chat({
                     </div>
                 </div>
             </div>
+            {connections && connections === workspaceId && name && (
+                <Dialog title="管理 MCP" close={()=>manageConnections(undefined)}>
+                    <Suspense fallback={<p className="muted">正在读取连接…</p>}>
+                        <Connections key={workspaceId} path={base+"workspaces/"+workspaceId+"/mcp"} workspace={name}/>
+                    </Suspense>
+                </Dialog>
+            )}
             {skills && skills === workspaceId && name && (
                 <Dialog title="管理 Skill" close={()=>manageSkills(undefined)}>
                     <Suspense fallback={<p className="muted">正在读取目录…</p>}>

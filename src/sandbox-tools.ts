@@ -63,6 +63,10 @@ const envelope = Type.Object(
 export function isToolRequest(value: unknown): value is ToolRequest {
     if (!Value.Check(envelope, value)) return false;
     const { command, address } = value;
+    if (command.name.startsWith("mcp__"))
+        return /^mcp__[a-z][a-z0-9_]{0,19}_[0-9a-f]{20}__\w+$/.test(command.name) &&
+            command.name.length <= 64 && address.deadline <= Date.now() + 80000 &&
+            Buffer.byteLength(JSON.stringify(command)) <= 80000;
     if (command.name === "skill") {
         try {
             const { action } = skillRequest(command.arguments);

@@ -96,14 +96,6 @@ dialog:has(.plans) {
     color: #88591d;
     background: #fffaf1;
 }
-@media (max-width: 780px) {
-    .plans-open span {
-        display: none;
-    }
-    .plans-open {
-        padding: 6px;
-    }
-}
 @media (max-width: 460px) {
     .plan-grid {
         grid-template-columns: 1fr;

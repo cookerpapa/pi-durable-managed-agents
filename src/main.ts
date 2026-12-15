@@ -77,6 +77,7 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         const secret = await liveSecret();
         const files = await fileSecret();
         const api=createAccountServer({
+            mcpEnabled: process.env.PMA_MCP_ENABLED==="true",
             files: files ? { url: required("PMA_FILES_URL"), secret: files } : undefined,
             ...await login(),allowRegistration:process.env.PMA_ALLOW_REGISTRATION==="true",
             live: secret ? {secret, schedulerUrl:required("PMA_SCHEDULER_URL")} : undefined,
@@ -151,7 +152,12 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
             process.env.PMA_FILES_LOCK_DIR ||
             join(required(runtime === "cube" ? "PMA_CUBE_RECEIPTS" : "PMA_BOXLITE_HOME"), ".pma-file-locks");
         await mkdir(fileLocks, { mode: 0o700, recursive: true });
+        const { mcpRemote, publicMcpFetch } = await import("./mcp-remote.ts");
         const service = await startSandboxService({
+            mcp: process.env.PMA_MCP_KEY_FILE ? {
+                key: await readFile(required("PMA_MCP_KEY_FILE")),
+                remote: mcpRemote(publicMcpFetch(denyCidrs)),
+            } : undefined,
             fileSecret: files,
             fileLocks,
             pool,
@@ -288,7 +294,7 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         endpoint && token && sandbox
             ? {
                   submit: sandbox,
-                  catalog: (await import("./skill-client.ts")).skillCatalog(endpoint, token),
+                  catalog: (await import("./catalog-client.ts")).skillCatalog(endpoint, token),
               }
             : undefined;
     const { sandboxTools }=await import("./sandbox-tools.ts");
@@ -296,6 +302,8 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     const worker = startSessionWorker({
         live: secret ? {secret,host:process.env.PMA_LIVE_HOST,port:positiveInteger("PMA_LIVE_PORT",8322)} : undefined,
         skills,
+        mcp: process.env.PMA_MCP_ENABLED==="true" && endpoint && token && sandbox
+            ? { submit: sandbox, catalog: (await import("./catalog-client.ts")).mcpCatalog(endpoint, token) } : undefined,
         sessionExtensions:sandbox ? jobs=>[sandboxTools(jobs,sandbox)] : undefined,
         pool,
         models,

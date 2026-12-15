@@ -229,6 +229,15 @@ export class SessionJobs {
         });
     }
 
+    async receiveOnly(api: ToolExecutionApi, context: Context): Promise<ToolExecutionResult | ToolPark> {
+        const op = await api.memo<Operation>(memo, context);
+        if (!op || op.deadline === null) throw Error("Missing pending tool operation");
+        const { text, remaining } = await this.result(api.taskId, op);
+        if (text !== undefined || remaining <= 0)
+            return toolResult(text, "Timed out waiting for the result. Outcome unknown.");
+        return { kind: "sleep", signals: [ready.key(op.id)], until: api.now() + remaining };
+    }
+
     async wait(
         api: ToolExecutionApi,
         context: Context,

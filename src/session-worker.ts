@@ -22,6 +22,7 @@ import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
 import { BranchWaits } from "./branch-waits.ts";
+import { installMcp, type McpAccess } from "./mcp-tools.ts";
 import { skillExtension, type SkillAccess } from "./skill-tool.ts";
 import { agentControl } from "./agent-control.ts";
 import { createSubagentExtension } from "./subagent.ts";
@@ -43,6 +44,7 @@ type WorkerOptions = {
     agent: AgentChange;
     extensions?: readonly Extension[];
     skills?: SkillAccess;
+    mcp?: McpAccess;
     sessionExtensions?: (jobs: SessionJobs) => readonly Extension[];
     underMemoryPressure?: () => boolean;
     memoryCheckMs?: number;
@@ -373,6 +375,8 @@ export function startSessionWorker(options: WorkerOptions) {
             const current = harness;
             const tasks = (await current.inspect(context)).tasks;
             const busy = tasks.length > 0;
+            if (lease.managed && options.mcp)
+                await installMcp(registry,current,context,busy,jobs,lease,options.mcp);
             const waits = branches.attach(lease.sessionId, current, context,
                 () => !owner.stop && !owner.closing && !abort.signal.aborted, deliveryFailed);
             owner.clearBranches = waits.close;

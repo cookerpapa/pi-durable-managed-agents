@@ -1,0 +1,29 @@
+.connections .granted {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #186347;
+    background: #eaf7f0;
+    border-radius: 12px;
+}
+.connections .granted svg {
+    height: 13px;
+    width: 13px;
+}
+.connections .mcp-grant {
+    margin: 12px 0;
+    color: var(--dim);
+}
+.connections details {
+    border-top: 1px solid var(--edge);
+    padding-top: 10px;
+}
+.connections summary {
+    cursor: pointer;
+}
+.connections .skill-confirm {
+    margin-top: 12px;
+}

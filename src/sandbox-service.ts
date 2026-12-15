@@ -5,6 +5,7 @@ import { type ManagerOptions, ResourceManager } from "./resource-manager.ts";
 import { ToolExecutor, type ToolRequest, type Admission } from "./tool-executor.ts";
 import { ToolReplies } from "./tool-replies.ts";
 import { runGuest, sessionLabel, type Instance, type Result } from "./sandbox-provider.ts";
+import { mcpService, type McpSettings } from "./mcp-service.ts";
 import { serveSkills } from "./skill-service.ts";
 import { serveFiles } from "./workspace-files.ts";
 import { ControlError } from "./tenant-control.ts";
@@ -46,6 +47,7 @@ export function sandboxClient(url: string, secret: string, forwarded = false) {
 type Options = ManagerOptions & {
     secret: string;
     fileSecret?: string;
+    mcp?: McpSettings;
     host?: string;
     port?: number;
     peers?: Record<string, string>;
@@ -129,9 +131,19 @@ export async function startSandboxService(options: Options) {
         { backend, storage: storage.poolId },
     );
 
-    const installer = new ToolExecutor(pool, async ({ address, command }) => {
+    const mcp = options.mcp && mcpService(pool,options.mcp);
+    const hosted = new ToolExecutor(pool, async ({ address, command }) => {
         const job = async () => {
             let result: Result;
+            if (command.name.startsWith("mcp__")) {
+                try {
+                    result = mcp ? await mcp.call(address,command) : failed("MCP unavailable. No request sent.");
+                } catch {
+                    result = failed("MCP call could not be confirmed. Outcome unknown. Do not retry automatically.");
+                }
+                await replies.accept(address, result);
+                return;
+            }
             try {
                 const installed = await serveSkills(manager, { job: address }, command.arguments);
                 result = { text: JSON.stringify(installed), isError: false };
@@ -151,13 +163,13 @@ export async function startSandboxService(options: Options) {
             }
             await replies.accept(address, result);
         };
-        const promise = job().catch(() => options.onError?.("Failed to save Skill reply"));
+        const promise = job().catch(() => options.onError?.("Failed to save hosted tool reply"));
         pending.add(promise);
         void promise.finally(() => pending.delete(promise));
     });
 
     async function submit(request: ToolRequest, forwarded: boolean): Promise<Admission> {
-        if (request.command.name === "skill") return installer.submit(request);
+        if (request.command.name === "skill" || request.command.name.startsWith("mcp__")) return hosted.submit(request);
         const until = Math.min(Date.now() + 10000, request.address.deadline!);
         for (;;) {
             try {
@@ -189,7 +201,8 @@ export async function startSandboxService(options: Options) {
         const auth = Buffer.from(req.headers.authorization ?? "");
         const files = req.url?.startsWith("/files?");
         const browserSkills = req.url === "/files/skills";
-        const token = files || browserSkills ? fileKey : expected;
+        const browserMcp = req.url === "/files/mcp";
+        const token = files || browserSkills || browserMcp ? fileKey : expected;
         if (!token || auth.length !== token.length || !timingSafeEqual(auth, token)) {
             res.writeHead(401).end();
             return;
@@ -206,7 +219,7 @@ export async function startSandboxService(options: Options) {
             return;
         }
         const catalog = req.url === "/skills";
-        if (stopped || (!browserSkills && !catalog && req.url !== "/tools") || req.method !== "POST") {
+        if (stopped || (!browserSkills && !catalog && !browserMcp && req.url !== "/mcp" && req.url !== "/tools") || req.method !== "POST") {
             res.writeHead(404).end();
             return;
         }
@@ -222,6 +235,13 @@ export async function startSandboxService(options: Options) {
                 chunks.push(chunk);
             }
             const body = JSON.parse(Buffer.concat(chunks).toString());
+            if (browserMcp || req.url === "/mcp") {
+                if (!mcp) throw new ControlError(404);
+                if (!body || (browserMcp ? !body.viewer : !body.lease)) throw new ControlError(400);
+                const data = browserMcp ? await mcp.manage(body.viewer,body.command) : await mcp.catalog(body.lease);
+                res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
+                return;
+            }
             if (browserSkills || catalog) {
                 if (!body || (browserSkills ? !body.viewer : !body.lease)) throw new ControlError(400);
                 const data = await serveSkills(

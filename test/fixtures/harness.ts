@@ -79,5 +79,5 @@ export async function openHarness(storage: Storage, options: {
     }, context);
     const model = faux.getModel();
     const root = await harness.root(context, { agent: { model: { provider: model.provider, modelId: model.id } } });
-    return { harness, root, faux };
+    return { harness, root, faux, registry };
 }

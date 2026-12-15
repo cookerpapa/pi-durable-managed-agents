@@ -83,14 +83,6 @@ dialog:has(.skills) {
     margin: 8px 0 0;
     gap: 14px;
 }
-@media (max-width: 780px) {
-    .skills-open span {
-        display: none;
-    }
-    .skills-open {
-        padding: 6px;
-    }
-}
 @media (max-width: 460px) {
     dialog:has(.skills) {
         padding: 18px;

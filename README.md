@@ -33,6 +33,16 @@ The `skill` tool accepts one object per call. For GitHub, supply owner/repositor
 
 Agents can also clone into a temporary directory with Bash and copy a complete package into the workspace Skill directory. Call `skill` with `action: "refresh"` after manual edits, or after web changes that need to be visible in the current Turn. The next fresh claim picks them up automatically. The manager never runs package scripts. All Agent shell activity stays in Guest.
 
+## Workspace MCP access
+
+A signed-in member can open **管理 MCP** on a workspace, choose **添加连接**, supply a short name such as `gitlab`, an HTTPS Streamable HTTP endpoint and an optional bearer token. Saving connects to the server and reads its tool catalog. **Every workspace starts disabled.** Inspect the tools and choose **授权此工作区** separately in each workspace. This gives its existing and future agents, children and scheduled work the same access. Other members, including space administrators, cannot grant or use your connections. Only grant a trusted server the permissions you want the Agent to exercise. Its tools may change external data.
+
+New grants and catalog changes become visible on the next Worker claim. Pi offers `tool_search` for discovery and loads selected tools on the next model request. Revoke blocks new dispatches, including calls from an already running Agent. It cannot undo an external action. Refresh reads the catalog for all grants on this connection. Delete removes it and revokes every grant. To change the credential or endpoint, delete the connection and save a new one. Old tool calls cannot use the replacement.
+
+Only remote public IPv4 HTTPS on port 443 is supported. Use a DNS hostname and keep credentials out of the URL. No redirects, local processes, OAuth flow, resources or prompts. The client exposes tools with simple JSON object schemas and returns text or structured JSON. Unsupported schemas are omitted. An installation can have up to 200 supported tools and 384,000 bytes of metadata per connection. Credentials are encrypted at rest and are sent to the configured service. Keep tokens scoped. Treat server descriptions and results as untrusted data. Prior tool output can remain in history after revocation.
+
+Enable the existing private [file service authentication](docs/sandboxes.md#workspace-files-in-the-browser) between accounts and execution. On all execution replicas set `PMA_MCP_KEY_FILE` to the same dedicated file containing 32 raw random bytes. Provision this file once outside source control and protect it independently of PostgreSQL. Set `PMA_MCP_ENABLED=true` on accounts and Workers with the private service configured. The sandbox role uses the host public IPv4 policy including `PMA_SANDBOX_DENY_CIDRS`. The model provider, Guest and Worker need no MCP bearer tokens or encryption key. Discovery and dispatch require no running VM. See [decision 5](docs/adr/0005-mcp.md) for handoff and disablement.
+
 ## Accounts and private workspaces
 
 The optional `accounts` HTTP role uses [Better Auth](https://better-auth.com/docs/plugins/username) with PostgreSQL. Keep the authentication secret on this role and the provisioning console. No separate identity service is required. Set the following environment variables.
@@ -59,7 +69,7 @@ Usernames have 3–30 ASCII letters, digits or underscores and are case-insensit
 | POST `/v1/auth/register` | Accepts username and password when open. Sign in separately |
 | POST `/v1/auth/login` | Accepts username and password, returns an HttpOnly cookie |
 | POST `/v1/auth/logout` | Send an empty JSON object to revoke this login |
-| GET `/v1/me` | Returns the authenticated user, enabled memberships, model choices with the default first and the `workspaceFiles` capability |
+| GET `/v1/me` | Returns the authenticated user, enabled memberships, model choices with the default first and the `workspaceFiles` and `mcpEnabled` capabilities |
 
 The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in user's assigned resources in the selected space are visible, including to organization admins.
 
@@ -67,6 +77,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 |---|---|
 | POST `/members/{userId}/add`, `/disable`, `/enable` | Enterprise admin only. Add an existing user or change their membership. Send an empty JSON object |
 | GET or POST `/workspaces` | List private workspaces or create one with a name |
+| GET or POST `/workspaces/{id}/mcp` | List this member's connections and grant status for this workspace. POST accepts `{action:"add", name, endpoint, token?}` or `{action, id}` with `grant`, `revoke`, `refresh` or `delete`. Tokens are never returned. |
 | GET or POST `/workspaces/{id}/skills` | List both Skill scopes or apply a Skill command through the authenticated file service |
 | GET `/workspaces/{id}/files?path=…&after=…` | List up to 200 entries in name order. Each item has `name`, `kind` and byte `size` for regular files. Pass the returned `after` for another page until null |
 | POST `/workspaces/{id}/files?path=…` | Create one file in an existing directory. Send raw `application/octet-stream` bytes with Content-Length up to 256 MiB. Returns 201 with `path`, `size` and `sha256`. An existing name returns 409 |
