@@ -1321,3 +1321,36 @@ dialog:has(.files) {
         padding-left: 3px;
     }
 }
+
+.directory-field .row {
+    margin-top: 6px;
+}
+.directory-field button,
+.workspace-issue button {
+    flex: none;
+}
+.directory-field button {
+    padding: 8px 11px;
+    gap: 5px;
+    font-size: 13px;
+}
+.delete-workspace {
+    color: #b3394e;
+    font-size: 13px;
+}
+.workspace-warning,
+.workspace-issue {
+    overflow-wrap: anywhere;
+}
+.workspace-issue {
+    margin: 0 0 10px;
+    padding: 9px 13px;
+    border-radius: 12px;
+    background: #fff7ea;
+    color: #805319;
+    font-size: 13px;
+    justify-content: space-between;
+}
+.workspace-issue .link {
+    margin: 0;
+}

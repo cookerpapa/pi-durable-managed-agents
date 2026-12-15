@@ -5,7 +5,7 @@ import type { Volume } from "./workspace-storage.ts";
 import type { ToolCommand } from "./tool-executor.ts";
 
 export type Instance = { allocation: string; instance: string };
-export type Result = { text: string; isError: boolean };
+export type Result = { text: string; isError: boolean; cwdUnavailable?: true };
 export type GuestProcess = { args: string[]; timeout: number };
 export type SandboxProvider = {
     create(allocation: string, volume: Volume): Promise<string>;
@@ -69,5 +69,8 @@ export async function runGuest(
         Buffer.byteLength(result.text) > 34000
     )
         throw Error("Invalid tool reply");
-    return { text: result.text, isError: result.isError };
+    return {
+        text: result.text, isError: result.isError,
+        ...(result.isError && result.cwdUnavailable === true && { cwdUnavailable: true as const }),
+    };
 }

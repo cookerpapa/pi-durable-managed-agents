@@ -32,6 +32,12 @@ Build each image at a new immutable path. Set `PMA_BOXLITE_IMAGE` for future all
 
 On the Worker, supply `PMA_SANDBOX_URL=http://127.0.0.1:8321` and the same `PMA_SANDBOX_SECRET_FILE` via a dedicated secret mount in addition to the regular Worker settings. Use an authenticated private network and TLS proxy between hosts. The service binds `PMA_SANDBOX_HOST` and `PMA_SANDBOX_PORT`, defaulting to loopback and 8321. The private POST /tools endpoint requires a separate bearer secret of at least 32 characters. Never expose it to the browser, the model, a workspace, or Guest. The service validates command size, arguments, operation hash, deadline and the current Turn authorization. A rolled-back admission for another backend can be forwarded once to the URL in the trusted JSON map `PMA_SANDBOX_PEERS`. All peers must use the same storage pool, DB and service secret. Run one BoxLite service per dedicated runtime home.
 
+## Changing the working directory
+
+In an idle Session, select a workspace and browse its directories or enter a path manually. The file browser only lists directories under the mounted workspace and skips symlinks when choosing a directory. The browser does not start compute. The next Turn uses the selected workspace and starting directory. A directory may change between selection and execution. If the Guest cannot enter it, the failed tool result identifies the affected workspace and directory. Choose an existing directory before sending another message. A missing target file, failed command or tool timeout is a separate error.
+
+Deploy the sandbox service, Worker and accounts service together for this change. Drain active work and any parked Turns before replacing Workers. Pi may persist a short `pma.end-workspace-round` task to end a mixed tool round on a directory error. A Worker resuming that round must register the same task.
+
 ## Workspace files in the browser
 
 For the single-host directory pool, enable the file API on both the sandbox and accounts roles. The sandbox service uses its existing listener. Keep the secret distinct from tool, model, authentication and live stream credentials. Give the accounts role only the file credential for this service. Keep the secret and locks outside every workspace.

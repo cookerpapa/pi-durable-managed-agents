@@ -85,8 +85,14 @@ async function ownSession(db: PoolClient, actor: Actor, sessionId: string) {
         [sessionId, actor.tenantId, actor.userId],
     );
     if (!locked.rowCount) throw new ControlError(404);
-    if ((await db.query("SELECT WHERE pma_platform.edit_pending($1)", [sessionId])).rowCount)
-        throw new ControlError(409);
+    // Read the choice after obtaining the Session lock, including when another tab just changed it.
+    const { rows: [choice] } = await db.query<{ workspaceId: string; cwd: string; editing: boolean }>(
+        'SELECT workspace_id AS "workspaceId",cwd,pma_platform.edit_pending($1) AS editing FROM pma_platform.sessions WHERE session_id=$1',
+        [sessionId],
+    );
+    if (!choice) throw new ControlError(404);
+    if (choice.editing) throw new ControlError(409);
+    return choice;
 }
 
 async function send(
@@ -122,8 +128,10 @@ async function send(
             [sessionId, tenantId, userId, agent, w.id, w.cwd],
         );
     } else {
-        await ownSession(db, actor, sessionId);
-        if (initial) {
+        const current = await ownSession(db, actor, sessionId);
+        const stale = (body.workspaceId !== undefined && body.workspaceId !== current.workspaceId) ||
+            (body.cwd !== undefined && body.cwd !== current.cwd);
+        if (initial || stale) {
             const existing = await db.query(
                 `SELECT FROM pma_platform.user_or_agent_messages
                 WHERE session_id=$1 AND source='user' AND sender_id=$2 AND request_key=$3`,
@@ -359,6 +367,10 @@ export class TenantControl {
                     [tenantId, userId, uuid(target)],
                 );
                 if (!result.rowCount) throw new ControlError(404);
+                await db.query(
+                    "SELECT pg_notify('pma_session_changed',session_id::text) FROM pma_platform.sessions WHERE workspace_id=$1",
+                    [uuid(target)],
+                );
                 return { ok: true };
             }
             if (resource === "workspaces" && parts.length === 1) {

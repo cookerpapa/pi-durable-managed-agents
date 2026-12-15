@@ -110,7 +110,9 @@ export async function startSandboxService(options: Options) {
                 } catch {
                     result = failed("Tool delivery could not be verified. Outcome unknown.");
                 }
-                await replies.accept(address, result);
+                await replies.accept(address, result.cwdUnavailable && workspace
+                    ? { text: result.text, isError: true, unavailableDirectory: workspace }
+                    : result);
             };
             const promise = run().catch(() => options.onError?.("Failed to save a sandbox reply"));
             pending.add(promise);

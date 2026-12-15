@@ -4,7 +4,10 @@ import { api, explain, Refusal } from "./feed.ts";
 
 type Item = { name: string; kind: "directory" | "file" | "other"; size: number | null };
 type Listing = { items: Item[]; after: string | null };
-type Props = { base: string; name: string; insert: (path: string) => void };
+type Props = { base: string; name: string } & (
+    | { insert: (path: string) => void; choose?: never }
+    | { choose: (path: string) => void; insert?: never }
+);
 
 function size(bytes: number) {
     if (bytes < 1024) return bytes + " B";
@@ -52,7 +55,7 @@ function failure(error: unknown) {
     return explain(error);
 }
 
-export function WorkspaceFiles({ base, name, insert }: Props) {
+export function WorkspaceFiles({ base, name, insert, choose }: Props) {
     const [dir, setDir] = useState("");
     const [page, setPage] = useState<Listing>();
     const [loading, load] = useState(false);
@@ -129,12 +132,13 @@ export function WorkspaceFiles({ base, name, insert }: Props) {
     }
 
     const busy = !!progress || loading;
+    const items = choose ? page?.items.filter((file) => file.kind === "directory") : page?.items;
     return (
         <div
             className={"files" + (dragging ? " dragging" : "")}
             onDragOver={(e) => {
                 e.preventDefault();
-                drag(!busy && !!page);
+                drag(!choose && !busy && !!page);
             }}
             onDragLeave={(e) => {
                 if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget))
@@ -143,7 +147,7 @@ export function WorkspaceFiles({ base, name, insert }: Props) {
             onDrop={(e) => {
                 e.preventDefault();
                 drag(false);
-                void add(Array.from(e.dataTransfer.files));
+                if (!choose) void add(Array.from(e.dataTransfer.files));
             }}
         >
             <div className="row files-bar">
@@ -168,22 +172,30 @@ export function WorkspaceFiles({ base, name, insert }: Props) {
                 <button className="icon" title="刷新目录" disabled={busy} onClick={() => open(dir)}>
                     <RefreshCw />
                 </button>
-                <input
-                    type="file"
-                    multiple
-                    hidden
-                    ref={picker}
-                    onChange={(e) => {
-                        void add(Array.from(e.target.files ?? []));
-                        e.target.value = "";
-                    }}
-                />
-                <button className="primary" disabled={busy || !page} onClick={() => picker.current?.click()}>
-                    <Upload /> 上传
-                </button>
+                {!choose && (
+                    <>
+                        <input
+                            type="file"
+                            multiple
+                            hidden
+                            ref={picker}
+                            onChange={(e) => {
+                                void add(Array.from(e.target.files ?? []));
+                                e.target.value = "";
+                            }}
+                        />
+                        <button
+                            className="primary"
+                            disabled={busy || !page}
+                            onClick={() => picker.current?.click()}
+                        >
+                            <Upload /> 上传
+                        </button>
+                    </>
+                )}
             </div>
             <div className="files-list" ref={list}>
-                {page?.items.map((file) => (
+                {items?.map((file) => (
                     <div className="row file-row" key={file.name}>
                         {file.kind === "directory" ? (
                             <button
@@ -209,7 +221,7 @@ export function WorkspaceFiles({ base, name, insert }: Props) {
                                             className="file-insert"
                                             title="将路径填入消息"
                                             disabled={!!progress}
-                                            onClick={() => insert("/workspace/" + full(file.name))}
+                                            onClick={() => insert?.("/workspace/" + full(file.name))}
                                         >
                                             引用
                                         </button>
@@ -236,8 +248,8 @@ export function WorkspaceFiles({ base, name, insert }: Props) {
                     <p role="alert">{error}</p>
                 ) : loading ? (
                     <p>正在读取…</p>
-                ) : !page?.items.length ? (
-                    <p>目录为空，可拖入文件</p>
+                ) : !items?.length ? (
+                    <p>{choose ? (page?.after ? "这一页没有目录" : "没有下级目录") : "目录为空，可拖入文件"}</p>
                 ) : null}
                 {page?.after && (
                     <button className="link" disabled={busy} onClick={() => void refresh(dir, page.after!)}>
@@ -245,9 +257,21 @@ export function WorkspaceFiles({ base, name, insert }: Props) {
                     </button>
                 )}
             </div>
-            <div className="files-notice" role="status">
-                {progress || notice || "可拖入文件，单个文件上限 256 MiB。已有文件不会被覆盖。"}
-            </div>
+            {choose ? (
+                <div className="row files-notice">
+                    <button
+                        className="primary"
+                        disabled={!page || busy || !!error}
+                        onClick={() => choose(dir ? "/workspace/" + dir : "/workspace")}
+                    >
+                        选用当前目录
+                    </button>
+                </div>
+            ) : (
+                <div className="files-notice" role="status">
+                    {progress || notice || "可拖入文件，单个文件上限 256 MiB。已有文件不会被覆盖。"}
+                </div>
+            )}
         </div>
     );
 }

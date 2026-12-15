@@ -8,6 +8,7 @@ export type AgentSelection = { modelId: string; thinkingLevel: string };
 export type AgentSettings = AgentSelection & { instructions: string };
 export type Status = {
     agent: AgentSelection;
+    workspace: { workspaceId: string; name: string | null; cwd: string };
     state: "queued" | "running" | "sleeping" | "idle";
     paused: boolean;
     stopRequested: boolean;
@@ -79,6 +80,19 @@ export type Row =
     | Exclude<Entry, Result | Assistant>
     | (Omit<Assistant, "parts"> & { parts: ({ type: "text"; text: string } | (Call & { result?: Result }))[] })
     | { type: "gap" | "draft"; position: number };
+
+export function missingDirectory(feed: Feed, workspaceId: string, cwd: string) {
+    // Only the latest tool round can require the user's attention.
+    for (const entries of [feed.preview, ...(feed.gap ? [] : [feed.entries])]) {
+        for (let i = entries.length - 1; i >= 0; i--) {
+            const item = entries[i];
+            if (item.type !== "toolResult") return false;
+            const location = item.unavailableDirectory;
+            if (location?.workspaceId === workspaceId && location.cwd === cwd) return true;
+        }
+    }
+    return false;
+}
 
 export function timeline(feed: Pick<Feed, "entries" | "preview" | "gap">) {
     const rows: Row[] = [];

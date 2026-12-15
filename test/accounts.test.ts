@@ -528,6 +528,43 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         } finally { await viewer.close(); }
     }, 12000);
 
+    it("announces the chosen directory to other tabs and rejects stale new mail without losing receipts", async () => {
+        await listen();
+        const user=await account("directories");
+        const prefix="tenants/"+user.tenant+"/";
+        const [home]=await (await call(prefix+"workspaces",user.cookie)).json();
+        const choice={workspaceId: home.workspaceId, cwd:"/workspace"};
+        const next=await (await call(prefix+"workspaces",user.cookie,{name:"Next"})).json();
+        const first=letter("first");
+        await call(prefix+"sessions",user.cookie,first);
+        const path=prefix+"sessions/"+first.sessionId+"/";
+        const original={...letter("second"),...choice};
+        const receipt=await (await call(path+"messages",user.cookie,original)).json();
+        const turn=await new PlatformTurns(pool).active(first.sessionId);
+        await call(path+"stop",user.cookie,{turnId:turn!.id});
+        const view=await stream(path+"events?live=1",user.cookie);
+        async function selection() {
+            let frame;
+            while ((frame=await view.next())) if(frame.event==="session.state") return frame.data.workspace;
+            throw Error("Session stream closed");
+        }
+        try {
+            expect(await selection()).toEqual({...choice,name:"Default"});
+            const target={workspaceId:next.workspaceId,cwd:"/workspace/new"};
+            expect((await call(path+"workspace",user.cookie,target)).ok).toBe(true);
+            expect(await selection()).toEqual({...target,name:"Next"});
+            expect((await call(path+"messages",user.cookie,{...letter("wrong"),...choice})).status).toBe(409);
+            expect((await call(path+"messages",user.cookie,{...letter("wrong"),...target,cwd:"/workspace"})).status).toBe(409);
+            expect(await (await call(path+"messages",user.cookie,original)).json()).toEqual(receipt);
+            expect(await new PlatformTurns(pool).active(first.sessionId)).toBeUndefined();
+            expect((await call(prefix+"workspaces/"+next.workspaceId+"/delete",user.cookie,{})).ok).toBe(true);
+            expect(await selection()).toEqual({...target,name:null});
+            expect((await call(path+"workspace",user.cookie,choice)).ok).toBe(true);
+            expect(await selection()).toEqual({...choice,name:"Default"});
+            expect((await call(prefix+"workspaces/"+home.workspaceId+"/delete",user.cookie,{})).status).toBe(404);
+        } finally { await view.close(); }
+    },12000);
+
     it("uses one atomic sign-up for user, password, membership and workspace", async () => {
         await listen(true);
         const details = credentials("test_user");

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Pool } from "pg";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { workspaceContext } from "../src/workspace-context.ts";
 import { migratePostgres } from "../src/index.ts";
 import { context, openHarness, openTarget, type Target } from "./fixtures/harness.ts";
 
@@ -105,6 +106,56 @@ for (const kind of ["sqlite", "postgres"] as const) {
                 await reopened.harness.close(context);
             }
         }, 12_000);
+
+        it("uses the current workspace after compaction and cold reopen without re-emitting it on every input", async () => {
+            const destination = target();
+            const cwd = "/workspace/source";
+            const a = { workspaceId: randomUUID(), cwd };
+            const b = { workspaceId: randomUUID(), cwd };
+            const first = await openHarness(await openTarget(destination, pool), { extensions: [workspaceContext(a)] });
+            try {
+                await first.root.configure({ cwd, instructions: "Custom instruction" }, context);
+                first.faux.setResponses([
+                    fauxAssistantMessage("early"), fauxAssistantMessage("answer"), fauxAssistantMessage("summary"),
+                ]);
+                for (const content of ["early context ".repeat(190), "second"]) {
+                    const input = await first.root.submit({ type: "input", content }, context);
+                    await input.wait(context);
+                }
+                const task = await first.root.compact("Summarize", context);
+                expect((await first.harness.waitForTask(task, context)).state.outcome?.status).toBe("completed");
+                await first.root.waitForIdle(context);
+                const entries = await first.root.entries({}, 100, undefined, context);
+                expect(entries.items.some(item => item.kind === "pi.compaction")).toBe(true);
+                expect(entries.items.filter(item => item.kind === "pi.system")).toHaveLength(1);
+            } finally {
+                await first.harness.close(context);
+            }
+
+            const next = await openHarness(await openTarget(destination, pool), { extensions: [workspaceContext(b)] });
+            try {
+                const prompts: string[] = [];
+                next.faux.setResponses(["first", "second"].map(text => ({ messages }) => {
+                    prompts.push(JSON.stringify(messages.filter(m => m.role === "system")));
+                    return fauxAssistantMessage(text);
+                }));
+                for (const content of ["continue", "next"]) {
+                    const input = await next.root.submit({ type: "input", content }, context);
+                    expect((await input.wait(context)).status).toBe("done");
+                }
+                expect(prompts).toHaveLength(2);
+                for (const prompt of prompts) {
+                    expect(prompt).toContain(b.workspaceId);
+                    expect(prompt).not.toContain(a.workspaceId);
+                    expect(prompt).toContain(cwd);
+                    expect(prompt).toContain("Custom instruction");
+                }
+                const entries = await next.root.entries({}, 100, undefined, context);
+                expect(entries.items.filter(item => item.kind === "pi.system")).toHaveLength(2);
+            } finally {
+                await next.harness.close(context);
+            }
+        });
 
         it("recovers a persisted half answer after a hard process stop", async () => {
             const destination = target();

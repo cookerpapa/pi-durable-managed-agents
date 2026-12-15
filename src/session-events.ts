@@ -8,6 +8,7 @@ type State = {
     sessionId: string;
     leaseId: string | null;
     agent: { modelId: string; thinkingLevel: string };
+    workspace: { workspaceId: string; name: string | null; cwd: string };
     state: "idle" | "queued" | "running" | "sleeping";
     paused: boolean;
     stopRequested: boolean;
@@ -27,6 +28,7 @@ type Viewer = {
 const stateQuery = `
     SELECT s.session_id AS "sessionId", coalesce(t.state,'idle') AS state,
            CASE WHEN t.lease_until>clock_timestamp() THEN t.lease_id END AS "leaseId",
+           json_build_object('workspaceId',s.workspace_id,'name',w.name,'cwd',s.cwd) AS workspace,
            json_build_object('modelId',s.desired_agent#>>'{model,modelId}',
                'thinkingLevel',coalesce(s.desired_agent->>'thinkingLevel','off')) AS agent,
            s.auto_wake_paused AS paused, coalesce(t.stop_requested,false) AS "stopRequested",
@@ -37,6 +39,7 @@ const stateQuery = `
                 ) END AS control
     FROM pma_platform.sessions s
     JOIN pma_platform.tenant_members m ON m.tenant_id=s.tenant_id AND m.user_id=s.assigned_user_id
+    LEFT JOIN pma_platform.workspaces w ON w.workspace_id=s.workspace_id AND w.deleted_at IS NULL
     LEFT JOIN pma_platform.turns t ON t.session_id=s.session_id AND t.state IN ('queued','running','sleeping')
     WHERE s.session_id=ANY($1::uuid[]) AND m.disabled_at IS NULL`;
 
@@ -48,7 +51,7 @@ function write(viewer: Viewer, frame: string) {
     res.write(frame);
 }
 
-function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent, control }: State) {
+function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent, workspace, control }: State) {
     const data = JSON.stringify({
         sessionId,
         state,
@@ -56,6 +59,7 @@ function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent,
         stopRequested,
         control: viewer.transcript ? control : undefined,
         agent: viewer.transcript ? agent : undefined,
+        workspace: viewer.transcript ? workspace : undefined,
     });
     if (viewer.previous === data) return;
     viewer.previous = data;

@@ -403,6 +403,85 @@ try {
         await p.locator("dialog").getByTitle("关闭").click();
         console.log("Live workspace upload, conflict, folder navigation and guest file download passed");
         console.log("BoxLite guest result remained on its call after refresh");
+        const editWorkspace = () => p.locator("header .location").click();
+        await editWorkspace();
+        await p.getByLabel("工作目录", { exact: true }).fill("/workspace/missing");
+        await button("保存").click();
+        await p.locator("dialog").waitFor({ state: "detached" });
+        await p.locator(".cwd").filter({ hasText: "/workspace/missing" }).waitFor();
+        let more = 0;
+        faux.setResponses([
+            answer(tool("bash", { command: "pwd" }), { stopReason: "toolUse" }),
+            () => {
+                more++;
+                return answer("Unexpected response");
+            },
+        ]);
+        await send("确认目录");
+        await p.getByText("确认目录", { exact: true }).waitFor();
+        await button("重新选择目录").waitFor();
+        await p.reload();
+        await button("重新选择目录").waitFor();
+        await p.locator(".work button").filter({ hasText: "失败" }).last().waitFor();
+        assert.equal(more, 0);
+        await shot("directory-missing");
+        await button("重新选择目录").click();
+        await button("浏览目录").click();
+        await button("reports").waitFor();
+        assert.equal(await p.locator("dialog input[type=file]").count(), 0);
+        assert.equal(await p.getByText("hello.txt", { exact: true }).count(), 0);
+        await shot("directory-picker");
+        await button("reports").click();
+        await button("选用当前目录").click();
+        assert.equal(await p.getByLabel("工作目录", { exact: true }).inputValue(), "/workspace/reports");
+        await p.setViewportSize({ width: 360, height: 740 });
+        await shot("workspace-mobile");
+        assert.ok(await p.locator("dialog").evaluate((el) => el.scrollWidth <= el.clientWidth));
+        await button("保存").click();
+        await p.setViewportSize({ width: 1440, height: 940 });
+        await p.locator("dialog").waitFor({ state: "detached" });
+        await p.locator(".cwd").filter({ hasText: "/workspace/reports" }).waitFor();
+        await button("重新选择目录").waitFor({ state: "detached" });
+        let location = "",
+            output = "";
+        faux.setResponses([
+            ({ messages }) => {
+                location = JSON.stringify(messages.filter((m) => m.role === "system").at(-1));
+                return answer(tool("bash", { command: "pwd; cat result.txt" }), { stopReason: "toolUse" });
+            },
+            ({ messages }) => {
+                output = JSON.stringify(messages.filter((m) => m.role === "toolResult").at(-1));
+                return answer("已验证目录。");
+            },
+        ]);
+        await send("确认新目录");
+        await p.getByText("已验证目录。", { exact: true }).waitFor();
+        await p.locator(".status").filter({ hasText: "空闲" }).waitFor();
+        assert.ok(location.includes("/workspace/reports"));
+        assert.match(output, /workspace\/reports.*guest-ok/);
+        assert.deepEqual(await allocation(), prior);
+        await editWorkspace();
+        await p.locator("dialog select").selectOption("");
+        await p.getByLabel("工作区名称").fill("临时工作区");
+        await button("保存").click();
+        await p.locator("header .location").filter({ hasText: "临时工作区" }).waitFor();
+        await editWorkspace();
+        await button("删除工作区").click();
+        await button("取消").click();
+        await button("删除工作区").click();
+        await shot("delete-workspace");
+        await button("确认删除工作区").click();
+        await button("选择工作区").waitFor();
+        await input.fill("草稿");
+        assert.ok(await button("发送").isDisabled());
+        await button("选择工作区").click();
+        await p.locator("dialog select").selectOption(home.workspace_id);
+        assert.equal(await button("删除工作区").count(), 0);
+        await button("保存").click();
+        await p.locator("header .location").filter({ hasText: "Default" }).waitFor();
+        assert.equal(await input.inputValue(), "草稿");
+        await input.fill("");
+        console.log("Workspace picker, directory failure, rebind and retirement passed");
     }
     const retained = (await pool.query("SELECT session_id FROM pma_platform.sessions WHERE auto_wake_paused"))
         .rows[0].session_id;

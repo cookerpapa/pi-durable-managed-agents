@@ -1,10 +1,11 @@
 import type { Context } from "@earendil-works/chord/context";
 import {
-    ROOT_CONVERSATION_ID, configure, defineEntry, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc,
-    type AgentChange, type CommitPublication, type Conversation, type ConversationId, type Harness, type InputSubmissionDraft, type SubmissionId, type Tx,
+    ROOT_CONVERSATION_ID, configure, defineEntry, defineExtension, GenerationTask, hook, hookTask, InboxDoc, LiveDoc,
+    type AgentChange, type CommitPublication, type Conversation, type ConversationId, type EntryId, type Harness, type InputSubmissionDraft, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import { platformMailRequestId, type PlatformMailbox } from "./platform-mailbox.ts";
 import type { SessionLease } from "./session-leases.ts";
+import { endWorkspaceRound, unavailableDirectory } from "./workspace-context.ts";
 import type { MailHints } from "./mail-hints.ts";
 
 type Reservation = Awaited<ReturnType<PlatformMailbox["reserveBatch"]>>[number];
@@ -105,6 +106,8 @@ export function createPlatformMailDelivery(
     settings?: (id: ConversationId) => Promise<AgentChange>,
 ) {
     let closed = false;
+    let observedAssistant: EntryId | undefined;
+    let unavailableResult: EntryId | undefined;
     const reserved = new Map<ConversationId, Reservation[]>();
 
     function remember(id: ConversationId, mail: Reservation) {
@@ -115,6 +118,10 @@ export function createPlatformMailDelivery(
 
     function observe({ changes }: CommitPublication) {
         for (const change of changes) {
+            if (change.type === "entry" && change.value.conversationId === ROOT_CONVERSATION_ID) {
+                if (change.value.kind === "pi.assistant") observedAssistant = change.value.id;
+                if (unavailableDirectory(change.value)) unavailableResult = change.value.id;
+            }
             if (change.type === "task" && change.value.kind === "pi.generation" && change.value.state.status === "terminal") {
                 hints?.recheck(change.value.conversationId);
             }
@@ -197,13 +204,27 @@ export function createPlatformMailDelivery(
         },
         extension: defineExtension({
             name: "platform-mail",
+            tasks: [endWorkspaceRound],
             hooks: [hook(GenerationTask, {
-                async afterTools(_assistant, _results, api, context): Promise<undefined> {
+                async afterTools(assistant, results, api, context) {
                     if (closed || api.conversationId !== ROOT_CONVERSATION_ID) return;
                     const id = api.conversationId;
                     const hint = hints?.get(id);
                     const held = reserved.get(id);
-                    if (!held && hints && !hint) return;
+                    const noMail = !held && hints && !hint;
+                    if (noMail && results.length <= 1) return;
+                    // When taking over mid-round, earlier results predate this Worker's commit subscription.
+                    let blocked = unavailableResult !== undefined && results.includes(unavailableResult);
+                    if (!blocked && observedAssistant !== assistant) {
+                        for (const entry of results) {
+                            if (unavailableDirectory(await api.entry(entry, context))) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (blocked && results.length > 1) return { tasks: [hookTask(endWorkspaceRound, null)] };
+                    if (blocked || noMail) return;
                     const batch = held ? held.filter(m => m.mode === "steer") : await reserve(id, "steer");
                     await submit(id, batch, context, true).catch(error => {
                         onDeliveryError?.(error);

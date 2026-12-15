@@ -4,6 +4,14 @@ One private workspace may have many Sessions and at most one writable sandbox. A
 
 PostgreSQL owns reservations, not workspace bytes. Use a shared [CephFS subvolume](https://docs.ceph.com/en/latest/cephfs/fs-volumes/) per workspace, mounted once per trusted node. A local directory pool supports single-host installations. Persist the selected pool and an identity outside the Guest data directory. Missing initialized storage blocks access. Only explicit workspace deletion releases retained files after verified compute cleanup. First volume preparation and first VM creation must exclude each other. Agent tools run in the Guest. The workspace owner may also browse, download and add complete new files through the trusted file service during an active allocation.
 
+## Working directory and model context
+
+The Turn's existing workspace snapshot supplies both execution and the Worker’s native Pi prompt section. The Worker installs this section again on a warm claim. It contains the workspace identity and the tool starting directory as data. Pi Durable 1.10.0 owns the `pi.system` entry, its section deltas and its post-compaction baseline. `pi.agent.cwd` remains the native directory setting. Selecting a directory while idle does not write agent history, open a VM or validate the path by running a command.
+
+A Guest failure entering the selected directory is distinct from a command that fails after starting. The service attaches the frozen directory choice to that failure. Pi commits the tool result and ends the current run at the tool boundary. A mixed round may require an afterTools decision. The ordinary PG settlement trigger and mail policy still apply. There is no synthetic Stop, automatic retry, fallback directory or sticky directory flag. The browser offers a way to choose another directory while idle.
+
+The live Session state includes the workspace choice. The browser presents the directory on the selected volume and uses the displayed choice as a precondition for new mail. A stale view cannot direct a fresh message to a different workspace. Existing receipts retain their idempotency. Removing a workspace uses the existing owner-only retirement path. Sessions keep their history and need a new selection before further work.
+
 ## Browser file access
 
 The accounts role authenticates the viewer and streams bytes to the sandbox service with a dedicated file credential. No model or tool credential is shared with the browser. The file service checks the assigned member and the storage identity, including on final admission. It never starts a VM, extends its lifetime, or creates a Turn for a browser operation. Reads use a pinned regular file and are not snapshots of a concurrently edited file.

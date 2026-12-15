@@ -46,7 +46,7 @@ The remaining paths are relative to `/v1/tenants/{tenantId}`. Only the signed-in
 | POST `/workspaces/{id}/delete` | Retire an owned non-default workspace. Send an empty JSON object. Physical cleanup follows asynchronously |
 | GET `/sessions` | List assigned Sessions with their active work, title, parent and agent name. Ordered by newest retained user mail, then Session ID |
 | POST `/sessions` | First delivery. Supply fresh UUIDs for sessionId and requestKey, mode (`steer` or `followUp`), content and optional workspaceId, cwd and agent settings |
-| POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content |
+| POST `/sessions/{id}/messages` | Subsequent delivery with requestKey, mode and content. Include the displayed workspaceId and cwd to reject a stale choice on a fresh request with 409 |
 | GET `/sessions/{id}/messages` | Confirmed transcript and pending user mail. Pass `before` from the previous response for an older page |
 | GET `/sessions/{id}/events` | Authenticated server-sent events for session state and read receipts. Repeat `pending` for unresolved message UUIDs |
 | POST `/sessions/{id}/mail` | Modify the signed-in user's pending mail or recover withdrawn inputs as described below |
@@ -66,7 +66,9 @@ The existing low-level library APIs remain trusted host interfaces. Their caller
 
 Only the open Session holds a live stream. The hash selects the space and Session. Each unsent draft stays in the current tab's memory within that space. Switching spaces, signing out or refreshing drops these drafts. The sidebar title comes from the child agent's name or the first retained user letter. The latest such letter supplies `lastActiveAt`. Withdrawn and trimmed content cannot populate the sidebar. A single partial mailbox index supports both lookups.
 
-Choose a workspace and working directory before first send, or when idle. Enter sends the selected mode (initially steer), Alt+Enter sends a follow-up, and Shift+Enter inserts a line break. On touch devices use the send button. With active work and an empty composer the button stops the displayed work. The server can subsequently offer continuation of an interrupted run or processing held mail. Children keep working independently.
+Choose a workspace and working directory before first send, or when idle. With the file service enabled, select **浏览目录**, navigate from `/workspace`, choose **选用当前目录** and save. Manual entry remains available. A new workspace starts at `/workspace`. Deletion requires separate confirmation. It permanently retires the selected workspace and its files. The default workspace cannot be deleted. Conversations keep their history and can be assigned another workspace.
+
+Enter sends the selected mode (initially steer), Alt+Enter sends a follow-up, and Shift+Enter inserts a line break. On touch devices use the send button. With active work and an empty composer the button stops the displayed work. The server can subsequently offer continuation of an interrupted run or processing held mail. Children keep working independently.
 
 With file access enabled, **文件** opens the selected workspace, including during a run. Choose or drop files to add them to the open directory. **引用** puts the absolute path in the composer. Uploads persist independently of messages and do not start compute. If the connection drops, refresh the directory to check the outcome. Only new names can be created. The Agent can subsequently change those files.
 
@@ -75,6 +77,12 @@ The file API accepts a URL-encoded UTF-8 path relative to `/workspace`. Omit the
 The transcript renders visible Markdown and groups each tool result with its original call. The client excludes raw HTML and remote images. Scroll up for earlier pages. Up to twenty edge buttons follow the loaded user messages. Selecting an answer can fork a new independent Session or, after confirmation, remove subsequent history and retire descendants created in that suffix. Both operations check the requesting member's access. Pruning requires the affected Sessions to be idle. A pending receipt waits for the existing history fence path. The updated snapshot supplies the new visible range. A conflicting revision returns HTTP 409.
 
 For `/mail`, send `messageId` and `action` of `withdraw`, `mode` (with `mode`) or `move` (with `relativeTo` and `position` of `before` or `after`). An already reserved letter cannot be edited. After Stop settles, `action` of `returned` with an `ids` array returns only the user's withdrawn texts in mailbox order. The browser can put them back in the composer.
+
+### Workspace changes
+
+The existing Turn snapshot supplies the workspace ID and initial directory to both the tool service and Pi. Pi Durable renders a `workspace` section in `pi.system` before requesting a model. Switching volumes at the same path changes that section. Repeated requests with unchanged settings reuse it. Pi establishes a fresh baseline after compaction. The model can distinguish two volumes without starting a sandbox or changing the user's instructions.
+
+The Guest checks the initial directory when a tool executes. If it cannot enter it, Pi saves the error as a tool result, waits for the round to finish and ends the current run without a further model request. Ordinary errors after entering the directory still reach the model. The page offers **重新选择目录** for a matching failure in the latest tool round. Changing the directory never retries a command. New mail follows the normal scheduling rules.
 
 ### Agent settings
 
@@ -107,7 +115,9 @@ On disconnect, close the old EventSource and open a new one with the current unr
 
 For the open conversation use `GET /v1/tenants/{tenantId}/sessions/{sessionId}/events?live=1`. This adds two SSE events to the same authorized stream. The opening state and any requested receipts can arrive first.
 
-With `live=1`, `session.state` also includes `control`, either null or a pair of `action` and `target`. Pass that exact target as `turnId` to Stop for action `stop` or Continue for actions `continue` and `mail`. The target is scoped to the displayed work. Transcript positions and pagination are independent of it.
+With `live=1`, `session.state` includes `workspace` with `workspaceId`, `cwd` and `name`. A null name means the workspace is no longer available. The browser uses these fields to track changes from other tabs. When a tool could not enter its directory the failed `toolResult` carries `unavailableDirectory` with the affected `workspaceId` and `cwd`.
+
+The live state also includes `control`, either null or a pair of `action` and `target`. Pass that exact target as `turnId` to Stop for action `stop` or Continue for actions `continue` and `mail`. The target is scoped to the displayed work. Transcript positions and pagination are independent of it.
 
 - `session.snapshot` replaces the current page and preview. `entries`, `before` and `pending` come from a consistent PostgreSQL snapshot. `preview` holds newer Worker entries and `draft` holds the current answer text or null. The opaque `revision` identifies this view for history edits and can be null during a handoff or edit. Pending letters include an `editable` flag. Pending user mail already represented in the preview appears only once. A preview alone leaves delivery status unchanged.
 - `session.update` carries provisional `entries` and an optional `draft` operation. Apply both in one render. `append` extends the draft by `text`, `replace` sets it to `text` and `clear` removes it. An interrupted answer can replace a partial with outcome `interrupted`. Use the next snapshot to reconcile provisional positions with confirmed history.

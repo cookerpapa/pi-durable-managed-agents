@@ -98,6 +98,7 @@ async function run() {
         process.chdir(cwd);
     } catch {
         return {
+            cwdUnavailable: true,
             text: "Working directory unavailable: " + cwd + ". Choose an existing directory before continuing.",
             isError: true,
         };

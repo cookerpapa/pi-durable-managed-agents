@@ -15,6 +15,7 @@ import {
     Square,
     X,
 } from "lucide-react";
+import { missingDirectory } from "./model.ts";
 import type { AgentSelection, AgentSettings, ModelChoice, Mail, Mode, Session, Workspace } from "./model.ts";
 import { api, explain, Refusal, useFeed } from "./feed.ts";
 import { WorkspaceFiles } from "./WorkspaceFiles.tsx";
@@ -34,6 +35,7 @@ type Props = {
     session?: Session;
     title: string;
     filesEnabled: boolean;
+    sessions: Session[];
     models: ModelChoice[];
     workspaces: Workspace[];
     drafts: Map<string, Draft>;
@@ -220,20 +222,86 @@ function ChooseWorkspace({
     base,
     workspaces,
     current,
+    filesEnabled,
+    sessions,
+    reload,
     save,
     close,
-}: {
-    base: string;
-    workspaces: Workspace[];
+}: Pick<Props, "base" | "workspaces" | "filesEnabled" | "sessions" | "reload"> & {
     current: Settings;
     save: (choice: Settings) => Promise<void>;
     close: () => void;
 }) {
     const [id, select] = useState(
-        workspaces.some((w) => w.workspaceId === current.workspaceId) ? current.workspaceId : "",
+        workspaces.some((w) => w.workspaceId === current.workspaceId)
+            ? current.workspaceId
+            : (workspaces[0]?.workspaceId ?? ""),
     );
+    const [cwd, setCwd] = useState(id === current.workspaceId ? current.cwd : "/workspace");
+    const [screen, show] = useState<"edit" | "browse" | "delete">("edit");
     const [error, fail] = useState("");
     const [busy, wait] = useState(false);
+    const selected = workspaces.find((w) => w.workspaceId === id);
+    const cancel = () => {
+        fail("");
+        show("edit");
+    };
+    if (selected && screen === "browse")
+        return (
+            <Dialog title="选择工作目录" close={cancel}>
+                <WorkspaceFiles
+                    base={base + "workspaces/" + id}
+                    name={selected.name}
+                    choose={(path) => {
+                        setCwd(path);
+                        cancel();
+                    }}
+                />
+            </Dialog>
+        );
+    if (selected && screen === "delete") {
+        const count = sessions.filter((s) => s.workspaceId === id).length;
+        return (
+            <Dialog title="删除工作区？" close={cancel}>
+                <p className="workspace-warning">将永久删除「{selected.name}」中的全部文件。此操作无法撤销。</p>
+                <p>
+                    {count
+                        ? "目前有 " +
+                          count +
+                          " 个会话使用此工作区。会话历史会保留，继续工作前需要重新选择工作区。"
+                        : "删除会影响所有使用该工作区的会话，已有对话记录会保留。"}
+                </p>
+                {error && (
+                    <p role="alert" className="error">
+                        {error}
+                    </p>
+                )}
+                <div className="row">
+                    <button className="secondary" disabled={busy} onClick={cancel}>
+                        取消
+                    </button>
+                    <button
+                        className="primary danger"
+                        disabled={busy}
+                        onClick={async () => {
+                            wait(true);
+                            try {
+                                await api(base + "workspaces/" + id + "/delete", {});
+                                await reload();
+                                close();
+                            } catch (e) {
+                                fail(explain(e));
+                            } finally {
+                                wait(false);
+                            }
+                        }}
+                    >
+                        确认删除工作区
+                    </button>
+                </div>
+            </Dialog>
+        );
+    }
     return (
         <Dialog title="工作区" close={close}>
             <form
@@ -247,7 +315,7 @@ function ChooseWorkspace({
                             (await api<Workspace>(base + "workspaces", { name: values.get("name") }))
                                 .workspaceId;
                         select(workspaceId);
-                        await save({ workspaceId, cwd: String(values.get("cwd")) });
+                        await save({ workspaceId, cwd });
                         close();
                     } catch (e) {
                         fail(explain(e));
@@ -258,7 +326,16 @@ function ChooseWorkspace({
             >
                 <label>
                     工作区
-                    <select value={id} onChange={(e) => select(e.target.value)}>
+                    <select
+                        value={id}
+                        disabled={busy}
+                        onChange={(e) => {
+                            const next = e.target.value;
+                            select(next);
+                            fail("");
+                            setCwd(next === current.workspaceId ? current.cwd : "/workspace");
+                        }}
+                    >
                         {workspaces.map((w) => (
                             <option key={w.workspaceId} value={w.workspaceId}>
                                 {w.name}
@@ -273,26 +350,59 @@ function ChooseWorkspace({
                         <input name="name" required maxLength={128} placeholder="例如 frontend" />
                     </label>
                 )}
-                <label>
-                    工作目录
-                    <input
-                        key={id}
-                        name="cwd"
-                        defaultValue={id === current.workspaceId ? current.cwd : "/workspace"}
-                        required
-                        pattern="/workspace(/.*)?"
-                        title="请选择 /workspace 或其子目录"
-                    />
-                </label>
-                <p className="tiny">同一工作区的会话共享文件。工作目录决定命令的起始位置，请填写已有目录。</p>
+                <div className="directory-field">
+                    <label htmlFor="start-directory">工作目录</label>
+                    <div className="row">
+                        <input
+                            id="start-directory"
+                            name="cwd"
+                            value={cwd}
+                            onChange={(e) => setCwd(e.target.value)}
+                            required
+                            pattern="/workspace(/.*)?"
+                            title="请选择 /workspace 或其子目录"
+                            disabled={busy || !id}
+                        />
+                        {filesEnabled && selected && (
+                            <button
+                                type="button"
+                                className="secondary"
+                                disabled={busy}
+                                onClick={() => show("browse")}
+                            >
+                                <FolderOpen /> 浏览目录
+                            </button>
+                        )}
+                    </div>
+                </div>
+                <div className="tiny">
+                    同一工作区的会话共享文件。
+                    {!id ? "新工作区从 /workspace 开始。" : "工具会从选定目录开始执行。"}
+                </div>
                 {error && (
                     <div role="alert" className="error">
                         {error}
                     </div>
                 )}
-                <button className="primary" disabled={busy}>
-                    保存
-                </button>
+                <div className="row">
+                    {selected && selected.name !== "Default" && (
+                        <button
+                            type="button"
+                            className="delete-workspace"
+                            disabled={busy}
+                            onClick={() => {
+                                fail("");
+                                show("delete");
+                            }}
+                        >
+                            删除工作区
+                        </button>
+                    )}
+                    <span className="fill" />
+                    <button className="primary" disabled={busy || (!!id && !selected)}>
+                        保存
+                    </button>
+                </div>
             </form>
         </Dialog>
     );
@@ -382,6 +492,7 @@ export function Chat({
     models,
     workspaces,
     filesEnabled,
+    sessions,
     drafts,
     reload,
     open,
@@ -409,9 +520,21 @@ export function Chat({
     const input = useRef<HTMLTextAreaElement>(null);
     const mounted = useRef(true);
     const previous = useRef(status?.state);
-    const { workspaceId, cwd } = session ??
+    const { workspaceId, cwd } = status?.workspace ??
+        session ??
         draft.workspace ?? { workspaceId: workspaces[0]?.workspaceId, cwd: "/workspace" };
-    const name = workspaces.find((w) => w.workspaceId === workspaceId)?.name;
+    const known = workspaces.find((w) => w.workspaceId === workspaceId)?.name;
+    const name = status ? status.workspace.name : known;
+    const unavailableDirectory = feed && missingDirectory(feed, workspaceId, cwd);
+    useEffect(() => {
+        if (
+            !workspace &&
+            session &&
+            status &&
+            (session.workspaceId !== workspaceId || session.cwd !== cwd || (known ?? null) !== name)
+        )
+            void reload();
+    }, [workspace, workspaceId, cwd, name, known, session?.workspaceId, session?.cwd, reload]);
     const state = status?.state;
     const active = !!state && state !== "idle";
     const control = status?.control;
@@ -586,7 +709,12 @@ export function Chat({
                 </button>
                 <span className="fill" />
                 {filesEnabled && name && (
-                    <button className="browse" title="工作区文件" onClick={() => browse(workspaceId)} disabled={busy}>
+                    <button
+                        className="browse"
+                        title="工作区文件"
+                        onClick={() => browse(workspaceId)}
+                        disabled={busy}
+                    >
                         <FolderOpen /> 文件
                     </button>
                 )}
@@ -606,7 +734,19 @@ export function Chat({
             )}
             <div className="bottom">
                 <div className="column">
-                    {control && control.action !== "stop" && (
+                    {(!name || unavailableDirectory) && !active && (
+                        <div className="row workspace-issue" role="alert">
+                            <span>
+                                {!name
+                                    ? "工作区已不可用，请重新选择。"
+                                    : "无法进入工作目录 " + cwd + "，本次执行已结束。"}
+                            </span>
+                            <button className="link" disabled={frozen} onClick={() => choose(true)}>
+                                {name ? "重新选择目录" : "选择工作区"}
+                            </button>
+                        </div>
+                    )}
+                    {name && control && control.action !== "stop" && (
                         <button id="resume" disabled={frozen} onClick={command}>
                             <Play />
                             {control.action === "mail" ? "处理待收消息" : "继续运行"}
@@ -728,6 +868,9 @@ export function Chat({
                     current={{ workspaceId, cwd }}
                     base={base}
                     workspaces={workspaces}
+                    sessions={sessions}
+                    reload={reload}
+                    filesEnabled={filesEnabled}
                     close={() => choose(false)}
                     save={async (choice) => {
                         try {

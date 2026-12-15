@@ -9,7 +9,11 @@ import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { connectKafkaWriter } from "../src/kafka-writer.ts";
 import { runKafkaProjector } from "../src/kafka-projector.ts";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxProvider, fauxAssistantMessage as msg, fauxToolCall as call } from "@earendil-works/pi-ai/providers/faux";
+import {
+    fauxProvider,
+    fauxAssistantMessage as msg,
+    fauxToolCall as call,
+} from "@earendil-works/pi-ai/providers/faux";
 import { migratePostgres, startSessionWorker, startWakeScheduler } from "../src/index.ts";
 import { createAccountServer } from "../src/account-api.ts";
 import { provisionUser } from "../src/authentication.ts";
@@ -92,7 +96,10 @@ describe.skipIf(!base || !image)("real managed sandbox", () => {
                     ? {
                           poolId: process.env.PMA_TEST_CEPH_POOL!,
                           root: ceph,
-                          ceph: { filesystem: process.env.PMA_TEST_CEPH_FS!, group: process.env.PMA_TEST_CEPH_GROUP! },
+                          ceph: {
+                              filesystem: process.env.PMA_TEST_CEPH_FS!,
+                              group: process.env.PMA_TEST_CEPH_GROUP!,
+                          },
                       }
                     : { poolId, root: dir },
             );
@@ -227,6 +234,19 @@ PY`,
             const x = await allocation();
             expect(x.phase).toBe("ready");
             expect((await pool.query("select * from pma_platform.sandbox_turn_uses")).rowCount).toBe(1);
+            const endpoint = prefix + "sessions/" + sessionId;
+            const choose = (workspaceId: string, cwd = "/workspace") =>
+                http(endpoint + "/workspace", { workspaceId, cwd });
+            const workspaceSections = async () =>
+                (
+                    await pool.query(
+                        "SELECT record::json #>> '{model,0,sections,workspace}' AS section FROM pi_durable.entries " +
+                            "WHERE session_id=$1 AND record::json #>> '{model,0,sections,workspace}' IS NOT NULL ORDER BY id",
+                        [sessionId],
+                    )
+                ).rows.map((row) => row.section);
+            // Pure chat and nine tool rounds kept one description of this workspace.
+            expect(await workspaceSections()).toEqual([expect.stringContaining(workspace)]);
             const reap = async () => {
                 await pool.query(
                     "update pma_platform.sandbox_turn_uses set release_at=now()-interval '1 second' where release_at is not null",
@@ -240,7 +260,10 @@ PY`,
                 const nextVolume = new WorkspaceStorage({
                     root: process.env.PMA_TEST_CEPH_SECOND,
                     poolId: storage.poolId,
-                    ceph: { filesystem: process.env.PMA_TEST_CEPH_FS!, group: process.env.PMA_TEST_CEPH_GROUP! },
+                    ceph: {
+                        filesystem: process.env.PMA_TEST_CEPH_FS!,
+                        group: process.env.PMA_TEST_CEPH_GROUP!,
+                    },
                 });
                 const nextHost = await boxliteProvider({
                     home: join(dir, "runtime-b"),
@@ -273,8 +296,67 @@ PY`,
             expect(history).toContain("preserved");
             expect(new Set(history.match(/\[Sandbox [a-f0-9]{12}\]/g)).size).toBe(2);
             expect((await allocation()).instance_id).not.toBe(x.instance_id);
-            if (ceph && process.env.PMA_TEST_CEPH_SECOND) expect((await allocation()).backend_id).toBe("second");
+            if (ceph && process.env.PMA_TEST_CEPH_SECOND)
+                expect((await allocation()).backend_id).toBe("second");
+            const missing = "/workspace/gone";
+            await choose(workspace, missing);
+            let extra = 0;
+            const unexpectedlyContinued = () => {
+                extra++;
+                return msg("Unexpected additional model turn");
+            };
+            faux.setResponses([use("bash", { command: "echo should-not-run" }), unexpectedlyContinued]);
+            await send("enter missing folder");
+            await expect.poll(completed, { timeout: 8000 }).toBe(4);
+            const transcript = await (await http(endpoint + "/messages")).json();
+            expect(transcript.entries.at(-1)).toMatchObject({
+                type: "toolResult",
+                failed: true,
+                unavailableDirectory: { workspaceId: workspace, cwd: missing },
+            });
+            expect(extra).toBe(0);
+            // Another call in the same reply has no terminate control.
+            faux.setResponses([
+                msg([call("read", { path: "app.js" }), call("edit", {})], { stopReason: "toolUse" }),
+                unexpectedlyContinued,
+            ]);
+            await send("parallel");
+            await expect.poll(completed, { timeout: 8000 }).toBe(5);
+            expect(extra).toBe(0);
+            await choose(workspace);
+            faux.setResponses([
+                use("bash", { command: "echo 'Working directory unavailable:'; exit 1" }),
+                msg("ordinary failure"),
+            ]);
+            await send("retry in root");
+            await expect.poll(completed, { timeout: 8000 }).toBe(6);
+            expect((await (await http(endpoint + "/messages")).json()).entries.at(-1)).toMatchObject({
+                outcome: "complete",
+            });
             await reap();
+
+            const [other] = await (await http(prefix + "workspaces")).json();
+            expect(other.workspaceId).not.toBe(workspace);
+            await choose(other.workspaceId);
+            let modelInput = "";
+            faux.setResponses([
+                ({ messages }) => {
+                    modelInput = JSON.stringify(messages.filter((m) => m.role === "system").at(-1));
+                    return msg("new workspace");
+                },
+            ]);
+            await send("same path on another volume");
+            await expect.poll(completed, { timeout: 8000 }).toBe(7);
+            expect(modelInput).toContain(other.workspaceId);
+            expect(modelInput).toContain("/workspace");
+            expect(modelInput).not.toContain(workspace);
+            expect(await workspaceSections()).toEqual([
+                expect.stringContaining(workspace),
+                expect.stringContaining(missing),
+                expect.stringContaining(workspace),
+                expect.stringContaining(other.workspaceId),
+            ]);
+            expect(await allocation()).toBeUndefined();
             const deleting = Date.now();
             let destroyed: number | undefined;
             const remove = service.manager.options.storage.destroy.bind(service.manager.options.storage);
@@ -298,7 +380,11 @@ PY`,
                 .toBeNull();
             expect(destroyed).toBeDefined();
             if (ceph)
-                console.log("Ceph removal and PG confirmation (ms)", destroyed! - deleting, Date.now() - deleting);
+                console.log(
+                    "Ceph removal and PG confirmation (ms)",
+                    destroyed! - deleting,
+                    Date.now() - deleting,
+                );
             expect(errors).toEqual([]);
         } finally {
             for (const fn of cleanup.reverse()) await fn();

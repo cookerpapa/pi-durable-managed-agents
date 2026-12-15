@@ -7,6 +7,7 @@ import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
 import { KafkaSessionStorage, REFRESH_GROWTH_BYTES } from "./kafka-storage.ts";
+import { workspaceContext } from "./workspace-context.ts";
 import { openAgentHarness } from "./agent-harness.ts";
 import { withCompleteToolCalls } from "./complete-tool-calls.ts";
 import { EntryHistoryCache } from "./entry-history-cache.ts";
@@ -293,6 +294,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 abort.abort(error);
                 if (!(error instanceof SessionLeaseLost)) options.onError?.(error);
             };
+            registry.install(workspaceContext(lease.turn.workspace));
             registry.install(createSubagentExtension(storage));
             if (kafkaStorage) {
                 const live = kafkaStorage;

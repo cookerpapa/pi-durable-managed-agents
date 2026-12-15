@@ -15,6 +15,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { Pool } from "pg";
+import type { WorkspaceChoice } from "./turn-record.ts";
 import type { SessionLease } from "./session-leases.ts";
 import { inTransaction } from "./postgres.ts";
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
@@ -38,9 +39,17 @@ export function isReplyWait(record: {
     );
 }
 
-type JobReply = string | { text: string; isError: boolean };
+type JobReply = string | { text: string; isError: boolean; unavailableDirectory?: WorkspaceChoice };
 
 function toolResult(reply: JobReply | undefined, missing: string): ToolExecutionResult {
+    if (typeof reply === "object" && reply.isError && reply.unavailableDirectory) {
+        return {
+            output: [{ type: "text", text: reply.text }],
+            isError: true,
+            details: { unavailableDirectory: reply.unavailableDirectory },
+            control: { terminate: true },
+        };
+    }
     const text = typeof reply === "string" ? reply : reply?.text ?? missing;
     return { output: [{ type: "text", text }], isError: reply === undefined || (typeof reply !== "string" && reply.isError) };
 }

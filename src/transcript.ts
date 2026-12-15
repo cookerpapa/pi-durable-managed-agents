@@ -4,6 +4,8 @@ import type { Message } from "@earendil-works/pi-ai";
 import { PlatformMailEntry } from "./platform-mail-delivery.ts";
 import { PlatformMailbox } from "./platform-mailbox.ts";
 import { inTransaction } from "./postgres.ts";
+import type { WorkspaceChoice } from "./turn-record.ts";
+import { unavailableDirectory } from "./workspace-context.ts";
 import { ControlError } from "./tenant-control.ts";
 
 export type Reader = { tenantId: string; userId: string };
@@ -19,7 +21,7 @@ export type TranscriptEntry = { position: number } & (
           text: string;
       }
     | { type: "assistant"; parts: Part[]; outcome: "complete" | "interrupted" | "error" | "tools" }
-    | { type: "toolResult"; callId: string; name: string; text: string; failed: boolean }
+    | { type: "toolResult"; callId: string; name: string; text: string; failed: boolean; unavailableDirectory?: WorkspaceChoice }
     | { type: "compaction" | "reset" }
 );
 
@@ -66,6 +68,7 @@ export function displayEntry(entry: EntryRecord): TranscriptEntry | undefined {
             name: m.toolName,
             text: visibleText(m.content),
             failed: m.isError,
+            ...(m.isError && { unavailableDirectory: unavailableDirectory(entry) }),
         };
 }
 
