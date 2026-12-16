@@ -210,6 +210,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.worker_queries) await install("worker-queries");
         if (!schema.mcp) await install("mcp");
         if (!schema.sandboxes) await install("sandbox");
+        await install("bind-workspace");
         if (!schema.dispatch || !schema.sandboxes) await install("tool-admission");
         if (!schema.dispatch || !schema.sandboxes || schema.legacy_dispatch) await install("sandbox-dispatch");
         if (!schema.tenants || !schema.continuation) await client.query(await readFile(new URL("./turn-continue.sql", import.meta.url), "utf8"));

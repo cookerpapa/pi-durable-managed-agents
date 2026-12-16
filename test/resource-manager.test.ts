@@ -246,6 +246,76 @@ describe.skipIf(!db)("workspace ownership", () => {
         expect(await current()).toBeUndefined();
         await second.close();
     });
+    it("admits two first uses of a ready sandbox concurrently while excluding expiry", async () => {
+        const [a, b, c] = [await start(), await start(), await start()];
+        const { target } = await binding(a.turn.id);
+        await service.reconcile(target);
+        await finish(a);
+        await expire();
+        const first = await pool.connect(), second = await pool.connect();
+        try {
+            await first.query("BEGIN");
+            await second.query("BEGIN");
+            await second.query("SET LOCAL lock_timeout='500ms'");
+            const prepare = "SELECT * FROM pma_platform.prepare_sandbox($1,$2,$3,'local',$4)";
+            for (const [client, claim] of [[first, b], [second, c]] as const) {
+                const result = await client.query(prepare, [claim.sessionId, claim.epoch, claim.leaseId, storage.poolId]);
+                expect(result.rows[0]).toMatchObject({ route: "guest", target });
+            }
+            expect(await sql("SELECT * FROM pma_platform.expire_sandbox_uses(32)")).toHaveLength(0);
+            await first.query("COMMIT");
+            await second.query("ROLLBACK");
+            expect(await sql("SELECT * FROM pma_platform.expire_sandbox_uses(32)")).toMatchObject([{ action: "kept" }]);
+            expect((await uses()).map(row => row.turn_id)).toEqual([b.turn.id]);
+        } finally {
+            await first.query("ROLLBACK");
+            await second.query("ROLLBACK");
+            first.release();
+            second.release();
+        }
+    });
+
+    it.each(["expiry", "deletion", "removed", "recheck"] as const)(
+        "rechecks a ready sandbox when %s wins the race with a new Turn",
+        async reason => {
+            const a = await start(), b = await start();
+            const { target } = await binding(a.turn.id);
+            await service.reconcile(target);
+            await finish(a);
+            await expire();
+            const owner = await pool.connect(), binder = await pool.connect();
+            try {
+                const pid = (await binder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+                await owner.query("BEGIN");
+                if (reason === "deletion") {
+                    await owner.query("UPDATE pma_platform.workspaces SET deleted_at=now() WHERE workspace_id=$1", [w]);
+                } else if (reason === "recheck") {
+                    await owner.query("UPDATE pma_platform.workspace_allocations SET recheck_id=gen_random_uuid() WHERE allocation_id=$1", [target]);
+                } else {
+                    expect((await owner.query("SELECT * FROM pma_platform.expire_sandbox_uses(32)")).rows)
+                        .toMatchObject([{ action: "retiring" }]);
+                    if (reason === "removed") {
+                        await owner.query("DELETE FROM pma_platform.workspace_allocations WHERE allocation_id=$1", [target]);
+                    }
+                }
+                const pending = binder.query("SELECT * FROM pma_platform.bind_workspace($1,$2,'local',$3)",
+                    [w, b.turn.id, storage.poolId]);
+                await expect.poll(async () => (await sql("SELECT cardinality(pg_blocking_pids($1)) AS n", pid))[0].n)
+                    .toBeGreaterThan(0);
+                await owner.query("COMMIT");
+                const result = (await pending).rows[0];
+                if (reason === "deletion") expect(result.route).toBe("retired");
+                else if (reason === "recheck") expect(result.route).toBe("unavailable");
+                else expect(result).toMatchObject({ route: "wait", target });
+                expect((await uses()).some(row => row.turn_id === b.turn.id)).toBe(false);
+            } finally {
+                await owner.query("ROLLBACK");
+                owner.release();
+                binder.release();
+            }
+        },
+    );
+
     it("settles overlapping completions and blocks direct uploads on an unreachable host", async () => {
         const [a, b] = [await start(), await start()];
         const { target } = await binding(a.turn.id);
