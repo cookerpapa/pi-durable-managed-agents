@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { navigators, snapshot, timeline, update, type Entry, type Snapshot } from "../web/model.ts";
+import { draftPlayback, navigators, snapshot, timeline, update, type Entry, type Snapshot } from "../web/model.ts";
 
 const input = (position: number): Entry => ({
     position,
@@ -33,23 +33,41 @@ const initial: Snapshot = {
     pending: [{ messageId: "1", text: "message 1", mode: "steer", editable: true }],
 };
 
+it("paces only the latest live batch and immediately reconciles snapshots, corrections and Stop", () => {
+    const page = snapshot(null, initial, new Set());
+    const first = update(page, { entries: [], draft: { op: "replace", text: "今天下雨了" } }, 100);
+    const frame = draftPlayback(first.draft!, first.draftBatch!);
+    expect([100, 150, 200, 250, 300, 350].map(frame)).toEqual(["今", "今天", "今天下", "今天下雨", "今天下雨了", "今天下雨了"]);
+    const next = update(first, { entries: [], draft: { op: "append", text: "👩‍💻e\u0301。" } }, 180);
+    const more = draftPlayback(next.draft!, next.draftBatch!);
+    expect(more(180)).toBe("今天下雨了👩‍💻");
+    expect(more(340)).toBe("今天下雨了👩‍💻e\u0301");
+    expect(more(430)).toBe(next.draft);
+    expect(update(next, { entries: [] }, 190).draftBatch).toBe(next.draftBatch);
+    expect(snapshot(next, { ...initial, draft: next.draft }, new Set()).draftBatch).toBeUndefined();
+    const fixed = update(next, { entries: [], draft: { op: "replace", text: "重新回答" } }, 210);
+    expect(fixed).toMatchObject({ draft: "重新回答", draftBatch: undefined });
+    const stopped = update(next, { entries: [], draft: { op: "clear" } }, 220);
+    expect(stopped).toMatchObject({ draft: null, draftBatch: undefined });
+});
+
 it("reconciles the pending input, preview, draft and confirmed Entries by their own identities", () => {
     const question = input(1);
     const opening = snapshot(null, initial, new Set());
-    const start = update(opening, { entries: [question], draft: { op: "append", text: "hel" } });
-    const more = update(start, { entries: [question], draft: { op: "append", text: "lo" } });
+    const start = update(opening, { entries: [question], draft: { op: "append", text: "hel" } }, 0);
+    const more = update(start, { entries: [question], draft: { op: "append", text: "lo" } }, 0);
     expect(more.draft).toBe("hello");
     expect(more.preview).toEqual([question]);
     expect(more.pending).toEqual([]);
     expect(more.read.has("1")).toBe(false);
-    const retried = update(more, { entries: [], draft: { op: "replace", text: "new" } });
+    const retried = update(more, { entries: [], draft: { op: "replace", text: "new" } }, 0);
     const interruption: Entry = {
         position: 2,
         type: "assistant",
         outcome: "interrupted",
         parts: [{ type: "text", text: "new" }],
     };
-    const done = update(retried, { entries: [interruption], draft: { op: "clear" } });
+    const done = update(retried, { entries: [interruption], draft: { op: "clear" } }, 0);
     expect(done.draft).toBeNull();
     const confirmed = snapshot(
         done,

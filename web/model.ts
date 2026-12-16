@@ -23,7 +23,7 @@ export type Page = {
 };
 export type Snapshot = Page & { preview: Entry[]; draft: string | null; gap: boolean };
 export type Update = { entries: Entry[]; draft?: { op: "clear" } | { op: "append" | "replace"; text: string } };
-export type Feed = Snapshot & { read: Set<string> };
+export type Feed = Snapshot & { read: Set<string>; draftBatch?: { from: number; received: number } };
 export type Session = {
     sessionId: string;
     workspaceId: string;
@@ -54,25 +54,41 @@ export function snapshot(previous: Feed | null, next: Snapshot, read: Set<string
     const earlier = keep ? previous.entries.filter((e) => e.position < next.before!) : [];
     return {
         ...next,
+        draftBatch: undefined,
         read,
         entries: earlier.concat(next.entries),
         before: keep ? previous.before : next.before,
     };
 }
 
-export function update(previous: Feed, { entries, draft }: Update): Feed {
+export function update(previous: Feed, { entries, draft }: Update, received: number): Feed {
     const placed = new Set(entries.flatMap((e) => (e.type === "input" && e.messageId ? [e.messageId] : [])));
     return {
         ...previous,
         preview: merge(previous.preview, entries),
         pending: placed.size ? previous.pending.filter((m) => !placed.has(m.messageId)) : previous.pending,
-        draft: !draft
-            ? previous.draft
-            : draft.op === "clear"
-              ? null
-              : draft.op === "replace"
-                ? draft.text
-                : (previous.draft ?? "") + draft.text,
+        ...draftUpdate(previous.draft, draft, received),
+    };
+}
+
+function draftUpdate(previous: string | null, change: Update["draft"], received: number) {
+    if (!change) return;
+    if (change.op === "clear") return { draft: null, draftBatch: undefined };
+    if (change.op === "replace" && previous) return { draft: change.text, draftBatch: undefined };
+    const prefix = previous ?? "";
+    return { draft: prefix + change.text, draftBatch: { from: prefix.length, received } };
+}
+
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter() : undefined;
+export function draftPlayback(text: string, { from, received }: NonNullable<Feed["draftBatch"]>) {
+    const delta = text.slice(from);
+    if (!graphemes) return () => text;
+    const segments = graphemes.segment(delta);
+    return (now: number) => {
+        const index = Math.floor((Math.max(0, now - received) * delta.length) / 250);
+        if (index >= delta.length) return text;
+        const part = segments.containing(index)!;
+        return text.slice(0, from + part.index + part.segment.length);
     };
 }
 

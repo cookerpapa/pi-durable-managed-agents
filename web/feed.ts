@@ -118,7 +118,8 @@ export function useFeed(path: string | null, unavailable: () => void, family: (m
                 for (const row of change.entries)
                     if (row.type === "input" && row.messageId && !read.has(row.messageId))
                         pending.current.add(row.messageId);
-                setFeed((old) => old && update(old, change));
+                const received = performance.now();
+                setFeed((old) => old && update(old, change, received));
             });
             source.onerror = async () => {
                 source.close();

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -19,7 +19,7 @@ import {
     Wrench,
 } from "lucide-react";
 import { agentLink, type Navigation } from "./agents.ts";
-import { navigators, timeline, type Feed, type Row } from "./model.ts";
+import { draftPlayback, navigators, timeline, type Feed, type Row } from "./model.ts";
 import type { useFeed } from "./feed.ts";
 
 export function Logo() {
@@ -267,6 +267,26 @@ function EntryRow({
     );
 }
 
+function Draft({ text, batch }: { text: string; batch: Feed["draftBatch"] }) {
+    const [visible, show] = useState(text);
+    useLayoutEffect(() => {
+        if (!batch || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+            show(text);
+            return;
+        }
+        const at = draftPlayback(text, batch);
+        let frame: number;
+        function draw() {
+            const next = at(performance.now());
+            show(next);
+            if (next.length < text.length) frame = requestAnimationFrame(draw);
+        }
+        draw();
+        return () => cancelAnimationFrame(frame);
+    }, [text, batch]);
+    return <div className="writing ans">{visible}</div>;
+}
+
 const initialIndex = 1_000_000;
 export function Thread({
     live,
@@ -355,7 +375,7 @@ export function Thread({
                                         <Logo />
                                         Pi
                                     </div>
-                                    <div className="writing ans">{draft}</div>
+                                    <Draft text={draft!} batch={feed.draftBatch} />
                                 </>
                             ) : (
                                 <EntryRow

@@ -176,7 +176,7 @@ describe.skipIf(!base)("live transcript", () => {
             },
             async publish(record) {
                 const draft = record.kind === "commit" && draftChange(record.writes);
-                if (draft && draft.content.kind === "delta" && !held && draft.content.ops.some((o) => o[0] === "a")) {
+                if (draft && !held) {
                     held = true;
                     await gate;
                 }

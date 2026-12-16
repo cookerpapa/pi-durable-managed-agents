@@ -394,7 +394,13 @@ export function startSessionWorker(options: WorkerOptions) {
                             ? { ...live.assignment, sessionId, proxy: options.usageProxy } : undefined,
                     };
                 });
-                harness = await openAgentHarness(storage, { models: authorizedModels, registry, onWake: onWake(lease.sessionId), settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
+                harness = await openAgentHarness(storage, {
+                    models: authorizedModels, registry, onWake: onWake(lease.sessionId),
+                    settings: {
+                        steeringMode: "all", followUpMode: "one-at-a-time",
+                        progress: { partialIntervalMs: 250, persistWithinMs: 0 },
+                    },
+                }, context);
                 stats.harnessOpens++;
             }
             const current = harness;
