@@ -219,11 +219,19 @@ export class SessionJobs {
     private readonly lease: SessionLease;
     private readonly local?: ShortToolWaits;
     private readonly onRefusal: (reason: "fenced" | "stopped") => void;
-    constructor(pool: Pool, lease: SessionLease, onRefusal: (reason: "fenced" | "stopped") => void, local?: ShortToolWaits) {
+    private readonly canSend: () => boolean;
+    constructor(
+        pool: Pool,
+        lease: SessionLease,
+        onRefusal: (reason: "fenced" | "stopped") => void,
+        canSend: () => boolean,
+        local?: ShortToolWaits,
+    ) {
         this.pool = pool;
         this.lease = lease;
         this.local = local;
         this.onRefusal = onRefusal;
+        this.canSend = canSend;
     }
 
     private async result(id: TaskId, op: Operation, signaled = false) {
@@ -282,8 +290,10 @@ export class SessionJobs {
         const deadline = api.now() + timeoutMs;
         const { sessionId, epoch, leaseId } = this.lease;
         const signal = context.abortSignal;
-        const ticket = await channel.take(this.lease, signal, timeoutMs).catch(() => "unavailable" as const);
+        const notSent = () => toolResult(undefined, "Workspace dispatch stopped. No command was sent.");
+        const ticket = await channel.take(this.lease, signal, timeoutMs, this.canSend).catch(() => "unavailable" as const);
         signal?.throwIfAborted();
+        if (!ticket || !this.canSend()) return notSent();
         if (typeof ticket === "string") {
             if (ticket === "stopped" || ticket === "fenced") this.onRefusal(ticket);
             return toolResult(undefined, "Workspace preparation failed (" + ticket + "). No command was sent.");
@@ -291,6 +301,7 @@ export class SessionJobs {
         const op = await api.memo(memo, { id: ticket.id, deadline, epoch, commandHash: commandHash(command) }, context);
         if (op.id !== ticket.id) return interrupted(op);
         signal?.throwIfAborted();
+        if (!this.canSend()) return notSent();
         const address = { ...op, sessionId, taskId: api.taskId };
         const result = await channel.send(ticket.route, { address, epoch, leaseId, command }).catch(() => undefined);
         if (!result || result.decision === "unconfirmed") return interrupted(op);

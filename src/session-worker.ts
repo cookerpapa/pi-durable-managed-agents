@@ -164,6 +164,11 @@ export function startSessionWorker(options: WorkerOptions) {
         })));
     }
 
+    function canSend(sessionId: string, owner: OwnedSession) {
+        return sessions.get(sessionId) === owner && !owner.stop && !owner.closing
+            && !owner.abort.signal.aborted && performance.now() < owner.expires;
+    }
+
     function stopWork(owner: OwnedSession) {
         waiting.delete(owner);
         interruptible.delete(owner);
@@ -368,7 +373,7 @@ export function startSessionWorker(options: WorkerOptions) {
                     events.emit("progress");
                 });
             }
-            const jobs = new SessionJobs(options.pool, lease, refuse, owner.short);
+            const jobs = new SessionJobs(options.pool, lease, refuse, () => canSend(lease.sessionId, owner), owner.short);
             registry.install(jobs.extension());
             if (lease.managed && options.skills) registry.install(skillExtension(options.skills,lease,jobs));
             for (const extension of options.sessionExtensions?.(jobs) ?? []) registry.install(extension);
@@ -388,8 +393,7 @@ export function startSessionWorker(options: WorkerOptions) {
                     const live = sessions.get(sessionId);
                     if (!live) return;
                     return {
-                        active: () => sessions.get(sessionId) === live && !live.stop && !live.closing
-                            && !live.abort.signal.aborted && performance.now() < live.expires,
+                        active: () => canSend(sessionId, live),
                         owner: options.usageProxy && live.assignment
                             ? { ...live.assignment, sessionId, proxy: options.usageProxy } : undefined,
                     };

@@ -144,6 +144,17 @@ describe.skipIf(!db)("workspace ownership", () => {
         await admin.end();
         await rm(dir, { recursive: true, force: true });
     });
+    it("removes the old workspace admission function only after drain", async () => {
+        const a = await start();
+        const signature = "pma_platform.check_sandbox_dispatch(uuid,bigint,uuid,bigint,uuid,timestamptz,bytea,text,uuid,uuid)";
+        await sql(`CREATE FUNCTION ${signature} RETURNS boolean LANGUAGE sql AS 'SELECT false'`);
+        await expect(migratePostgres(pool)).rejects.toThrow("Drain Turns");
+        await finish(a);
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        expect(await sql("SELECT to_regprocedure($1) IS NULL AS removed", signature)).toEqual([{ removed: true }]);
+    });
+
     it("excludes first boot only during publication and keeps a ready sandbox's original expiry", async () => {
         const [account] = await sql(
             "SELECT tenant_id,assigned_user_id FROM pma_platform.workspaces WHERE workspace_id=$1",
@@ -296,7 +307,7 @@ describe.skipIf(!db)("workspace ownership", () => {
                 .storage_receipt,
         ).toBeNull();
     });
-    it("checks Stop, lease, allocation and deadline at dispatch, even with a reserved number", async () => {
+    it("admits in-flight workspace calls across Stop and Task completion only while the same lease is valid", async () => {
         const a = await start(), secret = id();
         const server = await startSandboxService({ ...service.options, secret });
         try {
@@ -313,31 +324,105 @@ describe.skipIf(!db)("workspace ownership", () => {
             expect((await client.execute({ ...batch.route, allocation: id() }, first)).decision).toBe("unconfirmed");
             expect((await client.execute(batch.route, first)).decision).toBe("inline");
             expect((await client.execute(batch.route, first)).decision).toBe("unconfirmed");
-            const lock = await pool.connect();
-            try {
-                await lock.query("BEGIN");
-                await lock.query("SELECT FROM pma_platform.workspace_allocations FOR UPDATE");
-                const late = issue(18);
-                late.address.deadline = Date.now() + 180;
-                const result = client.execute(batch.route, late);
-                await lock.query("select pg_sleep(0.25)");
-                await lock.query("commit");
-                expect((await result).decision).toBe("expired");
-            } finally {
-                await lock.query("ROLLBACK");
-                lock.release();
-            }
+            const late = issue(18);
+            late.address.deadline = Date.now() - 1;
+            expect((await client.execute(batch.route, late)).decision).toBe("expired");
+            const inFlight = issue(19);
+            await sql(`INSERT INTO pi_durable.tasks(session_id,id,conversation_id,kind,status,abort_requested,background,record)
+                VALUES($1,19,1,'"pi.tool"','terminal',false,false,'{}')`, a.sessionId);
             await sql("SELECT pma_platform.request_turn_stop($1,$2)", a.sessionId, a.turn.id);
-            expect((await client.execute(batch.route, issue(19))).decision).toBe("stopped");
-            expect((await client.prepare(a)).decision).toBe("stopped");
+            expect((await client.execute(batch.route, inFlight)).decision).toBe("inline");
+            expect((await client.execute(batch.route, inFlight)).decision).toBe("unconfirmed");
             await finish(a);
             expect((await client.execute(batch.route, issue(20))).decision).toBe("fenced");
-            expect(sent).toBe(1);
+            expect(sent).toBe(2);
             expect(await sql("select from pma_platform.tool_operations")).toHaveLength(0);
         } finally {
             await server.close();
         }
     });
+    it("uses a fresh statement snapshot for each command and honors committed membership revocation", async () => {
+        const a = await start(), secret = id();
+        const server = await startSandboxService({ ...service.options, secret });
+        const lock = await pool.connect();
+        try {
+            const client = sandboxClient("http://127.0.0.1:" + server.port, secret);
+            const batch = await client.prepare(a);
+            if (batch.decision !== "ready") throw Error(batch.decision);
+            const send = (task: number) => {
+                const r = request(a, task);
+                r.address.id = batch.numbers.pop()!;
+                return client.execute(batch.route, r);
+            };
+            await lock.query("BEGIN");
+            await lock.query("UPDATE pma_platform.tenant_members SET disabled_at=clock_timestamp()");
+            expect((await send(23)).decision).toBe("inline");
+            await lock.query("COMMIT");
+            expect((await send(24)).decision).toBe("stopped");
+            expect((await client.prepare(a)).decision).toBe("stopped");
+            expect(sent).toBe(1);
+        } finally {
+            lock.release(true);
+            await server.close();
+        }
+    });
+
+    it("checks the projected operation identity and rejects a conflicting or saved operation", async () => {
+        const a = await start(), secret = id();
+        const server = await startSandboxService({ ...service.options, secret });
+        try {
+            const client = sandboxClient("http://127.0.0.1:" + server.port, secret);
+            const batch = await client.prepare(a);
+            if (batch.decision !== "ready") throw Error(batch.decision);
+            let task = 20;
+            for (const delta of [{}, { id: id() }, { epoch: "99" }, { deadline: 1 }, { commandHash: "wrong" }]) {
+                const r = request(a, ++task);
+                r.address.id = batch.numbers.pop()!;
+                const { id: op, deadline, epoch, commandHash } = r.address;
+                const memo = { id: op, deadline, epoch, commandHash, ...delta };
+                await sql(`INSERT INTO pi_durable.tasks(session_id,id,conversation_id,kind,status,abort_requested,background,record)
+                    VALUES($1,$2,1,'"pi.tool"','running',false,false,$3)`, a.sessionId, task,
+                    JSON.stringify({ memos: { "pma.operation": memo } }));
+                expect((await client.execute(batch.route, r)).decision).toBe(task === 21 ? "inline" : "conflict");
+            }
+            const saved = request(a, ++task);
+            saved.address.id = batch.numbers.pop()!;
+            await sql(`INSERT INTO pma_platform.tool_operations(session_id,task_id,operation_id,issued_epoch,request_hash,result)
+                VALUES($1,$2,$3,$4,$5,'{}')`, a.sessionId, task, saved.address.id, a.epoch,
+                Buffer.from(saved.address.commandHash, "hex"));
+            expect((await client.execute(batch.route, saved)).decision).toBe("conflict");
+            expect(sent).toBe(1);
+        } finally {
+            await server.close();
+        }
+    });
+
+    it.each(["new lease", "expired", "reserved", "epoch", "retired", "workspace"] as const)(
+        "rejects a previously issued number after a change to %s", async (change) => {
+            const a = await start(), secret = id();
+            const server = await startSandboxService({ ...service.options, secret });
+            try {
+                const client = sandboxClient("http://127.0.0.1:" + server.port, secret);
+                const batch = await client.prepare(a);
+                if (batch.decision !== "ready") throw Error(batch.decision);
+                const r = request(a);
+                r.address.id = batch.numbers.pop()!;
+                switch (change) {
+                    case "new lease": await sql("UPDATE pma_platform.turns SET lease_id=gen_random_uuid()"); break;
+                    case "expired": await sql("UPDATE pma_platform.turns SET lease_until=clock_timestamp()"); break;
+                    case "reserved": await sql("UPDATE pma_platform.session_fencing SET epoch_reserved=true"); break;
+                    case "epoch": await sql("UPDATE pma_platform.session_fencing SET epoch=epoch+1"); break;
+                    case "retired": await sql("UPDATE pma_platform.session_fencing SET retired_at=clock_timestamp()"); break;
+                    case "workspace": await sql("UPDATE pma_platform.workspaces SET deleted_at=now() WHERE workspace_id=$1", w); break;
+                }
+                expect((await client.execute(batch.route, r)).decision).toBe(change === "workspace" ? "stopped" : "fenced");
+                expect(sent).toBe(0);
+            } finally {
+                await server.close();
+            }
+        },
+    );
+
     it("bounds outstanding numbers per lease and expires them even when they were never used", async () => {
         const a = await start(), b = await start(), secret = id();
         const server = await startSandboxService({ ...service.options, secret });

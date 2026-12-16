@@ -21,7 +21,7 @@ type Refusal = "stopped" | "fenced" | "unavailable";
 export type Preparation = { decision: "ready"; route: Route; numbers: string[] }
     | { decision: Refusal | "preparing" };
 export type Delivery = { decision: "inline"; reply: Exclude<JobReply, string> }
-    | { decision: Refusal | "pending" | "unconfirmed" | "closed" | "conflict" | "expired" };
+    | { decision: Refusal | "pending" | "unconfirmed" | "conflict" | "expired" };
 
 const outcomes: Admission[] = ["accepted", "duplicate", "expired", "closed", "conflict", "fenced", "stopped"];
 export function sandboxClient(url: string, secret: string, forwarded = false) {
@@ -64,7 +64,7 @@ export function sandboxClient(url: string, secret: string, forwarded = false) {
         async execute(route: Route, request: ToolRequest): Promise<Delivery> {
             const result = await post("/tools", { route, request }) as Delivery;
             if (result.decision === "inline" ? typeof result.reply?.text === "string" && typeof result.reply.isError === "boolean"
-                : ["pending","fenced","stopped","unavailable","expired","closed","conflict","unconfirmed"].includes(result.decision))
+                : ["pending","fenced","stopped","unavailable","expired","conflict","unconfirmed"].includes(result.decision))
                 return result;
             throw Error("Invalid dispatch response");
         },
@@ -85,10 +85,11 @@ export function workspaceChannel(transport: WorkspaceTransport) {
         return result;
     }
     return {
-        async take(lease: SessionLease, signal: AbortSignal | undefined, budget: number) {
+        async take(lease: SessionLease, signal: AbortSignal | undefined, budget: number, canSend: () => boolean) {
             const until = performance.now() + budget;
             while (performance.now() < until) {
                 signal?.throwIfAborted();
+                if (!canSend()) return;
                 if (batch && batch.expires > performance.now() && batch.numbers.length)
                     return { id: batch.numbers.pop()!, route: batch.route };
                 preparing ??= refill(lease).finally(() => { preparing = undefined; });

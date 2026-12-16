@@ -93,7 +93,7 @@ try {
                 assert.equal(lease.sessionId, sessionId);
                 const stop = AbortSignal.timeout(15000);
                 const storage = await KafkaSessionStorage.open(pool, writer, lease, stop);
-                const jobs = new SessionJobs(pool, lease, () => assert.fail("Lost lease"));
+                const jobs = new SessionJobs(pool, lease, () => assert.fail("Lost lease"), () => true);
                 let admitted = false;
                 const probe = defineExtension({
                     name: "probe",

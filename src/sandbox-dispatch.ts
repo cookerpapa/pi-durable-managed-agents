@@ -11,6 +11,39 @@ type Batch = { owner: SessionLease; allocation: string; expires: number; activat
 const maxNumbers = 262144;
 const maxPerLease = batchSize * 4;
 
+// Each command gets one new primary snapshot. The Task memo may still be in Kafka.
+const authorizeCommand = `
+    SELECT t.workspace_snapshot AS workspace, x.instance_id AS instance,
+      CASE
+        WHEN pg_is_in_recovery() OR f.session_id IS NULL OR t.id IS NULL OR t.lease_until<=clock_timestamp()
+            THEN 'fenced'
+        WHEN m.user_id IS NULL OR w.workspace_id IS NULL
+            OR pma_platform.workspace_choice(s) IS DISTINCT FROM t.workspace_snapshot THEN 'stopped'
+        WHEN r.kind<>'"pi.tool"' OR (op.memo IS NOT NULL AND NOT (op.memo @> jsonb_build_object(
+                'id',q.operation_id,'epoch',q.epoch::text,'commandHash',q.digest,
+                'deadline',(extract(epoch FROM q.due)*1000)::bigint)))
+            OR EXISTS (SELECT FROM pma_platform.tool_operations o WHERE o.session_id=q.session_id
+                AND (o.task_id=q.task_id OR o.operation_id=q.operation_id)) THEN 'conflict'
+        WHEN x.instance_id IS NULL THEN 'unavailable'
+        WHEN q.due IS NULL OR q.due<=clock_timestamp() THEN 'expired'
+        ELSE 'guest'
+      END AS decision
+    FROM (VALUES ($1::uuid,$2::bigint,$3::uuid,$4::timestamptz,$5::text,$6::uuid,$7::uuid,$8::bigint,$9::uuid,$10::text))
+        q(session_id,epoch,lease_id,due,backend,storage,allocation,task_id,operation_id,digest)
+    LEFT JOIN pma_platform.session_fencing f ON f.session_id=q.session_id AND f.epoch=q.epoch
+        AND NOT f.epoch_reserved AND f.retired_at IS NULL
+    LEFT JOIN pma_platform.turns t ON t.session_id=q.session_id AND t.lease_id=q.lease_id AND t.state='running'
+    LEFT JOIN pma_platform.sessions s ON s.session_id=q.session_id
+    LEFT JOIN pma_platform.tenant_members m ON m.tenant_id=s.tenant_id AND m.user_id=s.assigned_user_id AND m.disabled_at IS NULL
+    LEFT JOIN pma_platform.workspaces w ON w.workspace_id=s.workspace_id AND w.tenant_id=s.tenant_id
+        AND w.assigned_user_id=s.assigned_user_id AND w.deleted_at IS NULL AND w.storage_pool_id=q.storage
+    LEFT JOIN pma_platform.sandbox_turn_uses u ON u.turn_id=t.id AND u.allocation_id=q.allocation AND u.release_at IS NULL
+    LEFT JOIN pma_platform.workspace_allocations x ON x.allocation_id=u.allocation_id AND x.backend_id=q.backend
+        AND x.workspace_id=w.workspace_id AND x.phase='ready' AND x.recheck_id IS NULL
+    LEFT JOIN pi_durable.tasks r ON r.session_id=q.session_id AND r.id=q.task_id
+    CROSS JOIN LATERAL (SELECT (r.record::json #> '{memos,pma.operation}')::jsonb AS memo) op
+`;
+
 async function within<T>(work: Promise<T>, ms: number) {
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -110,13 +143,15 @@ export function sandboxDispatch(
         // Nothing asynchronous may separate the lookup and consumption of the number.
         consume(id, grant);
         const { rows: [gate] } = await pool.query<{
-            decision: "guest" | "closed" | "stopped" | "fenced" | "expired" | "unavailable" | "conflict";
+            decision: "guest" | "stopped" | "fenced" | "expired" | "unavailable" | "conflict";
             workspace: WorkspaceChoice;
             instance: string;
-        }>("SELECT * FROM pma_platform.check_sandbox_dispatch($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", [
-            sessionId, taskId, id, epoch, leaseId, new Date(deadline), Buffer.from(address.commandHash, "hex"),
-            backend, storage.poolId, route.allocation,
-        ]);
+        }>({
+            name: "pma-workspace-command",
+            text: authorizeCommand,
+            values: [sessionId, epoch, leaseId, new Date(deadline), backend, storage.poolId, route.allocation,
+                taskId, id, address.commandHash],
+        });
         if (gate.decision !== "guest") return { decision: gate.decision };
         const target = { allocation: route.allocation, instance: gate.instance };
         const notice = grant.activated

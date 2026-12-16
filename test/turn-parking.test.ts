@@ -145,7 +145,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         });
         const jobs = new SessionJobs(pool, lease, () => {
             throw Error("refused");
-        });
+        }, () => true);
         const open = async (recover: boolean) => {
             const db = await PostgresStorage.open(pool, a.sessionId, lease);
             const owner = await openHarness(db, { extensions: [jobs.extension()] });
@@ -213,7 +213,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const requests: ToolRequest[] = [];
         let preparations = 0;
         const open = async (claim: typeof lease) => {
-            const jobs = new SessionJobs(pool, claim, () => { throw Error("refused"); });
+            const jobs = new SessionJobs(pool, claim, () => { throw Error("refused"); }, () => true);
             return openHarness(await PostgresStorage.open(pool, a.sessionId, claim), {
                 extensions: [jobs.extension(), sandboxTools(jobs, {
                     async prepare() {
@@ -263,9 +263,43 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         }
     });
 
+    it.each(["before prepare", "during prepare", "during memo"] as const)(
+        "blocks a new workspace send when the local grant closes %s", async (phase) => {
+            const { claim, request } = await claimJob();
+            let live = phase !== "before prepare";
+            const jobs = new SessionJobs(pool, claim, () => { throw Error("unexpected refusal"); }, () => live);
+            let prepares = 0, sends = 0, writes = 0;
+            const channel = workspaceChannel({
+                async prepare() {
+                    prepares++;
+                    if (phase === "during prepare") live = false;
+                    return { decision: "ready", numbers: [randomUUID()],
+                        route: { allocation: randomUUID(), boot: randomUUID(), backend: "test" } };
+                },
+                async execute() { sends++; return { decision: "pending" }; },
+            });
+            const api = {
+                taskId: request.address.taskId,
+                now: Date.now,
+                async memo(...args: unknown[]) {
+                    if (args.length === 2) return;
+                    writes++;
+                    if (phase === "during memo") live = false;
+                    return args[1];
+                },
+            } as unknown as Parameters<SessionJobs["workspace"]>[0];
+            expect(await jobs.workspace(api, context, 30000, request.command, channel)).toMatchObject({
+                isError: true, output: [{ text: expect.stringContaining("No command was sent") }],
+            });
+            expect(prepares).toBe(phase === "before prepare" ? 0 : 1);
+            expect(writes).toBe(phase === "during memo" ? 1 : 0);
+            expect(sends).toBe(0);
+        },
+    );
+
     it("reentering a memoized workspace Task cannot spend a second number after losing the response", async () => {
         const { claim, request } = await claimJob();
-        const jobs = new SessionJobs(pool, claim, () => { throw Error("refused"); });
+        const jobs = new SessionJobs(pool, claim, () => { throw Error("refused"); }, () => true);
         let prepares = 0, sends = 0, stored: unknown;
         const channel = workspaceChannel({
             async prepare() {
