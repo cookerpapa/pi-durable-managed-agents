@@ -1,0 +1,13 @@
+# 7. Collect model usage in CLIProxyAPI
+
+Accepted 2026-12-16
+
+The platform already sends OpenAI Responses requests through a private CLIProxyAPI (CPA). Use the [standard v8.1.25 release](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.25) for deployments that want usage events. The existing Worker authorizes managed Sessions. The gateway handles credentials, routing, protocol translation and upstream retries. Keep the upstream binary unmodified.
+
+A separate HTTP hop would add a failure point and could still miss CPA's internal retries. The built-in usage queue is volatile and can contain credentials. In local tests Pi generated two answers and a compaction consuming 110, 210 and 60 tokens. Grouping by provider session missed the 60. The [native plugin contract](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.25/sdk/pluginabi/types.go) supports metadata-only interception and identifies upstream executions separately from the incoming HTTP trace. Use that contract and the existing Kafka infrastructure with [librdkafka 2.8.0](https://github.com/confluentinc/librdkafka/releases/tag/v2.8.0). The proxy, broker and plugin are trusted infrastructure. The plugin is an observer. Plugin errors cannot be relied on to reject model requests.
+
+When enabled, the Worker uses the same lease and membership check to obtain the tenant, assigned user and Session. At each HTTP attempt it adds an opaque request ID and purpose. Only the configured private model endpoint may receive this metadata. The plugin clears the internal header, retains a bounded correlation by CPA trace ID and sends only allowlisted facts on a separate topic. A normal completion has one event per upstream execution. An unsuccessful request may have a separate terminal marker, including cancellation without a usage callback. A marker has no token counters. Deduplicate attempts by execution ID and terminal markers by request ID.
+
+Usage is best effort. No model call waits for Kafka or requires another PG transaction. Missing usage remains unknown. A full queue, a missing callback, eviction, or a crash before delivery may leave gaps. In isolated trials forcibly terminating CPA just after a reply lost an undelivered event. The Session log, projection, native usage and Turn settlement are unchanged. This feed alone cannot decide customer charges or whether a reply was admitted after fencing.
+
+Disable Worker tagging before removing the gateway plugin. Events are independent versioned JSON and can be drained up to the topic retention limit. Existing deployments can keep the portable binary with tagging off. See the [operator guide](../model-gateway.md).

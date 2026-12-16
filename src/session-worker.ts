@@ -41,6 +41,7 @@ type WorkerOptions = {
     kafka?: KafkaWriter;
     live?: WorkerPreviewOptions;
     models: Models;
+    usageProxy?: string;
     agent: AgentChange;
     extensions?: readonly Extension[];
     skills?: SkillAccess;
@@ -361,11 +362,13 @@ export function startSessionWorker(options: WorkerOptions) {
                     const live = sessions.get(sessionId);
                     if (!live || live.stop || live.abort.signal.aborted) return false;
                     const result = await options.pool.query(`
-                        SELECT FROM pma_platform.sessions s JOIN pma_platform.turns t USING(session_id)
+                        SELECT s.tenant_id, s.assigned_user_id FROM pma_platform.sessions s JOIN pma_platform.turns t USING(session_id)
                         WHERE s.session_id=$1 AND t.lease_id=$2 AND t.lease_until>clock_timestamp()
                           AND t.state='running' AND NOT t.stop_requested AND pma_platform.available(s)
                     `, [sessionId, live.leaseId]);
-                    if (result.rowCount && !live.stop && !live.abort.signal.aborted && sessions.get(sessionId) === live) return true;
+                    if (result.rowCount && !live.stop && !live.abort.signal.aborted && sessions.get(sessionId) === live) {
+                        return options.usageProxy ? { ...result.rows[0], sessionId, proxy: options.usageProxy } : true;
+                    }
                     stopWork(live);
                     return false;
                 }) : models;

@@ -307,6 +307,7 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         sessionExtensions:sandbox ? jobs=>[sandboxTools(jobs,sandbox)] : undefined,
         pool,
         models,
+        usageProxy: process.env.PMA_CPA_USAGE === "true" ? baseUrl : undefined,
         kafka,
         agent: { model: { provider: selected.provider, modelId } },
         schedulerUrl: required("PMA_SCHEDULER_URL"),

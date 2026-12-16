@@ -353,6 +353,8 @@ Build the Worker image with `docker build -t pma-session-worker .`. The image st
 
 The scheduler listens at `PMA_SCHEDULER_HOST` and `PMA_SCHEDULER_PORT`, defaulting to `127.0.0.1:8318`. For separate containers, bind it on the private network. Set the Worker’s `PMA_SCHEDULER_URL` to its `/worker` WebSocket address, and configure `PMA_PROXY_BASE_URL`, `PMA_PROXY_API_KEY_FILE` and `PMA_MODEL_ID` for the model provider. The Worker defaults to four Harness slots and thirty seconds each for `PMA_LEASE_SECONDS` and `PMA_DRAIN_SECONDS`.
 
+For optional model usage events, the [private CLIProxyAPI gateway](docs/model-gateway.md) publishes directly to a separate Kafka topic. Worker tagging is off by default. [Decision 7](docs/adr/0007-model-gateway.md) explains the failure boundary.
+
 Each wake can claim up to `PMA_WORKER_CLAIM_BATCH` Sessions, eight by default, bounded by the Worker's free Harness slots. A physical Session can hold one Turn lease. The Session's Kafka writer epoch lives in `pma_platform.session_fencing`. The Worker reports the claimed Sessions and its new available capacity after each claim.
 
 The scheduler and Worker read the pending queue in `(created_at, session_id)` order. The partial index `platform_turns_queued` covers only queued Turns. A Worker with a preferred Session first tries to lock that Session, then fills any remaining slots from the queue in the same transaction. Both steps skip locked Sessions and exclude those already held locally. The transaction rechecks eligibility under the Session locks before granting leases. Direct PostgreSQL mode also considers abandoned running Turns in creation order. Kafka recovery waits for the projected fence.

@@ -1,4 +1,5 @@
 import { createAssistantMessageEventStream, type Model, type Api, type AssistantMessage } from "@earendil-works/pi-ai";
+import { gatewayArguments, type ModelOwner } from "./model-gateway.ts";
 import type { Models } from "@earendil-works/pi-ai/models";
 
 function withoutToolCalls(message: AssistantMessage): AssistantMessage {
@@ -74,14 +75,16 @@ function denied(model: Model<Api>): AssistantMessage {
     };
 }
 
-export function withCompleteToolCalls(models: Models, streamText = true, allowed?: () => Promise<boolean>): Models {
+export function withCompleteToolCalls(models: Models, streamText = true, allowed?: () => Promise<boolean | ModelOwner>): Models {
     return new Proxy(models, {
         get(target, key) {
             const value = Reflect.get(target, key, target);
             if (typeof value !== "function") return value;
             if (key === "stream" || key === "streamSimple" || key === "streamDeferred") {
                 return (...args: unknown[]) => {
-                    const start = () => completeToolStream(Reflect.apply(value, target, args), streamText);
+                    const start = (owner: true | ModelOwner = true) => completeToolStream(
+                        Reflect.apply(value, target, owner === true ? args : gatewayArguments(owner, key, args)), streamText,
+                    );
                     if (!allowed) return start();
                     const stream = createAssistantMessageEventStream();
                     const abort = () =>
@@ -89,7 +92,7 @@ export function withCompleteToolCalls(models: Models, streamText = true, allowed
                     void allowed()
                         .then(async (ok) => {
                             if (!ok) return abort();
-                            const source = start();
+                            const source = start(ok);
                             for await (const event of source) stream.push(event);
                             stream.end(await source.result());
                         })
@@ -99,8 +102,10 @@ export function withCompleteToolCalls(models: Models, streamText = true, allowed
             }
             if (key === "complete" || key === "completeSimple" || key === "fetchDeferred") {
                 return async (...args: unknown[]) => {
-                    if (allowed && !(await allowed())) return denied(args[0] as Model<Api>);
-                    return completeResponse(await Reflect.apply(value, target, args));
+                    const owner = allowed ? await allowed() : true;
+                    if (!owner) return denied(args[0] as Model<Api>);
+                    return completeResponse(await Reflect.apply(value, target,
+                        owner === true ? args : gatewayArguments(owner, key, args)));
                 };
             }
             return value.bind(target);
