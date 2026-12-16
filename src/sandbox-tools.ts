@@ -1,4 +1,4 @@
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, type LiveState } from "@earendil-works/pi-durable";
 import { DEFAULT_IMAGE_LIMITS, imageLimits } from "@earendil-works/pi-durable/tools";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
@@ -37,6 +37,12 @@ const descriptions = {
     edit: "Replace exactly one occurrence of oldText with newText in a UTF-8 file.",
 };
 const names = Object.keys(parameters) as (keyof typeof parameters)[];
+
+export function deferWorkspaceProgress(live: LiveState | undefined): boolean {
+    return !!live?.tools?.length && !live.generation && !live.compactions?.length && !live.nestedTools?.length &&
+        live.tools.every(slot => !slot.unoffered && Object.hasOwn(parameters, slot.name));
+}
+
 const uuid = Type.String({ pattern: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" });
 const epoch = Type.String({ pattern: "^[1-9][0-9]{0,18}$" });
 const envelope = Type.Object(

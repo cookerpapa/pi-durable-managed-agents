@@ -2,12 +2,13 @@ import { EventEmitter, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai/models";
-import { createRegistry, defineExtension, hook, GenerationTask, LiveDoc, ROOT_CONVERSATION_ID, type Harness, type Wake, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, hook, GenerationTask, LiveDoc, ROOT_CONVERSATION_ID, type Harness, type LiveState, type Wake, type AgentChange, type ConversationId, type Extension } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 import { WebSocket } from "ws";
 import type { KafkaWriter } from "./kafka-writer.ts";
 import { KafkaSessionStorage, REFRESH_GROWTH_BYTES } from "./kafka-storage.ts";
 import { workspaceContext } from "./workspace-context.ts";
+import { deferWorkspaceProgress } from "./sandbox-tools.ts";
 import { openAgentHarness } from "./agent-harness.ts";
 import { withCompleteToolCalls } from "./complete-tool-calls.ts";
 import { EntryHistoryCache } from "./entry-history-cache.ts";
@@ -62,6 +63,7 @@ type OwnedSession = PressureSlot & {
     stop: boolean;
     reply: boolean;
     settlementHint?: boolean;
+    deferProgress?: boolean;
     short?: ShortToolWaits;
     heartbeat?: () => void;
     freezeMail?: () => void;
@@ -400,10 +402,10 @@ export function startSessionWorker(options: WorkerOptions) {
                 });
                 harness = await openAgentHarness(storage, {
                     models: authorizedModels, registry, onWake: onWake(lease.sessionId),
-                    settings: {
+                    settings: () => ({
                         steeringMode: "all", followUpMode: "one-at-a-time",
-                        progress: { partialIntervalMs: 250, persistWithinMs: 0 },
-                    },
+                        progress: { partialIntervalMs: 250, persistWithinMs: sessions.get(sessionId)?.deferProgress ? 100 : 0 },
+                    }),
                 }, context);
                 stats.harnessOpens++;
             }
@@ -428,7 +430,13 @@ export function startSessionWorker(options: WorkerOptions) {
                     preview?.advance(publication);
                     delivery.observe(publication);
                     owner.short?.observe(publication);
-                    for (const change of publication.changes) if (change.type === "task") waits.observe(change.value);
+                    for (const change of publication.changes) {
+                        if (change.type === "task") waits.observe(change.value);
+                        if (change.type === "document" && change.conversationId === ROOT_CONVERSATION_ID &&
+                            change.record.kind === LiveDoc.definition.kind) {
+                            owner.deferProgress = deferWorkspaceProgress(change.kind === "retire" ? undefined : change.value as LiveState);
+                        }
+                    }
                     if (publication.changes.some((change) => change.type === "task" && change.value.state.status === "terminal")) {
                         // The publishing task still counts as active until its invocation unwinds.
                         setImmediate(() => events.emit("progress"));

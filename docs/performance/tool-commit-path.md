@@ -44,6 +44,6 @@ A shorter deadline exposed the difference. With 300 ms allowed and takeover afte
 
 ## Selected setting
 
-The shared Kafka writer now uses `linger.ms=0`. Idempotence, all-ISR acknowledgments, Session partitioning and the wait for the delivery offset remain in place. The Worker retains `persistWithinMs=0` and the pre-dispatch operation memo. Sustained multi-Worker testing on a host with adequate cooling remains open.
+This experiment selected `linger.ms=0`, retained `persistWithinMs=0` and kept the pre-dispatch operation memo. Idempotence, all-ISR acknowledgments, Session partitioning and the wait for the delivery offset remain in place. A [later multi-Worker experiment](workspace-progress.md) adjusted the progress window during workspace tool rounds.
 
 A post-change smoke run used the maintained runtime with one Worker, 96 Sessions and a 17-second measurement. Commit P95 was 2.20 ms and tool start P95 was 12.30 ms. Across ramp, warmup, measurement and drain, 21,711 native batches matched the projection cursor and 655 dispatches produced 655 tool results. A separate process-kill check recovered the same operation metadata under a new lease. A previously admitted request returned duplicate. A never-admitted request whose deadline had passed produced no dispatch.

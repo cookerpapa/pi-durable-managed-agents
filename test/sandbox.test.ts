@@ -9,6 +9,7 @@ import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { connectKafkaWriter } from "../src/kafka-writer.ts";
 import { runKafkaProjector } from "../src/kafka-projector.ts";
 import { createModels } from "@earendil-works/pi-ai/models";
+import type { CompactionResult, LiveState, TaskId } from "@earendil-works/pi-durable";
 import {
     fauxProvider,
     fauxAssistantMessage as msg,
@@ -19,8 +20,22 @@ import { createAccountServer } from "../src/account-api.ts";
 import { provisionUser } from "../src/authentication.ts";
 import { boxliteProvider } from "../src/boxlite.ts";
 import { WorkspaceStorage } from "../src/workspace-storage.ts";
-import { sandboxTools } from "../src/sandbox-tools.ts";
+import { deferWorkspaceProgress, sandboxTools } from "../src/sandbox-tools.ts";
 import { sandboxClient, startSandboxService } from "../src/sandbox-service.ts";
+
+it("only defers progress during a pure workspace tool round", () => {
+    const slot = (name: string) => ({ name, callId: id(), status: "pending" as const });
+    const tools = ["bash", "read", "edit", "write"].map(slot);
+    expect(deferWorkspaceProgress({ tools })).toBe(true);
+    const immediate: (LiveState | undefined)[] = [
+        undefined, {}, { tools: [] }, { tools: [...tools, slot("subagent")] },
+        { tools: [{ ...slot("bash"), unoffered: true }] },
+        { tools, generation: { attempt: 1 } },
+        { tools, compactions: [{ taskId: 3 as TaskId<CompactionResult>, trigger: "threshold", blocking: false, attempt: 1 }] },
+        { tools, nestedTools: [{ ...slot("bash"), parentCallId: id(), parentTaskId: 3 as TaskId, taskId: 4 as TaskId, arguments: {} }] },
+    ];
+    for (const live of immediate) expect(deferWorkspaceProgress(live)).toBe(false);
+});
 
 it("does not recreate a lost volume or adopt a replacement under the same workspace name", async () => {
     const root = await mkdtemp(join(tmpdir(), "volumes-"));

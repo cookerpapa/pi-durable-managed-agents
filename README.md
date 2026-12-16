@@ -210,7 +210,9 @@ Pi can submit multiple batches together. Each accepted batch receives its own se
 
 When a commit contains just one document delta, the adapter calls a PostgreSQL function to validate the document, append the revision and advance the Session counters in one round trip after acquiring the lease lock.
 
-The Worker streams text and thinking to Pi and forwards tool calls with the successful final model response. It sets `progress.partialIntervalMs` to 250 ms and `progress.persistWithinMs` to zero. Pi allows one partial commit in flight. A final response bypasses any remaining timer. The Worker publishes previews from committed changes, so Kafka acknowledgment precedes live display in Kafka mode. Projection can still reject a stale writer.
+The Worker streams text and thinking to Pi and forwards tool calls with the successful final model response. Pi samples partial responses every 250 ms with one commit in flight. A final response bypasses any remaining timer. The Worker publishes previews from committed changes, so Kafka acknowledgment precedes live display in Kafka mode. Projection can still reject a stale writer.
+
+During a round of workspace tools alone, the Worker gives Pi up to 100 ms to coalesce deferred progress with a result. Generation, compaction, nested calls and mixed rounds keep `progress.persistWithinMs` at zero. Task checkpoints and the operation memo still commit before dispatch. See [tool startup measurements](docs/performance/workspace-progress.md).
 
 ## Subagents
 

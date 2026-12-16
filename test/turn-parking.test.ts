@@ -2,13 +2,13 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage as msg, fauxProvider, fauxToolCall as call } from "@earendil-works/pi-ai/providers/faux";
-import { defineExtension, defineTool, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { Pool } from "pg";
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { connectKafkaWriter } from "../src/kafka-writer.ts";
 import { runKafkaProjector } from "../src/kafka-projector.ts";
 import { Type } from "typebox";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     agentControl, listAgents, migratePostgres,
     historyVersion,
@@ -35,7 +35,7 @@ import { PostgresStorage } from "../src/storage.ts";
 import { installMcp } from "../src/mcp-tools.ts";
 import { SessionJobs, deliverReplies } from "../src/tool-replies.ts";
 import { sandboxTools } from "../src/sandbox-tools.ts";
-import { workspaceChannel } from "../src/sandbox-protocol.ts";
+import { workspaceChannel, type WorkspaceTransport } from "../src/sandbox-protocol.ts";
 import { commandHash } from "../src/tool-executor.ts";
 
 const url = process.env.PMA_TEST_DATABASE_URL;
@@ -503,7 +503,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             if (hooks.loseDispatchAck) throw Error("Dispatch confirmation lost");
             await hooks.beforeAck(address);
         });
-        const addWorker = (maxSessions = 1, tokensPerSecond = 1_000_000) => {
+        const addWorker = (maxSessions = 1, tokensPerSecond = 1_000_000, workspace?: WorkspaceTransport) => {
             const faux = fauxProvider({ tokensPerSecond });
             const models = createModels();
             models.setProvider(faux.provider);
@@ -520,6 +520,7 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                 underMemoryPressure: () => hooks.pressure,
                 memoryCheckMs: 40,
                 sessionExtensions: (jobs) => [
+                    ...(workspace ? [sandboxTools(jobs, workspace)] : []),
                     defineExtension({
                         name: "fake",
                         tools: [
@@ -571,6 +572,55 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             ? record.writes.flatMap(write => write.type === "task" && write.value.kind === "pi.tool" ? [write.value] : [])
             : []);
     }
+
+    it("defers workspace progress across warm claims and confirms each operation before dispatch", async () => {
+        const { addWorker, writer, records, errors } = await lab();
+        const opened = vi.spyOn(Harness, "open");
+        const progress = () => {
+            const settings = opened.mock.calls.at(-1)?.[1].settings;
+            return (typeof settings === "function" ? settings() : settings)?.progress;
+        };
+        const confirmed: ProjectionRecord[] = [];
+        const publish = writer.publish;
+        writer.publish = async record => {
+            const ack = await publish(record);
+            confirmed.push(records[Number(ack.offset)]);
+            return ack;
+        };
+        const sent: { progress?: number; saved: unknown; id: string }[] = [], text: unknown[] = [];
+        const { faux, worker } = addWorker(1, 1_000_000, {
+            async prepare() {
+                return { decision: "ready", route: { backend: "test", allocation: randomUUID(), boot: randomUUID() },
+                    numbers: [randomUUID(), randomUUID()] };
+            },
+            async execute(_route, { address }) {
+                const task = toolWrites(confirmed).findLast(t => t.id === address.taskId);
+                sent.push({ progress: progress()?.persistWithinMs, saved: task?.memos?.["pma.operation"], id: address.id });
+                return { decision: "inline", reply: { text: "ok", isError: false } };
+            },
+        });
+        const a = target();
+        try {
+            for (const content of ["first", "again"]) {
+                const bash = () => call("bash", { command: "pwd" });
+                faux.setResponses([msg([bash(), bash()], { stopReason: "toolUse" }), () => {
+                    text.push(progress());
+                    return msg("done");
+                }]);
+                const letter = await start(a, content);
+                await expect.poll(() => mail.status(a, letter.id)).toMatchObject({ submissionStatus: "done" });
+                await expect.poll(() => worker.activeSessions).toBe(0);
+            }
+            expect(worker.stats).toMatchObject({ harnessOpens: 1, warmHarnessHits: 1 });
+            expect(sent).toHaveLength(4);
+            expect(new Set(sent.map(item => item.id)).size).toBe(4);
+            for (const item of sent) expect(item).toMatchObject({ progress: 100, saved: { id: item.id } });
+            expect(text).toEqual(Array(2).fill({ partialIntervalMs: 250, persistWithinMs: 0 }));
+            expect(errors).toEqual([]);
+        } finally {
+            opened.mockRestore();
+        }
+    });
 
     it.each(["stop", "lease", "reserved", "deadline"] as const)(
         "guards direct agent execution against %s before the first projected Task",
