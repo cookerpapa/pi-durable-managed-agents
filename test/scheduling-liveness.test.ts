@@ -7,11 +7,10 @@ import { defineExtension, defineTool, ROOT_CONVERSATION_ID } from "@earendil-wor
 import { Pool } from "pg";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { migratePostgres, PlatformMailbox, PlatformTurns, SessionLeases, startSessionWorker, startWakeScheduler } from "../src/index.ts";
 import { pendingKafkaFences } from "../src/session-leases.ts";
 import { startFencePublisher } from "../src/fence-publisher.ts";
-import { inTransaction } from "../src/postgres.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
 import { PartitionProjection, type ProjectionRecord } from "../src/postgres-projector.ts";
 
@@ -50,6 +49,57 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
         });
     }
 
+    it.each(["stop", "lost settlement hint"])("checks after registration and handles %s", async scenario => {
+        const address = target();
+        await admit(address);
+        const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+        await once(server, "listening");
+        const info = server.address();
+        if (!info || typeof info === "string") throw Error("Expected TCP port");
+        const joined = once(server, "connection");
+        const scan = vi.spyOn(PlatformMailbox.prototype, "pendingWork");
+        const state = vi.spyOn(PlatformTurns.prototype, "leaseState");
+        const claims = vi.spyOn(pool, "query");
+        const models = createModels(), faux = fauxProvider({ tokensPerSecond: 100000 });
+        models.setProvider(faux.provider);
+        faux.setResponses([fauxAssistantMessage("done")]);
+        const errors: unknown[] = [];
+        const worker = startSessionWorker({
+            pool, models, agent, secret, maxSessions: 1, leaseMs: 30_000,
+            schedulerUrl: "ws://127.0.0.1:" + info.port + "/worker", onError: error => errors.push(error),
+        });
+        try {
+            const [peer] = await joined as [WebSocket];
+            expect(String((await once(peer, "message"))[0])).toBe("ready:1");
+            peer.send("wake");
+            const claim = String((await once(peer, "message"))[0]);
+            expect(claim).toBe("claimed:1:" + address.sessionId + "@1");
+            expect(claims.mock.calls.map(([stmt]) => String(stmt))).toEqual([
+                "SELECT * FROM pma_platform.claim_turns($1,$2,$3,$4,$5)",
+            ]);
+            peer.send("registered:2");
+            const turns = new PlatformTurns(pool);
+            if (scenario === "stop") {
+                const turn = (await turns.active(address.sessionId))!;
+                await turns.requestStop(address.sessionId, turn.id);
+            }
+            await delay(15);
+            expect(scan).not.toHaveBeenCalled();
+            expect(faux.state.callCount).toBe(0);
+            peer.send("registered:1");
+            await expect.poll(() => worker.activeSessions, { timeout: 2500 }).toBe(0);
+            expect(scan).toHaveBeenCalledOnce();
+            expect(state).toHaveBeenCalledOnce();
+            expect(faux.state.callCount).toBe(scenario === "stop" ? 0 : 1);
+            expect(await turns.active(address.sessionId)).toBeUndefined();
+            expect(errors).toEqual([]);
+        } finally {
+            vi.restoreAllMocks();
+            await worker.stop(500);
+            await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+    });
+
     it("expires only the wake estimate even when A keeps answering pings", async () => {
         await admit(target());
         const scheduler = await startWakeScheduler({ databaseUrl, secret, pollMs: 60_000, claimTimeoutMs: 120, heartbeatMs: 40 });
@@ -69,8 +119,8 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
             const winner = await leases.claimNext();
             expect(winner).toBeDefined();
             expect(await leases.claimNext()).toBeUndefined();
-            a.send("claimed:");
-            b.send("claimed:" + winner!.sessionId + "@" + winner!.epoch);
+            a.send("claimed:1:");
+            b.send("claimed:1:" + winner!.sessionId + "@" + winner!.epoch);
         } finally {
             a.terminate();
             b.terminate();
@@ -78,19 +128,35 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
         }
     });
 
-    it("releases a stalled claim lock and rejects the old transaction without taking down the Worker", async () => {
+    it("rolls back a stalled single-statement claim and releases its locks", async () => {
         const address = target();
         await admit(address);
-        const leases = new SessionLeases(pool, 30_000);
-        await expect(inTransaction(pool, "claim", async (client) => {
-            const { rows } = await client.query("SHOW idle_in_transaction_session_timeout");
-            expect(rows[0].idle_in_transaction_session_timeout).toBe("10s");
-            await client.query("SET LOCAL idle_in_transaction_session_timeout='150ms'");
-            await client.query("SELECT * FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE", [address.sessionId]);
+        const slow = new Pool({ connectionString: databaseUrl, statement_timeout: 250, application_name: "stalled" });
+        const gate = await pool.connect();
+        const key = Math.floor(Math.random() * 1_000_000_000);
+        await pool.query(`
+            CREATE FUNCTION block_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(${key}); RETURN NEW; END $$;
+            CREATE TRIGGER stall BEFORE UPDATE OF state ON pma_platform.turns
+            FOR EACH ROW WHEN (current_setting('application_name')='stalled') EXECUTE FUNCTION block_claim()
+        `);
+        try {
+            await gate.query("SELECT pg_advisory_lock($1)", [key]);
+            const failed = expect(new SessionLeases(slow, 30000, undefined, "topic").claimNext())
+                .rejects.toMatchObject({ code: "57014" });
+            await expect.poll(async () => (await pool.query(
+                "SELECT FROM pg_locks WHERE locktype='advisory' AND objid=$1 AND NOT granted", [key],
+            )).rowCount).toBe(1);
+            const leases = new SessionLeases(pool, 30_000, undefined, "topic");
             expect(await leases.claimNext()).toBeUndefined();
-            await expect.poll(async () => (await leases.claimNext())?.sessionId).toBe(address.sessionId);
-        })).rejects.toMatchObject({ code: "25P03" });
-        expect((await pool.query("SELECT state FROM pma_platform.turns")).rows).toEqual([{ state: "running" }]);
+            await failed;
+            expect((await pool.query("SELECT FROM pi_durable.sessions")).rowCount).toBe(0);
+            expect((await leases.claimNext())?.sessionId).toBe(address.sessionId);
+        } finally {
+            await gate.query("SELECT pg_advisory_unlock($1)", [key]);
+            gate.release();
+            await slow.end();
+        }
     });
 
     it("removes a silent socket and keeps same-epoch hints routed during reconnect", async () => {
@@ -103,8 +169,8 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
             silent.send("ready:1");
             await expect.poll(() => scheduler.listening).toBe(true);
             for (const socket of [current, old]) {
-                socket.send("owned:" + id + "@7");
-                expect(String((await once(socket, "message"))[0])).toBe("session:" + id);
+                socket.send("owned:42:" + id + "@7");
+                expect(String((await once(socket, "message"))[0])).toBe("registered:42");
             }
             const hint = once(current, "message");
             await pool.query("SELECT pg_notify('pma_turn_ready',$1)", [JSON.stringify([[id, 1]])]);

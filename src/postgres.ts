@@ -28,7 +28,7 @@ export class SessionQueries {
 
 export async function inTransaction<T>(
     pool: Pool,
-    mode: "write" | "snapshot" | "projection" | "claim",
+    mode: "write" | "snapshot" | "projection",
     work: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
     const client = await pool.connect();
@@ -47,9 +47,6 @@ export async function inTransaction<T>(
         let result: T;
         try {
             if (mode === "write") await client.query("SET LOCAL synchronous_commit = on");
-            if (mode === "claim") await client.query(
-                "SET LOCAL synchronous_commit = on; SET LOCAL statement_timeout = '10s'; SET LOCAL idle_in_transaction_session_timeout = '10s'",
-            );
             if (mode === "projection") await client.query(
                 "SET LOCAL synchronous_commit = off; SET LOCAL pma.projecting = 'on'; SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '10s'",
             );
@@ -82,13 +79,14 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; worker_queries: boolean; dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; claim_turns: boolean; worker_queries: boolean; dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.schedules') IS NOT NULL AS schedules,
                 to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
                 to_regprocedure('pma_platform.run_agent_tool(uuid,bigint,jsonb,bigint,uuid,json)') IS NOT NULL AS "agentCommands",
                 to_regclass('pma_platform.mcp_grants') IS NOT NULL AS mcp,
+                to_regprocedure('pma_platform.claim_turns(integer,uuid[],uuid,text,bigint)') IS NOT NULL AS claim_turns,
                 to_regprocedure('pma_platform.renew_worker_leases(uuid[],uuid[],bigint[],boolean[],boolean[],text,bigint)') IS NOT NULL AS worker_queries,
                 to_regprocedure('pma_platform.prepare_sandbox(uuid,bigint,uuid,text,uuid)') IS NOT NULL AS dispatch,
                 to_regclass('pma_platform.workspace_allocations') IS NOT NULL AS sandboxes,
@@ -206,6 +204,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             `);
             await client.query(await readFile(new URL("./tool-operations.sql", import.meta.url), "utf8"));
         }
+        if (!schema.claim_turns) await install("claim-turns");
         if (!schema.worker_queries) await install("worker-queries");
         if (!schema.mcp) await install("mcp");
         if (!schema.sandboxes) await install("sandbox");

@@ -15,6 +15,7 @@ export class SessionWakeNotifier {
     private readonly targets = new Map<string, [string, number | "reply"]>();
     private readonly windowMs: number;
     private mailOverflow = false;
+    private nextSend = 0;
     private timer?: ReturnType<typeof setTimeout>;
     private publishing?: Promise<void>;
     private closing?: Promise<void>;
@@ -52,8 +53,10 @@ export class SessionWakeNotifier {
 
     private schedule(): void {
         if (!this.dirty || this.timer || this.publishing || this.closing) return;
+        const wait = Math.max(0, Math.ceil(this.nextSend - performance.now()));
         this.timer = setTimeout(() => {
             this.timer = undefined;
+            this.nextSend = performance.now() + this.windowMs;
             this.dirty = false;
             const payload = this.mailOverflow ? MAIL_REFRESH_FRAME
                 : this.targets.size === 0 ? "" : JSON.stringify([...this.targets.values()]);
@@ -63,7 +66,7 @@ export class SessionWakeNotifier {
                 this.publishing = undefined;
                 this.schedule();
             });
-        }, this.windowMs);
+        }, wait);
     }
 
     private async publish(payload: string): Promise<void> {

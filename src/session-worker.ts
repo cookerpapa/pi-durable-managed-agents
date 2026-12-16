@@ -19,6 +19,7 @@ import { MAX_SESSION_CLAIM_BATCH, SessionLeaseLost, SessionLeases, type TurnClai
 import { chooseWaits, durableWait, memoryPressure, type PressureSlot } from "./worker-capacity.ts";
 import { deliverReplies, SessionJobs, ShortToolWaits } from "./tool-replies.ts";
 import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
+import { WorkerRegistration } from "./worker-registration.ts";
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
 import { BranchWaits } from "./branch-waits.ts";
@@ -60,6 +61,7 @@ type OwnedSession = PressureSlot & {
     assignment?: TurnClaim["managed"];
     stop: boolean;
     reply: boolean;
+    settlementHint?: boolean;
     short?: ShortToolWaits;
     heartbeat?: () => void;
     freezeMail?: () => void;
@@ -117,6 +119,7 @@ export function startSessionWorker(options: WorkerOptions) {
         storagePauses: 0, storageWaiting: 0, refreshSkips: 0, refreshFailures: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
     let socket: WebSocket | undefined;
+    let registration: WorkerRegistration | undefined;
     const previews = options.live && new WorkerPreviews(options.live, (lease, port) => {
         if (socket?.readyState === WebSocket.OPEN) socket.send(`live:${lease}:${port}`);
     }, options.onError);
@@ -224,12 +227,16 @@ export function startSessionWorker(options: WorkerOptions) {
         }
     }
 
+    let repairAgain = false;
     function repairHints(): void {
-        if (stopped || repairing || sessions.size === 0) return;
+        if (stopped || sessions.size === 0) return;
+        if (repairing) { repairAgain = true; return; }
+        repairAgain = false;
         // The snapshot holds the hint objects from these exact lease instances.
         const held = new Map([...sessions].map(([id, owner]) => [id, owner.mailHints]));
         repairing = loadHints(held).catch((error) => options.onError?.(error)).finally(() => {
             repairing = undefined;
+            if (repairAgain) repairHints();
         });
     }
 
@@ -445,6 +452,8 @@ export function startSessionWorker(options: WorkerOptions) {
 
             if (!settled && !owner.stop && !owner.reply) current.resume();
             let deadlineAt: number | undefined;
+            let probeAt: number | undefined;
+            let retryProbeMs = 100;
             while (!settled && !abort.signal.aborted) {
                 const observed = progress;
                 if (owner.stop) {
@@ -486,12 +495,22 @@ export function startSessionWorker(options: WorkerOptions) {
                     const wakeNow=current.wake();
                     if (owner.stop || owner.reply || observed !== progress || wakeNow.active) continue;
                     if (view.tasks.length===0) {
-                        owner.wait=undefined;
+                        owner.wait = undefined;
+                        probeAt ??= performance.now() + retryProbeMs;
+                        const remaining = probeAt - performance.now();
+                        if (!owner.settlementHint && remaining > 0) {
+                            await pause(remaining);
+                            continue;
+                        }
+                        owner.settlementHint = false;
                         const state = await turns.leaseState(lease, lease.turn.id);
                         if (state !== "running") {
                             settled = state === "completed";
                             break;
                         }
+                        retryProbeMs = Math.min(2_000, retryProbeMs * 2);
+                        probeAt = performance.now() + retryProbeMs;
+                        continue;
                     } else {
                         owner.wait=delivery.hasReservations ? undefined :
                             durableWait(view,wakeNow.at,owner.wait?.since ?? Date.now());
@@ -520,6 +539,8 @@ export function startSessionWorker(options: WorkerOptions) {
                     owner.wait=undefined;
                     current.resume();
                 }
+                probeAt = undefined;
+                retryProbeMs = 100;
                 if (owner.reclaim && !owner.short?.parking) {
                     owner.reclaim();
                     owner.reclaim=undefined;
@@ -579,7 +600,7 @@ export function startSessionWorker(options: WorkerOptions) {
         }
     }
 
-    async function claim(preferredSession?: string): Promise<string[]> {
+    async function claim(preferredSession?: string): Promise<void> {
         stats.claims++;
         const began = performance.now();
         // The single in-flight claim owns these locally free slots until it returns.
@@ -587,10 +608,12 @@ export function startSessionWorker(options: WorkerOptions) {
         const claimed = await leases.claimBatch(limit, [...sessions.keys()], preferredSession);
         if (stopped || retiring) {
             await Promise.all(claimed.map((lease) => leases.expire(lease)));
-            return [];
+            return;
         }
+        if (!claimed.length) { void registration?.claim([]); return; }
         const hints = new Map(claimed.map((lease) => [lease.sessionId, new MailHints()]));
-        const bootstrap = loadHints(hints);
+        const registered = registration?.claim(claimed) ?? Promise.resolve();
+        const bootstrap = registered.then(() => loadHints(hints));
         for (const lease of claimed) {
             history.begin(lease.sessionId);
             const abort = new AbortController();
@@ -610,25 +633,30 @@ export function startSessionWorker(options: WorkerOptions) {
                 offer();
             });
         }
-        return claimed.map((lease) => lease.sessionId + "@" + lease.epoch);
     }
 
     function connect(): void {
         if (stopped) return;
         const connection = new WebSocket(options.schedulerUrl, { headers: { Authorization: "Bearer " + options.secret } });
         socket = connection;
+        const routes = new WorkerRegistration(connection, Math.min(cadenceMs, 550), repairHints);
+        registration = routes;
         connection.on("open", () => {
-            for (const [id, owner] of sessions) connection.send("owned:" + id + "@" + owner.epoch);
+            if (stopped || connection !== socket) return;
+            void routes.reconnect([...sessions].map(([sessionId, owner]) => ({ sessionId, epoch: owner.epoch })));
             previews?.announce();
             history.advertise();
             idleHarnesses.advertise();
-            repairHints();
             offer();
         });
         connection.on("error", (error) => { if (!stopped) options.onError?.(error); });
         connection.on("message", (payload) => {
             const kind = payload.toString();
             if (stopped || connection !== socket) return;
+            if (kind.startsWith("registered:")) {
+                routes.confirm(Number(kind.slice("registered:".length)));
+                return;
+            }
             if (kind.startsWith("stop:")) {
                 const [,id,turn] = kind.split(":");
                 const owner=sessions.get(id);
@@ -655,7 +683,11 @@ export function startSessionWorker(options: WorkerOptions) {
                 return;
             }
             if (kind.startsWith("session:")) {
-                sessions.get(kind.slice("session:".length))?.events.emit("progress");
+                const owner = sessions.get(kind.slice("session:".length));
+                if (owner) {
+                    owner.settlementHint = true;
+                    owner.events.emit("progress");
+                }
                 return;
             }
             if (kind === MAIL_REFRESH_FRAME) {
@@ -677,16 +709,16 @@ export function startSessionWorker(options: WorkerOptions) {
             const preferred = kind.startsWith("wake:") ? kind.slice("wake:".length) : undefined;
             claiming = claim(preferred).catch((error) => {
                 options.onError?.(error);
-                return [];
-            }).then((ids) => {
-                if (socket?.readyState === WebSocket.OPEN) socket.send("claimed:" + ids.join(","));
+                void registration?.claim([]);
             }).finally(() => {
                 claiming = undefined;
                 offer();
             });
         });
         connection.on("close", () => {
+            routes.close();
             if (socket !== connection) return;
+            registration = undefined;
             socket = undefined;
             reported = 0;
             offered = false;

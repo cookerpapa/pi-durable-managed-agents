@@ -139,7 +139,7 @@ export class PlatformTurns {
     async pollSessions(limit: number, findClaimable: boolean, kafkaTopic?: string) {
         if (!findClaimable) return { claimable: [] };
         const { rows } = await this.pool.query<{ session_id: string }>(`
-            ${claimableTurns(kafkaTopic !== undefined, "poll")}
+            ${claimableTurns(kafkaTopic !== undefined)}
             ORDER BY t.created_at,t.session_id LIMIT $1
         `, [limit, storageBinding(kafkaTopic)]);
         return { claimable: rows.map((row) => row.session_id) };

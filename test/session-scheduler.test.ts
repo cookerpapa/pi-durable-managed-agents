@@ -476,20 +476,16 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
 
     it.each(["topic", undefined])("keeps scanning after a competing claim with Kafka topic %s", async topic => {
         for (let i = 0; i < 8; i++) await admit(target());
-        const slow = new Pool({ connectionString: databaseUrl, max: 1 });
+        const slow = new Pool({ connectionString: databaseUrl, max: 1, application_name: "delayed-claim" });
         const gate = await pool.connect();
         const key = Math.floor(Math.random() * 1_000_000_000);
-        // OFFSET is evaluated inside the statement snapshot, before the first row lock.
-        slow.on("connect", client => {
-            const query = client.query;
-            client.query = new Proxy(query, {
-                apply(fn, owner, args) {
-                    if (typeof args[0] === "string" && args[0].includes("SKIP LOCKED LIMIT $2"))
-                        args[0] += ` OFFSET (SELECT 0 FROM pg_advisory_xact_lock(${key}))`;
-                    return Reflect.apply(fn, owner, args);
-                },
-            });
-        });
+        // Pause the scan inside its snapshot, before locking the first candidate.
+        const { rows: [fn] } = await pool.query(`
+            SELECT pg_get_functiondef('pma_platform.claim_turns(integer,uuid[],uuid,text,bigint)'::regprocedure) AS sql
+        `);
+        const limit = "SKIP LOCKED LIMIT capacity-cardinality(chosen)";
+        await pool.query(fn.sql.replace(limit, () => limit + ` OFFSET CASE WHEN current_setting('application_name')='delayed-claim'
+            THEN (SELECT 0 FROM pg_advisory_xact_lock(${key})) ELSE 0 END`));
         try {
             await gate.query("SELECT pg_advisory_lock($1)", [key]);
             const delayed = new SessionLeases(slow, 30000, undefined, topic).claimBatch(4);
@@ -559,7 +555,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             expect(String((await wake)[0])).toBe("wake");
             const claimed = await new SessionLeases(pool, 30_000).claimBatch(8);
             expect(claimed).toHaveLength(8);
-            socket.send("claimed:" + claimed.map((lease) => lease.sessionId + "@" + lease.epoch).join(","));
+            socket.send("claimed:1:" + claimed.map((lease) => lease.sessionId + "@" + lease.epoch).join(","));
             socket.send("ready:8");
             await expect.poll(() => scheduler.waitingWorkers).toBe(1);
         } finally {

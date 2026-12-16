@@ -234,12 +234,14 @@ export async function startWakeScheduler(options: {
                 reclaiming.delete(socket);
                 waiting.delete(socket);
                 if (clearClaim(socket)) requestCheck();
-            } else if (frame.startsWith("claimed:")) {
-                const expected = clearClaim(socket);
-                const ids = frame.slice("claimed:".length).split(",").map(remember).filter((id) => id !== undefined);
-                // After an empty claim, refresh readiness before offering the
-                // same work again. A row may be locked or have settled.
-                if (expected && ids.length === 0) {
+            } else if (frame.startsWith("claimed:") || frame.startsWith("owned:")) {
+                const [kind, batch, references, extra] = frame.split(":");
+                if (extra !== undefined || !/^[1-9]\d{0,15}$/.test(batch) || references === undefined)
+                    return socket.terminate();
+                const members = references ? references.split(",") : [];
+                if (members.length > MAX_SESSION_CLAIM_BATCH) return socket.terminate();
+                const ids = members.map(remember).filter(id => id !== undefined);
+                if (kind === "claimed" && clearClaim(socket) && ids.length === 0) {
                     readySessions.clear();
                     moreClaimable = false;
                 }
@@ -247,9 +249,7 @@ export async function startWakeScheduler(options: {
                     readySessions.delete(id);
                     claimedDuringPoll.add(id);
                 }
-            } else if (frame.startsWith("owned:")) {
-                const id = remember(frame.slice("owned:".length));
-                if (id) send(socket, "session:" + id);
+                if (members.length) send(socket, "registered:" + batch);
             } else if (frame.startsWith("released:")) {
                 forget(frame.slice("released:".length));
                 offered = false;

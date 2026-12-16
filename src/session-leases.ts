@@ -59,7 +59,6 @@ const claimableDirectLease = `
     NOT l.epoch_reserved AND l.kafka_partition IS NULL AND NOT EXISTS (SELECT 1 FROM pma_platform.turns held
         WHERE held.session_id=l.session_id AND held.lease_id IS NOT NULL AND held.lease_until>clock_timestamp())
 `;
-const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
 const queuedTurns = "SELECT session_id,created_at FROM pma_platform.turns WHERE state='queued'";
 // Direct PG recovery also claims abandoned runs. Merge two ordered streams before applying the batch limit.
 const expiredTurn = "state='running' AND (lease_id IS NULL OR lease_until<=statement_timestamp())";
@@ -71,17 +70,12 @@ const directTurns = `
      ORDER BY created_at,session_id)
 `;
 
-export function claimableTurns(kafka: boolean, purpose: "poll" | "claim"): string {
-    const checkStorage = kafka && purpose === "claim";
-    // A locking scan must see the Turn itself so PG can recheck a concurrent claim before LIMIT.
-    const candidates = kafka ? queuedTurns : purpose === "claim" ? queuedTurns + " OR (" + expiredTurn + ")" : directTurns;
+export function claimableTurns(kafka: boolean): string {
     return `
-        SELECT t.session_id${checkStorage ? ",s.session_id IS NULL AS uninitialized" : ""}
-        FROM (${candidates}) t
+        SELECT t.session_id FROM (${kafka ? queuedTurns : directTurns}) t
         JOIN pma_platform.session_fencing l USING (session_id)
-        ${checkStorage ? kafkaLeaseProjection : ""}
         WHERE l.retired_at IS NULL AND ${kafka ? claimableKafkaLease : claimableDirectLease}
-          AND (l.storage_binding IS NULL OR l.storage_binding=${purpose === "poll" ? "$2" : "$3"})
+          AND (l.storage_binding IS NULL OR l.storage_binding=$2)
     `;
 }
 
@@ -125,109 +119,22 @@ export class SessionLeases {
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SESSION_CLAIM_BATCH) {
             throw new Error("Invalid Turn claim batch size");
         }
-        const kafka = this.kafkaTopic !== undefined;
-        const binding = storageBinding(this.kafkaTopic);
-        return inTransaction(this.pool, "claim", async (client) => {
-            type Candidate = { session_id: string; uninitialized?: boolean };
-            const select = claimableTurns(kafka, "claim");
-            // Recheck the queued Turn if another claim commits between the scan snapshot and row locking.
-            const lock = "FOR UPDATE OF l,t SKIP LOCKED";
-            const locked: Candidate[] = [];
-            if (preferredSession) {
-                const preferred = await client.query<Candidate>(`
-                    ${select} AND t.session_id=$1 AND NOT (t.session_id=ANY($2::uuid[]))
-                    ${lock} LIMIT 1
-                `, [preferredSession, excludedSessions, binding]);
-                locked.push(...preferred.rows);
-            }
-            if (locked.length < limit) {
-                // SKIP LOCKED does not skip a Session already locked by this transaction.
-                const skip = locked.length ? [...excludedSessions, locked[0].session_id] : excludedSessions;
-                const rest = await client.query<Candidate>(`
-                    ${select} AND NOT (t.session_id=ANY($1::uuid[]))
-                    ORDER BY t.created_at,t.session_id
-                    ${lock} LIMIT $2
-                `, [skip, limit - locked.length, binding]);
-                locked.push(...rest.rows);
-            }
-            if (!locked.length) return [];
-            let sessions = locked.map((row) => row.session_id);
-
-            if (kafka) {
-                const initial = locked.filter((row) => row.uninitialized).map((row) => row.session_id);
-                if (initial.length) await client.query(`
-                    INSERT INTO pi_durable.sessions (session_id)
-                    SELECT unnest($1::uuid[])
-                    ON CONFLICT (session_id) DO NOTHING
-                `, [initial]);
-            } else {
-                const eligible = await client.query<{ session_id: string }>(`
-                    SELECT l.session_id FROM pma_platform.session_fencing l
-                    WHERE l.session_id=ANY($1::uuid[]) AND (${claimableDirectLease})
-                `, [sessions]);
-                const eligibleIds = new Set(eligible.rows.map((row) => row.session_id));
-                sessions = sessions.filter((id) => eligibleIds.has(id));
-                if (sessions.length === 0) return [];
-                await client.query(`
-                    UPDATE pma_platform.session_fencing f SET epoch=f.epoch+1
-                    WHERE f.session_id=ANY($1::uuid[]) AND (
-                        f.epoch=0 OR EXISTS (SELECT 1 FROM pma_platform.turns t
-                          WHERE t.session_id=f.session_id AND t.state='running')
-                    )
-                `, [sessions]);
-                await client.query(`
-                    UPDATE pma_platform.turns SET lease_id=NULL,lease_until=NULL,
-                        state=CASE WHEN state='running' THEN 'queued' ELSE state END
-                    WHERE session_id=ANY($1::uuid[])
-                      AND ((lease_id IS NOT NULL AND lease_until<=clock_timestamp())
-                           OR (lease_id IS NULL AND state='running'))
-                `, [sessions]);
-            }
-            await client.query(`
-                WITH bound AS (
-                    UPDATE pma_platform.session_fencing SET storage_binding=$3
-                    WHERE session_id=ANY($2::uuid[]) AND storage_binding IS NULL
-                ) SELECT set_config('pma.lease_ms',$1,true)
-            `, [String(this.durationMs), sessions, binding]);
-            const { rows } = await client.query<TurnRow & {
-                epoch: string; lease_id: string; projected_next_seq: string | null; agent_path: string;
-                tenant_id: string | null; assigned_user_id: string | null; available: boolean;
-            }>(`
-                WITH candidate AS MATERIALIZED (
-                    SELECT l.session_id,c.position,t.id,l.epoch,s.next_seq AS projected_next_seq,
-                        a.tenant_id,a.assigned_user_id,pma_platform.available(a) AS available
-                    FROM unnest($1::uuid[]) WITH ORDINALITY c(session_id,position)
-                    JOIN pma_platform.session_fencing l USING (session_id)
-                    ${kafkaLeaseProjection}
-                    LEFT JOIN pma_platform.sessions a ON a.session_id=l.session_id
-                    JOIN pma_platform.turns t ON t.session_id=l.session_id AND t.state='queued'
-                    WHERE l.storage_binding=$2 AND ${kafka ? claimableKafkaLease : claimableDirectLease}
-                ), started AS (
-                    UPDATE pma_platform.turns t SET state='running'
-                    FROM candidate c WHERE t.id=c.id
-                    RETURNING t.*,c.epoch,c.projected_next_seq,c.tenant_id,c.assigned_user_id,c.available
-                )
-                SELECT t.*,pma_platform.agent_path(t.session_id) AS agent_path FROM started t JOIN candidate c USING (session_id)
-                ORDER BY c.position
-            `, [sessions, binding]);
-            for (const row of rows) {
-                if (row.tenant_id && !row.available && !row.stop_requested) {
-                    await client.query("SELECT pma_platform.request_turn_stop($1,$2)", [row.session_id, row.id]);
-                    row.stop_requested = true;
-                }
-            }
-            return rows.map((claimed) => ({
-                sessionId: claimed.session_id,
-                agentPath: claimed.agent_path,
-                ...(claimed.tenant_id && claimed.assigned_user_id ? {
-                    managed: { tenant_id: claimed.tenant_id, assigned_user_id: claimed.assigned_user_id },
-                } : {}),
-                epoch: claimed.epoch,
-                leaseId: claimed.lease_id,
-                projectedNextSeq: kafka ? claimed.projected_next_seq ?? undefined : undefined,
-                turn: turnFromRow(claimed),
-            }));
-        });
+        return this.pool.query<TurnRow & {
+            epoch: string; lease_id: string; projected_next_seq: string | null; agent_path: string;
+            tenant_id: string | null; assigned_user_id: string | null;
+        }>("SELECT * FROM pma_platform.claim_turns($1,$2,$3,$4,$5)", [
+            limit, excludedSessions, preferredSession ?? null, storageBinding(this.kafkaTopic), this.durationMs,
+        ]).then(({ rows }) => rows.map(row => ({
+            sessionId: row.session_id,
+            agentPath: row.agent_path,
+            ...(row.tenant_id && row.assigned_user_id ? {
+                managed: { tenant_id: row.tenant_id, assigned_user_id: row.assigned_user_id },
+            } : {}),
+            epoch: row.epoch,
+            leaseId: row.lease_id,
+            projectedNextSeq: this.kafkaTopic ? row.projected_next_seq ?? undefined : undefined,
+            turn: turnFromRow(row),
+        })));
     }
 
     renewWorker(lease: TurnClaim, refresh: boolean): Promise<Renewal | undefined> {

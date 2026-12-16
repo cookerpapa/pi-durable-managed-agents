@@ -55,6 +55,7 @@ const liveSecret = async () => {
 const pool = new Pool({
     connectionString: databaseUrl, connectionTimeoutMillis: 3000,
     idleTimeoutMillis: mode === "projector" ? 0 : 10_000,
+    ...(mode === "worker" ? { statement_timeout: 10_000 } : {}),
     ...(mode === "fences" ? { statement_timeout: 10_000, query_timeout: 12_000 } : {}),
 });
 pool.on("error", (error) => console.error(error.message));
