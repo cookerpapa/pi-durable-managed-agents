@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID, type ConversationId, type SubmissionRecord, type UserInput } from "@earendil-works/pi-durable";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
-import { assertSessionWrite, lockSessionFencing, type SessionLease } from "./session-leases.ts";
+import { SessionLeaseLost, lockSessionFencing, type SessionLease } from "./session-leases.ts";
 import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { UserMailMode } from "./user-mailbox.ts";
 
@@ -158,7 +158,7 @@ export class PlatformMailbox {
                 WHERE m.session_id=$1 AND m.id=v.id AND m.position<>v.position
             `, [target.sessionId, ids, rows.map((row) => row.position)]);
             return "updated";
-        }, undefined, db);
+        }, db);
     }
 
     async changeUserMode(target: MailTarget, userId: string, id: string, mode: UserMailMode, db?: PoolClient): Promise<EditResult> {
@@ -170,7 +170,7 @@ export class PlatformMailbox {
             if (current.mode === mode) return "unchanged";
             await client.query("UPDATE pma_platform.user_or_agent_messages SET mode=$2 WHERE id=$1", [id, mode]);
             return "updated";
-        }, undefined, db);
+        }, db);
         if (!db && changed === "updated") this.wake?.markDirty(target);
         return changed;
     }
@@ -190,7 +190,7 @@ export class PlatformMailbox {
                 `, [target.sessionId]);
             }
             return { status: "withdrawn" as const, content: message(current).content };
-        }, undefined, db);
+        }, db);
     }
 
     async pendingWork(ids: readonly string[]) {
@@ -207,48 +207,28 @@ export class PlatformMailbox {
     }
 
     /** On takeover the projected prefix has already retired every adopted reservation. */
-    reserveSession(sessionId: string, lease: SessionLease | undefined, busy: boolean) {
-        return inTransaction(this.pool, "write", async (client) => {
-            await assertSessionWrite(client, sessionId, lease);
-            const { rows } = await client.query<ReservationRow>(`
-                WITH stopped AS (
-                    SELECT FROM pma_platform.turns WHERE session_id=$1 AND state='running' AND stop_requested
-                ), held AS MATERIALIZED (
-                    SELECT * FROM pma_platform.user_or_agent_messages
-                    WHERE session_id=$1 AND state='sending' AND NOT EXISTS (SELECT FROM stopped)
-                ), first_mail AS (
-                    UPDATE pma_platform.user_or_agent_messages SET state='sending'
-                    WHERE NOT $2 AND NOT EXISTS (SELECT FROM stopped) AND NOT EXISTS (SELECT FROM held) AND id=(
-                        SELECT id FROM pma_platform.user_or_agent_messages
-                        WHERE session_id=$1 AND state='pending' ORDER BY position LIMIT 1
-                    ) RETURNING *
-                )
-                SELECT ${reservationFields} FROM (SELECT * FROM held UNION ALL SELECT * FROM first_mail) m ORDER BY position
-            `, [sessionId, busy]);
-            return rows.map((row) => ({ ...reservation(row), conversationId: ROOT_CONVERSATION_ID }));
-        });
+    async reserveSession(sessionId: string, lease: SessionLease | undefined, busy: boolean) {
+        const batch = await this.reserve(sessionId, busy ? "recover" : "start", lease);
+        return batch.map(row => ({ ...row, conversationId: ROOT_CONVERSATION_ID }));
     }
 
-    /** Select one stable batch in mailbox order while the same lock excludes edits and new admissions. */
     reserveBatch(target: MailTarget, boundary: "steer" | "yield" | "idle", lease?: SessionLease) {
-        return this.write(target, async (client) => {
-            const { rows } = await client.query<ReservationRow>(`
-                WITH selected AS MATERIALIZED (
-                    SELECT id FROM pma_platform.user_or_agent_messages
-                    WHERE session_id=$1 AND state='pending'
-                      AND NOT EXISTS (SELECT FROM pma_platform.turns WHERE session_id=$1 AND state='running' AND stop_requested)
-                      AND ($2='idle' OR mode='steer' OR ($2='yield' AND id=(
-                          SELECT id FROM pma_platform.user_or_agent_messages
-                          WHERE session_id=$1 AND state='pending' AND mode='followUp'
-                          ORDER BY position LIMIT 1)))
-                    ORDER BY position LIMIT CASE WHEN $2='idle' THEN 1 END
-                ), held AS (
-                    UPDATE pma_platform.user_or_agent_messages SET state='sending'
-                    WHERE session_id=$1 AND id IN (SELECT id FROM selected) RETURNING *
-                ) SELECT ${reservationFields} FROM held m ORDER BY position
-            `, [target.sessionId, boundary]);
+        requireRoot(target);
+        return this.reserve(target.sessionId, boundary, lease);
+    }
+
+    private async reserve(sessionId: string, boundary: string, lease?: SessionLease) {
+        if (lease && lease.sessionId !== sessionId) throw new SessionLeaseLost(sessionId);
+        try {
+            const { rows } = await this.pool.query<ReservationRow>(
+                `SELECT ${reservationFields} FROM pma_platform.reserve_mail($1,$2,$3) m ORDER BY m.position`,
+                [sessionId, boundary, lease?.leaseId ?? null],
+            );
             return rows.map(reservation);
-        }, { lease });
+        } catch (error) {
+            if ((error as { code?: string }).code === "PMA97") throw new SessionLeaseLost(sessionId);
+            throw error;
+        }
     }
 
     private async findUser(client: PoolClient, target: MailTarget, userId: string, id: string) {
@@ -261,14 +241,12 @@ export class PlatformMailbox {
     }
 
     private write<T>(
-        target: MailTarget, change: (client: PoolClient) => Promise<T>, worker?: { lease?: SessionLease },
-        locked?: PoolClient,
+        target: MailTarget, change: (client: PoolClient) => Promise<T>, locked?: PoolClient,
     ): Promise<T> {
         requireRoot(target);
         if (locked) return change(locked);
         return inTransaction(this.pool, "write", async (client) => {
-            if (worker) await assertSessionWrite(client, target.sessionId, worker.lease);
-            else await lockSessionFencing(client, target.sessionId);
+            await lockSessionFencing(client, target.sessionId);
             return change(client);
         });
     }

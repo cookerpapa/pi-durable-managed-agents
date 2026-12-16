@@ -34,6 +34,8 @@ import { context, openHarness } from "./fixtures/harness.ts";
 import { PostgresStorage } from "../src/storage.ts";
 import { installMcp } from "../src/mcp-tools.ts";
 import { SessionJobs, deliverReplies } from "../src/tool-replies.ts";
+import { sandboxTools } from "../src/sandbox-tools.ts";
+import { workspaceChannel } from "../src/sandbox-protocol.ts";
 import { commandHash } from "../src/tool-executor.ts";
 
 const url = process.env.PMA_TEST_DATABASE_URL;
@@ -200,6 +202,93 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         } finally {
             await next.harness.close(context);
         }
+    });
+
+    it("saves a slow reply after parking, wakes the Turn and resumes without a second send", async () => {
+        const a = target();
+        await turns.configure(a, { model: { provider: "pma-test", modelId: "faux-1" } });
+        const letter = await mail.accept(a, user("test"));
+        const leases = new SessionLeases(pool, 30000);
+        const lease = (await leases.claimNext())!;
+        const requests: ToolRequest[] = [];
+        let preparations = 0;
+        const open = async (claim: typeof lease) => {
+            const jobs = new SessionJobs(pool, claim, () => { throw Error("refused"); });
+            return openHarness(await PostgresStorage.open(pool, a.sessionId, claim), {
+                extensions: [jobs.extension(), sandboxTools(jobs, {
+                    async prepare() {
+                        preparations++;
+                        return { decision: "ready", route: { backend: "test", allocation: randomUUID(), boot: randomUUID() },
+                            numbers: [randomUUID()] };
+                    },
+                    async execute(_route, request) {
+                        requests.push(request);
+                        return { decision: "pending" };
+                    },
+                })],
+            });
+        };
+        const first = await open(lease);
+        try {
+            await mail.reserveSession(a.sessionId, lease, false);
+            first.faux.setResponses([msg(call("bash", { command: "pwd" }), { stopReason: "toolUse" })]);
+            await first.root.submit({ type: "input", content: "test", requestId: "platform-mail:" + letter.id }, context);
+            await expect.poll(() => requests.length === 1 && !first.harness.wake().active).toBe(true);
+        } finally {
+            await first.harness.close(context);
+        }
+        const { address } = requests[0];
+        expect(await turns.park(lease, address.deadline!)).toBe(true);
+        expect((await turns.active(a.sessionId))?.state).toBe("sleeping");
+        expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+        expect(await replies.saveSandbox({ ...address, id: randomUUID() }, lease.leaseId, "wrong")).toBe("unrecognized");
+        expect(await replies.saveSandbox(address, lease.leaseId, "saved")).toBe("saved");
+        expect(await replies.saveSandbox(address, lease.leaseId, "saved")).toBe("duplicate");
+        expect(await replies.saveSandbox(address, lease.leaseId, "changed")).toBe("conflict");
+        expect((await turns.active(a.sessionId))?.state).toBe("queued");
+        const second = await open((await leases.claimNext())!);
+        try {
+            let received = "";
+            second.faux.setResponses([({ messages }) => { received = JSON.stringify(messages); return msg("done"); }]);
+            await deliverReplies(pool, a.sessionId, second.harness, context, () => false);
+            second.harness.resume();
+            await expect.poll(() => received).toContain("saved");
+            await second.harness.waitForIdle(context);
+            expect(requests).toHaveLength(1);
+            expect(preparations).toBe(1);
+            expect(await replies.saveSandbox(address, lease.leaseId, "late")).toBe("closed");
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+        } finally {
+            await second.harness.close(context);
+        }
+    });
+
+    it("reentering a memoized workspace Task cannot spend a second number after losing the response", async () => {
+        const { claim, request } = await claimJob();
+        const jobs = new SessionJobs(pool, claim, () => { throw Error("refused"); });
+        let prepares = 0, sends = 0, stored: unknown;
+        const channel = workspaceChannel({
+            async prepare() {
+                prepares++;
+                return { decision: "ready", numbers: [randomUUID()],
+                    route: { allocation: randomUUID(), boot: randomUUID(), backend: "test" } };
+            },
+            async execute() { sends++; throw Error("HTTP response lost"); },
+        });
+        const api = {
+            taskId: request.address.taskId,
+            now: Date.now,
+            async memo(...args: unknown[]) {
+                if (args.length === 3) stored ??= args[1];
+                return stored;
+            },
+        } as unknown as Parameters<SessionJobs["workspace"]>[0];
+        for (let i = 0; i < 2; i++) {
+            expect(await jobs.workspace(api, context, 30000, request.command, channel)).toMatchObject({
+                isError: true, output: [{ text: expect.stringContaining("Outcome unknown") }],
+            });
+        }
+        expect([prepares, sends]).toEqual([1, 1]);
     });
 
     it("admits once across replicas before projection, retains the Turn workspace and only signals real results", async () => {

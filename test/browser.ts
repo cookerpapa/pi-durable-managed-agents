@@ -141,7 +141,7 @@ try {
             await rm(root, { recursive: true });
         });
         const url = "http://127.0.0.1:" + service.port;
-        return { submit: sandboxClient(url, key), mcp:mcpCatalog(url,key), catalog: skillCatalog(url,key), files: { url, secret: fileSecret } };
+        return { ...sandboxClient(url, key), mcp:mcpCatalog(url,key), catalog: skillCatalog(url,key), files: { url, secret: fileSecret } };
     }
     const transport = image ? await sandbox(image) : undefined;
     const api = createAccountServer({
@@ -313,7 +313,7 @@ try {
         kafka,
         skills: transport,
         mcp:transport && {catalog:transport.mcp,submit:transport.submit},
-        sessionExtensions: transport ? (jobs) => [sandboxTools(jobs, transport.submit)] : undefined,
+        sessionExtensions: transport ? (jobs) => [sandboxTools(jobs, transport)] : undefined,
         agent: { model },
         maxSessions: 2,
         leaseMs: 30000,

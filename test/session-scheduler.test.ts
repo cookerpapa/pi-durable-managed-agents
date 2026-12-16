@@ -474,7 +474,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect((await pool.query("SELECT session_id FROM pi_durable.sessions WHERE session_id=$1", [pending])).rows).toEqual([]);
     });
 
-    it("keeps scanning if a competing Kafka claimant commits after the queue snapshot", async () => {
+    it.each(["topic", undefined])("keeps scanning after a competing claim with Kafka topic %s", async topic => {
         for (let i = 0; i < 8; i++) await admit(target());
         const slow = new Pool({ connectionString: databaseUrl, max: 1 });
         const gate = await pool.connect();
@@ -492,13 +492,13 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         });
         try {
             await gate.query("SELECT pg_advisory_lock($1)", [key]);
-            const delayed = new SessionLeases(slow, 30000, undefined, "topic").claimBatch(4);
+            const delayed = new SessionLeases(slow, 30000, undefined, topic).claimBatch(4);
             let first;
             try {
                 await expect.poll(async () => (await pool.query(
                     "SELECT FROM pg_locks WHERE locktype='advisory' AND objid=$1 AND NOT granted", [key],
                 )).rowCount).toBe(1);
-                first = await new SessionLeases(pool, 30000, undefined, "topic").claimBatch(4);
+                first = await new SessionLeases(pool, 30000, undefined, topic).claimBatch(4);
             } finally {
                 await gate.query("SELECT pg_advisory_unlock($1)", [key]);
             }

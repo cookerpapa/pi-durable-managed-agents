@@ -293,7 +293,7 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
     const skills =
         endpoint && token && sandbox
             ? {
-                  submit: sandbox,
+                  submit: sandbox.submit,
                   catalog: (await import("./catalog-client.ts")).skillCatalog(endpoint, token),
               }
             : undefined;
@@ -303,7 +303,7 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         live: secret ? {secret,host:process.env.PMA_LIVE_HOST,port:positiveInteger("PMA_LIVE_PORT",8322)} : undefined,
         skills,
         mcp: process.env.PMA_MCP_ENABLED==="true" && endpoint && token && sandbox
-            ? { submit: sandbox, catalog: (await import("./catalog-client.ts")).mcpCatalog(endpoint, token) } : undefined,
+            ? { submit: sandbox.submit, catalog: (await import("./catalog-client.ts")).mcpCatalog(endpoint, token) } : undefined,
         sessionExtensions:sandbox ? jobs=>[sandboxTools(jobs,sandbox)] : undefined,
         pool,
         models,

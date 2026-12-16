@@ -18,6 +18,7 @@ import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { Pool } from "pg";
 import type { WorkspaceChoice } from "./turn-record.ts";
+import type { WorkspaceChannel } from "./sandbox-protocol.ts";
 import type { SessionLease } from "./session-leases.ts";
 import { inTransaction } from "./postgres.ts";
 import { SessionWakeNotifier } from "./session-wake-notifier.ts";
@@ -41,7 +42,7 @@ export function isReplyWait(record: {
     );
 }
 
-type JobReply = string | { text: string; isError: boolean; image?: ImageContent; details?: ToolExecutionResult["details"]; unavailableDirectory?: WorkspaceChoice };
+export type JobReply = string | { text: string; isError: boolean; image?: ImageContent; details?: ToolExecutionResult["details"]; unavailableDirectory?: WorkspaceChoice };
 
 function toolResult(reply: JobReply | undefined, missing: string): ToolExecutionResult {
     if (typeof reply === "object" && reply.isError && reply.unavailableDirectory) {
@@ -83,12 +84,22 @@ export class ToolReplies {
         return status;
     }
 
+    async saveSandbox(address: ReplyAddress, owner: string, reply: JobReply): Promise<Accepted> {
+        const { sessionId, taskId, id, epoch, deadline, commandHash } = address;
+        const { rows: [row] } = await this.pool.query<{ status: Accepted }>(
+            "SELECT pma_platform.save_sandbox_reply($1,$2,$3,$4,$5,$6,$7,$8) AS status",
+            [sessionId, taskId, id, epoch, new Date(deadline!), Buffer.from(commandHash, "hex"), owner, JSON.stringify(reply)],
+        );
+        if (row.status === "saved" || row.status === "duplicate") this.hints.markReply(sessionId);
+        return row.status;
+    }
+
     close() {
         return this.hints.close();
     }
 }
 
-const shortWaitMs = 500;
+export const shortWaitMs = 500;
 
 function localReply(id: string) {
     let resolve!: (text?: JobReply) => void;
@@ -215,7 +226,14 @@ export class SessionJobs {
         this.onRefusal = onRefusal;
     }
 
-    private result(id: TaskId, op: Operation) {
+    private async result(id: TaskId, op: Operation, signaled = false) {
+        if (signaled) {
+            const { rows: [hit] } = await this.pool.query<{ result: string }>(
+                "SELECT result FROM pma_platform.tool_operations WHERE session_id=$1 AND task_id=$2 AND operation_id=$3 AND result IS NOT NULL",
+                [this.lease.sessionId, id, op.id],
+            );
+            if (hit) return { text: JSON.parse(hit.result) as JobReply, remaining: 0 };
+        }
         return inTransaction(this.pool, "write", async (client) => {
             await client.query("SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE", [
                 this.lease.sessionId,
@@ -240,10 +258,46 @@ export class SessionJobs {
     async receiveOnly(api: ToolExecutionApi, context: Context): Promise<ToolExecutionResult | ToolPark> {
         const op = await api.memo<Operation>(memo, context);
         if (!op || op.deadline === null) throw Error("Missing pending tool operation");
-        const { text, remaining } = await this.result(api.taskId, op);
+        const { text, remaining } = await this.result(api.taskId, op, !!api.wake);
         if (text !== undefined || remaining <= 0)
             return toolResult(text, "Timed out waiting for the result. Outcome unknown.");
         return { kind: "sleep", signals: [ready.key(op.id)], until: api.now() + remaining };
+    }
+
+    async workspace(
+        api: ToolExecutionApi,
+        context: Context,
+        timeoutMs: number,
+        command: ToolCommand,
+        channel: WorkspaceChannel,
+    ): Promise<ToolExecutionResult | ToolPark> {
+        if (api.wake) return this.receiveOnly(api, context);
+        const interrupted = async (op: Operation) => {
+            const { text } = await this.result(api.taskId, op);
+            return toolResult(text, "Tool delivery could not be confirmed. Outcome unknown. Do not automatically retry.");
+        };
+        const prior = await api.memo<Operation>(memo, context);
+        if (prior) return interrupted(prior);
+
+        const deadline = api.now() + timeoutMs;
+        const { sessionId, epoch, leaseId } = this.lease;
+        const signal = context.abortSignal;
+        const ticket = await channel.take(this.lease, signal, timeoutMs).catch(() => "unavailable" as const);
+        signal?.throwIfAborted();
+        if (typeof ticket === "string") {
+            if (ticket === "stopped" || ticket === "fenced") this.onRefusal(ticket);
+            return toolResult(undefined, "Workspace preparation failed (" + ticket + "). No command was sent.");
+        }
+        const op = await api.memo(memo, { id: ticket.id, deadline, epoch, commandHash: commandHash(command) }, context);
+        if (op.id !== ticket.id) return interrupted(op);
+        signal?.throwIfAborted();
+        const address = { ...op, sessionId, taskId: api.taskId };
+        const result = await channel.send(ticket.route, { address, epoch, leaseId, command }).catch(() => undefined);
+        if (!result || result.decision === "unconfirmed") return interrupted(op);
+        if (result.decision === "inline") return toolResult(result.reply, "");
+        if (result.decision === "pending") return { kind: "sleep", signals: [ready.key(op.id)], until: op.deadline };
+        if (result.decision === "fenced" || result.decision === "stopped") this.onRefusal(result.decision);
+        return toolResult(undefined, "Workspace admission refused (" + result.decision + "). No command was sent.");
     }
 
     async wait(
@@ -270,7 +324,7 @@ export class SessionJobs {
         );
         const received = await api.readSignal(ready, op.id, context);
         if (received || (op.deadline !== null && api.now() >= op.deadline)) {
-            const { text, remaining } = await this.result(api.taskId, op);
+            const { text, remaining } = await this.result(api.taskId, op, !!received);
             if (text === undefined && remaining > 0) {
                 // Pi already consumed this signal key. A fast local clock must not move the PG deadline.
                 return { kind: "sleep", until: api.now() + remaining };

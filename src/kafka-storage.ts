@@ -313,9 +313,9 @@ export class KafkaSessionStorage implements Storage {
         }
     }
 
-    async waitUntilProjected(signal: AbortSignal): Promise<void> {
+    async waitUntilProjected(signal: AbortSignal, pause?: (ms: number) => Promise<void>): Promise<void> {
         signal.throwIfAborted();
-        if (this.lastPosition) await waitForProjection(this.pool, this.writer.topic, this.lastPosition, signal);
+        if (this.lastPosition) await waitForProjection(this.pool, this.writer.topic, this.lastPosition, signal, pause);
     }
 
     close(context: Context): Promise<void> {

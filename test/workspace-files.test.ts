@@ -349,7 +349,7 @@ describe.skipIf(!base)("workspace file service", () => {
         expect(await catalog(lease)).toEqual([]);
         await expect(catalog({ ...lease, leaseId: uuid() })).rejects.toThrow();
         await expect(skillCatalog(privateUrl, fileSecret)(lease)).rejects.toThrow();
-        const send = sandboxClient(privateUrl, secret);
+        const send = sandboxClient(privateUrl, secret).submit;
         const command = { name: "skill", arguments: { action: "install", source: "/workspace/demo" } };
         const address = {
             sessionId,
@@ -430,7 +430,7 @@ describe.skipIf(!base)("workspace file service", () => {
         expect(await catalog(sibling)).toEqual([]);
         await expect(catalog({ ...first, leaseId: uuid() })).rejects.toThrow();
         await expect(mcpCatalog(privateUrl, fileSecret)(first)).rejects.toThrow();
-        const send = sandboxClient(privateUrl, secret);
+        const send = sandboxClient(privateUrl, secret).submit;
         async function invoke(taskId: number, name: string, lease = first) {
             const { sessionId, leaseId, epoch } = lease;
             const command = { name, arguments: {} };

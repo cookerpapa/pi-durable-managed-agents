@@ -13,7 +13,7 @@ import { pendingKafkaFences } from "../src/session-leases.ts";
 import { startFencePublisher } from "../src/fence-publisher.ts";
 import { inTransaction } from "../src/postgres.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
-import { PartitionProjection } from "../src/postgres-projector.ts";
+import { PartitionProjection, type ProjectionRecord } from "../src/postgres-projector.ts";
 
 const connectionString = process.env.PMA_TEST_DATABASE_URL;
 const target = () => ({ sessionId: randomUUID(), conversationId: ROOT_CONVERSATION_ID });
@@ -169,6 +169,103 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
             expect(retry).toHaveBeenCalledWith({ kind: "fence", sessionId, epoch: "2" });
         } finally { await next.close(); }
     });
+    it("renews the unblocked leases together without extending a busy, stale or expired owner", async () => {
+        const topic = randomUUID();
+        const leases = new SessionLeases(pool, 30_000, undefined, topic);
+        for (let i = 0; i < 6; i++) await admit(target());
+        const [a,b,c,d,e,f] = await leases.claimBatch(6);
+        const lock = await pool.connect();
+        const before = async () => (await pool.query("SELECT lease_until FROM pma_platform.turns WHERE id=$1", [a.turn.id])).rows[0].lease_until;
+        const previous = await before();
+        try {
+            await lock.query("BEGIN");
+            await lock.query("SELECT FROM pma_platform.session_fencing WHERE session_id=$1 FOR UPDATE", [a.sessionId]);
+            await pool.query("UPDATE pma_platform.session_fencing SET epoch_reserved=true WHERE session_id=$1", [c.sessionId]);
+            await pool.query("UPDATE pma_platform.turns SET lease_until=now() WHERE id=$1", [d.turn.id]);
+            await new PlatformTurns(pool).requestStop(e.sessionId, e.turn.id);
+            const spy = vi.spyOn(pool, "query");
+            const results = await Promise.all([a,b,c,d,e,{ ...f, leaseId: randomUUID() },{ ...b, epoch: "19" }].map(l => leases.renewWorker(l, true)));
+            expect(spy.mock.calls.filter(([q]) => String(q).includes("renew_worker_leases"))).toHaveLength(1);
+            spy.mockRestore();
+            expect(results).toMatchObject([
+                { busy: true, projection: undefined }, { busy: false, stop: false, projection: { lease: b } },
+                undefined, undefined, { busy: false, stop: true }, undefined, undefined,
+            ]);
+            expect(await before()).toEqual(previous);
+        } finally {
+            await lock.query("ROLLBACK");
+            lock.release();
+        }
+        expect(await leases.renewWorker(a, false)).toMatchObject({ busy: false, stop: false, projection: undefined });
+        expect((await before()).getTime()).toBeGreaterThan(previous.getTime());
+    });
+
+    it("reports no successful renewals if a batched write rolls back", async () => {
+        const leases = new SessionLeases(pool, 30_000);
+        await admit(target());
+        await admit(target());
+        const claims = await leases.claimBatch(2);
+        const times = async () => (await pool.query("SELECT lease_until FROM pma_platform.turns ORDER BY id")).rows;
+        const before = await times();
+        await pool.query(`
+            CREATE FUNCTION test_reject() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'renewal failed'; END $$;
+            CREATE CONSTRAINT TRIGGER reject_renewal AFTER UPDATE OF lease_until ON pma_platform.turns
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_reject()
+        `);
+        const results = await Promise.allSettled(claims.map(claim => leases.renewWorker(claim, false)));
+        expect(results.map(result => result.status)).toEqual(["rejected", "rejected"]);
+        expect(await times()).toEqual(before);
+    });
+
+    it("does not retire a drained Worker when the Stop projection outlasts cleanup", async () => {
+        const a = target(), topic = randomUUID();
+        const projection = new PartitionProjection(pool, topic, 0, 0n);
+        const queue: ProjectionRecord[] = [];
+        let offset = 0n, hold = false;
+        const kafka: KafkaWriter = {
+            topic,
+            async disconnect() {},
+            async *readSession() { throw Error("Unexpected draft"); },
+            async publish(record) {
+                const entry = { record, offset: offset++ };
+                if (hold) queue.push(entry);
+                else await projection.apply([entry]);
+                return { partition: 0, offset: entry.offset };
+            },
+        };
+        const models = createModels(), faux = fauxProvider({ tokensPerSecond: 40, tokenSize: { min: 1, max: 1 } });
+        models.setProvider(faux.provider);
+        faux.setResponses([() => { hold = true; return fauxAssistantMessage("wait ".repeat(100)); }]);
+        const scheduler = await startWakeScheduler({ databaseUrl, secret, kafkaTopic: topic, pollMs: 40 });
+        const errors: unknown[] = [];
+        const worker = startSessionWorker({
+            pool, kafka, models, agent, secret, maxSessions: 1, leaseMs: 1500, cleanupTimeoutMs: 250,
+            schedulerUrl: "ws://127.0.0.1:" + scheduler.port + "/worker", onError: e => errors.push(e),
+        });
+        try {
+            await admit(a);
+            await expect.poll(() => hold).toBe(true);
+            const turns = new PlatformTurns(pool);
+            const turn = (await turns.active(a.sessionId))!;
+            expect(await turns.requestStop(a.sessionId, turn.id)).toBe("requested");
+            await expect.poll(() => queue.some(({record}) => record.kind === "commit" &&
+                record.writes.some(w => w.type === "task" && w.value.state.status === "terminal")), { timeout: 2000 }).toBe(true);
+            await delay(750);
+            expect(worker.retiring).toBe(false);
+            expect((await turns.active(a.sessionId))?.state).toBe("running");
+            hold = false;
+            await projection.apply(queue);
+            await expect.poll(() => worker.activeSessions, { timeout: 4000 }).toBe(0);
+            expect(await turns.active(a.sessionId)).toBeUndefined();
+            expect(worker.retiring).toBe(false);
+            expect(errors).toEqual([]);
+        } finally {
+            await worker.stop(500);
+            await scheduler.close();
+        }
+    });
+
     it.each(["closes", "drains", "times out"])("handles a lost lease when cleanup %s", async (scenario) => {
         const stuck = target(), healthy = target(), later = target();
         const topic = randomUUID();

@@ -82,13 +82,15 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; worker_queries: boolean; dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.schedules') IS NOT NULL AS schedules,
                 to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
                 to_regprocedure('pma_platform.run_agent_tool(uuid,bigint,jsonb,bigint,uuid,json)') IS NOT NULL AS "agentCommands",
                 to_regclass('pma_platform.mcp_grants') IS NOT NULL AS mcp,
+                to_regprocedure('pma_platform.renew_worker_leases(uuid[],uuid[],bigint[],boolean[],boolean[],text,bigint)') IS NOT NULL AS worker_queries,
+                to_regprocedure('pma_platform.prepare_sandbox(uuid,bigint,uuid,text,uuid)') IS NOT NULL AS dispatch,
                 to_regclass('pma_platform.workspace_allocations') IS NOT NULL AS sandboxes,
                 to_regclass('pma_platform.turns') IS NOT NULL AS base,
                 to_regclass('pma_platform.history_edits') IS NOT NULL AS history,
@@ -168,14 +170,15 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             await install("auth-schema");
             await install("tenants");
         }
-        if (schema.tenants && schema.operations && (!schema.agentCommands || !schema.tree)) await client.query(`
+        if (schema.tenants && schema.operations &&
+            (!schema.agentCommands || !schema.tree || (schema.sandboxes && !schema.dispatch))) await client.query(`
             LOCK TABLE pma_platform.turns IN SHARE ROW EXCLUSIVE MODE;
             DO $$ BEGIN
                 IF EXISTS (SELECT FROM pma_platform.turns WHERE state<>'completed' OR lease_id IS NOT NULL)
                     OR EXISTS (SELECT FROM pma_platform.session_fencing WHERE epoch_reserved)
                     OR EXISTS (SELECT FROM pma_platform.history_edits WHERE finished_at IS NULL)
                     OR EXISTS (SELECT FROM pma_platform.tool_operations)
-                THEN RAISE EXCEPTION 'Drain Turns, outstanding jobs, fences and edits before switching agent tools'; END IF;
+                THEN RAISE EXCEPTION 'Drain Turns, outstanding jobs, fences and edits before switching tool delivery'; END IF;
             END $$;
         `);
         if (!schema.schedules) await install("schedules");
@@ -203,10 +206,12 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             `);
             await client.query(await readFile(new URL("./tool-operations.sql", import.meta.url), "utf8"));
         }
+        if (!schema.worker_queries) await install("worker-queries");
         if (!schema.mcp) await install("mcp");
-        if (!schema.sandboxes) {
-            await install("sandbox");
+        if (!schema.sandboxes) await install("sandbox");
+        if (!schema.dispatch || !schema.sandboxes) {
             await install("tool-admission");
+            await install("sandbox-dispatch");
         }
         if (!schema.tenants || !schema.continuation) await client.query(await readFile(new URL("./turn-continue.sql", import.meta.url), "utf8"));
         if (!schema.tenants || !schema.parking || !schema.session_turns || schema.turn_model) {

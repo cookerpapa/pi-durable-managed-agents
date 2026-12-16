@@ -1,5 +1,7 @@
 # Persistent workspaces and replaceable compute
 
+[ADR 9](0009-sandbox-delivery.md) supersedes the timing of the first allocation reservation and workspace command admission below.
+
 One private workspace may have many Sessions and at most one writable sandbox. A Turn freezes its workspace and initial directory. Only an admitted sandbox operation reserves compute. The trusted execution service chooses an explicit backend and current image at creation. Workers use Pi's public tools and existing job wait and signal path. They cannot mount volumes, run commands locally, or hold provider keys.
 
 PostgreSQL owns reservations, not workspace bytes. Use a shared [CephFS subvolume](https://docs.ceph.com/en/latest/cephfs/fs-volumes/) per workspace, mounted once per trusted node. A local directory pool supports single-host installations. Persist the selected pool and an identity outside the Guest data directory. Missing initialized storage blocks access. Only explicit workspace deletion releases retained files after verified compute cleanup. First volume preparation and first VM creation must exclude each other. Agent tools run in the Guest. The workspace owner may also browse, download and add complete new files through the trusted file service during an active allocation.

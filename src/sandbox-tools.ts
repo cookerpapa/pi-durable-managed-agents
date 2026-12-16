@@ -4,7 +4,8 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { skillRequest } from "./skill-source.ts";
 import type { SessionJobs } from "./tool-replies.ts";
-import type { Admission, ToolCommand, ToolRequest } from "./tool-executor.ts";
+import { workspaceChannel, type WorkspaceTransport } from "./sandbox-protocol.ts";
+import type { ToolCommand, ToolRequest } from "./tool-executor.ts";
 
 const path = Type.String({ minLength: 1, maxLength: 4096 });
 const parameters = {
@@ -93,7 +94,8 @@ export function isToolRequest(value: unknown): value is ToolRequest {
     );
 }
 
-export function sandboxTools(jobs: SessionJobs, submit: (request: ToolRequest) => Promise<Admission>) {
+export function sandboxTools(jobs: SessionJobs, transport: WorkspaceTransport) {
+    const channel = workspaceChannel(transport);
     return defineExtension({
         name: "pma-workspace",
         tools: names.map((name) =>
@@ -124,7 +126,7 @@ export function sandboxTools(jobs: SessionJobs, submit: (request: ToolRequest) =
                             isError: true,
                         };
                     const seconds = "timeout" in args ? Number(args.timeout ?? 120) : 120;
-                    return jobs.wait(api, ctx, (seconds + 60) * 1000, command, submit);
+                    return jobs.workspace(api, ctx, (seconds + 60) * 1000, command, channel);
                 },
             }),
         ),

@@ -62,19 +62,22 @@ const claimableDirectLease = `
 const kafkaLeaseProjection = "LEFT JOIN pi_durable.sessions s USING (session_id)";
 const queuedTurns = "SELECT session_id,created_at FROM pma_platform.turns WHERE state='queued'";
 // Direct PG recovery also claims abandoned runs. Merge two ordered streams before applying the batch limit.
+const expiredTurn = "state='running' AND (lease_id IS NULL OR lease_until<=statement_timestamp())";
 const directTurns = `
     (${queuedTurns} ORDER BY created_at,session_id)
     UNION ALL
     (SELECT session_id,created_at FROM pma_platform.turns
-     WHERE state='running' AND (lease_id IS NULL OR lease_until<=statement_timestamp())
+     WHERE ${expiredTurn}
      ORDER BY created_at,session_id)
 `;
 
 export function claimableTurns(kafka: boolean, purpose: "poll" | "claim"): string {
     const checkStorage = kafka && purpose === "claim";
+    // A locking scan must see the Turn itself so PG can recheck a concurrent claim before LIMIT.
+    const candidates = kafka ? queuedTurns : purpose === "claim" ? queuedTurns + " OR (" + expiredTurn + ")" : directTurns;
     return `
         SELECT t.session_id${checkStorage ? ",s.session_id IS NULL AS uninitialized" : ""}
-        FROM (${kafka ? queuedTurns : directTurns}) t
+        FROM (${candidates}) t
         JOIN pma_platform.session_fencing l USING (session_id)
         ${checkStorage ? kafkaLeaseProjection : ""}
         WHERE l.retired_at IS NULL AND ${kafka ? claimableKafkaLease : claimableDirectLease}
@@ -91,7 +94,16 @@ export async function pendingKafkaFences(pool: Pool, limit: number, topic: strin
     return rows.map(({ session_id, epoch }) => ({ kind: "fence", sessionId: session_id, epoch }));
 }
 
+type Renewal = { stop: boolean; busy: boolean; projection?: RenewedProjection };
+type PendingRenewal = {
+    lease: TurnClaim;
+    refresh: boolean;
+    resolve: (result?: Renewal) => void;
+    reject: (error: unknown) => void;
+};
+
 export class SessionLeases {
+    private renewals: PendingRenewal[] = [];
     private readonly pool: Pool;
     private readonly wake?: SessionWakeNotifier;
     private readonly kafkaTopic?: string;
@@ -119,7 +131,7 @@ export class SessionLeases {
             type Candidate = { session_id: string; uninitialized?: boolean };
             const select = claimableTurns(kafka, "claim");
             // Recheck the queued Turn if another claim commits between the scan snapshot and row locking.
-            const lock = kafka ? "FOR UPDATE OF l,t SKIP LOCKED" : "FOR UPDATE OF l SKIP LOCKED";
+            const lock = "FOR UPDATE OF l,t SKIP LOCKED";
             const locked: Candidate[] = [];
             if (preferredSession) {
                 const preferred = await client.query<Candidate>(`
@@ -218,12 +230,38 @@ export class SessionLeases {
         });
     }
 
-    async renewWorker(lease: TurnClaim, refresh: boolean) {
+    renewWorker(lease: TurnClaim, refresh: boolean): Promise<Renewal | undefined> {
+        return new Promise((resolve, reject) => {
+            const group = this.renewals;
+            group.push({ lease, refresh, resolve, reject });
+            if (group.length === 1) queueMicrotask(() => {
+                if (this.renewals === group) this.renewals = [];
+                void this.renewGroup(group).catch(error => group.forEach(job => job.reject(error)));
+            });
+            if (group.length === 16) this.renewals = [];
+        });
+    }
+
+    private async renewGroup(group: PendingRenewal[]) {
         const deadline = performance.now() + this.durationMs;
-        const row = await this.updateDeadline(lease, this.durationMs, refresh, !!lease.managed);
-        if (!row) return;
-        const projection = refresh ? this.projection(lease, deadline, row.next_seq) : undefined;
-        return { stop: row.stop_requested, projection };
+        const { rows } = await this.pool.query<{
+            slot: string; must_stop: boolean; next_seq: string; busy: boolean;
+        }>("SELECT * FROM pma_platform.renew_worker_leases($1,$2,$3,$4,$5,$6,$7)", [
+            group.map(j => j.lease.sessionId), group.map(j => j.lease.leaseId),
+            group.map(j => j.lease.epoch), group.map(j => j.refresh), group.map(j => !!j.lease.managed),
+            storageBinding(this.kafkaTopic), this.durationMs,
+        ]);
+        const results = new Map(rows.map(row => [Number(row.slot) - 1, row]));
+        for (const [index, job] of group.entries()) {
+            const row = results.get(index);
+            if (!row) { job.resolve(); continue; }
+            try {
+                const projection = job.refresh && !row.busy ? this.projection(job.lease, deadline, row.next_seq) : undefined;
+                job.resolve({ stop: row.must_stop, busy: row.busy, projection });
+            } catch (error) {
+                job.reject(error);
+            }
+        }
     }
 
     async renew(lease: SessionLease): Promise<boolean> {
@@ -248,26 +286,19 @@ export class SessionLeases {
         return expired;
     }
 
-    private updateDeadline(lease: SessionLease, durationMs: number, projection = false, managed = false) {
+    private updateDeadline(lease: SessionLease, durationMs: number, projection = false) {
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query(`
                 SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 AND epoch=$2
                     AND NOT epoch_reserved AND storage_binding=$3 FOR UPDATE
             `, [lease.sessionId, lease.epoch, storageBinding(this.kafkaTopic)]);
             if (locked.rowCount !== 1) return;
-            const changed = await client.query<{ id: string; stop_requested: boolean; available: boolean; next_seq?: string }>(`
+            const changed = await client.query<{ next_seq?: string }>(`
                 UPDATE pma_platform.turns SET lease_until=clock_timestamp()+$3::bigint*interval '1 millisecond'
                 WHERE session_id=$1 AND lease_id=$2::uuid AND state='running' AND lease_until>clock_timestamp()
-                RETURNING id,stop_requested,
-                    ${managed ? "EXISTS(SELECT FROM pma_platform.sessions s WHERE s.session_id=$1 AND pma_platform.available(s))" : "true"} AS available
-                    ${projection ? ",(SELECT next_seq FROM pi_durable.sessions WHERE session_id=$1) AS next_seq" : ""}
+                RETURNING ${projection ? "(SELECT next_seq FROM pi_durable.sessions WHERE session_id=$1)" : "NULL"} AS next_seq
             `, [lease.sessionId, lease.leaseId, durationMs]);
-            const row = changed.rows[0];
-            if (row && !row.available && !row.stop_requested) {
-                await client.query("SELECT pma_platform.request_turn_stop($1,$2)", [lease.sessionId, row.id]);
-                row.stop_requested = true;
-            }
-            return row;
+            return changed.rows[0];
         });
     }
 }

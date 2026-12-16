@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID as id } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import { Pool } from "pg";
 import type { TaskId } from "@earendil-works/pi-durable";
 import { provisionUser } from "../src/authentication.ts";
 import { TenantControl } from "../src/tenant-control.ts";
-import { commandHash, ToolExecutor } from "../src/tool-executor.ts";
+import { commandHash, type ToolRequest } from "../src/tool-executor.ts";
 import { fileLock } from "../src/file-lock.ts";
 import { ResourceManager } from "../src/resource-manager.ts";
 import { WorkspaceStorage } from "../src/workspace-storage.ts";
@@ -51,15 +51,11 @@ describe.skipIf(!db)("workspace ownership", () => {
         );
     const expire = () =>
         sql("UPDATE pma_platform.sandbox_turn_uses SET release_at=now() WHERE release_at IS NOT NULL");
-    const executor = (backend = "local") =>
-        new ToolExecutor(
-            pool,
-            async () => {
-                sent++;
-            },
-            { backend, storage: storage.poolId },
-        );
-    function request(l: TurnClaim, task = 17) {
+    const prepare = async (lease: TurnClaim) => (await sql(
+        "SELECT * FROM pma_platform.prepare_sandbox($1,$2,$3,'local',$4)",
+        lease.sessionId, lease.epoch, lease.leaseId, storage.poolId,
+    ))[0];
+    function request(l: TurnClaim, task = 17): ToolRequest {
         const command = { name: "bash", arguments: { command: "pwd" } };
         return {
             address: {
@@ -155,19 +151,18 @@ describe.skipIf(!db)("workspace ownership", () => {
         );
         const actor = { workspaceId: w, tenantId: account.tenant_id, userId: account.assigned_user_id };
         await expect(service.withUpload({ ...actor, userId: id() }, async () => {})).rejects.toThrow();
-        const a = await start(),
-            req = request(a);
+        const a = await start();
         const receipt = await service.withUpload(actor, async (volume) => {
             expect(createCount).toBe(0);
             expect((await current()).phase).toBe("upload");
             await service.sweep();
             expect((await current()).phase).toBe("upload");
-            await expect(executor().submit(req)).rejects.toMatchObject({ code: "PMA90" });
+            expect((await prepare(a)).route).toBe("wait");
             expect(await sql("SELECT FROM pma_platform.tool_operations")).toHaveLength(0);
             return volume.receipt;
         });
         expect(await current()).toBeUndefined();
-        expect(await executor().submit(req)).toBe("accepted");
+        expect((await prepare(a)).route).toBe("preparing");
         await service.sweep();
         await finish(a);
         const first = await current(),
@@ -301,30 +296,105 @@ describe.skipIf(!db)("workspace ownership", () => {
                 .storage_receipt,
         ).toBeNull();
     });
-    it("never sends a duplicate operation, an expired lease or a call waiting past its deadline", async () => {
-        const a = await start();
-        const x = executor();
-        const first = request(a);
-        expect(await x.submit(first)).toBe("accepted");
-        expect(await x.submit(first)).toBe("duplicate");
-        expect(await x.submit({ ...first, leaseId: id() })).toBe("fenced");
-        await service.sweep();
-        const lock = await pool.connect();
+    it("checks Stop, lease, allocation and deadline at dispatch, even with a reserved number", async () => {
+        const a = await start(), secret = id();
+        const server = await startSandboxService({ ...service.options, secret });
         try {
-            await lock.query("BEGIN");
-            await lock.query("SELECT FROM pma_platform.workspace_allocations FOR UPDATE");
-            const late = request(a, 18);
-            late.address.deadline = Date.now() + 180;
-            const result = x.submit(late).catch((e) => e.code);
-            await lock.query("select pg_sleep(0.25)");
-            await lock.query("commit");
-            expect(["PMA91", "expired"]).toContain(await result);
+            const client = sandboxClient("http://127.0.0.1:" + server.port, secret);
+            const batch = await client.prepare(a);
+            if (batch.decision !== "ready") throw Error(batch.decision);
+            const issue = (task: number) => {
+                const req = request(a, task);
+                req.address.id = batch.numbers.pop()!;
+                return req;
+            };
+            const first = issue(17);
+            await expect(client.submit(first)).rejects.toThrow("unavailable");
+            expect((await client.execute({ ...batch.route, allocation: id() }, first)).decision).toBe("unconfirmed");
+            expect((await client.execute(batch.route, first)).decision).toBe("inline");
+            expect((await client.execute(batch.route, first)).decision).toBe("unconfirmed");
+            const lock = await pool.connect();
+            try {
+                await lock.query("BEGIN");
+                await lock.query("SELECT FROM pma_platform.workspace_allocations FOR UPDATE");
+                const late = issue(18);
+                late.address.deadline = Date.now() + 180;
+                const result = client.execute(batch.route, late);
+                await lock.query("select pg_sleep(0.25)");
+                await lock.query("commit");
+                expect((await result).decision).toBe("expired");
+            } finally {
+                await lock.query("ROLLBACK");
+                lock.release();
+            }
+            await sql("SELECT pma_platform.request_turn_stop($1,$2)", a.sessionId, a.turn.id);
+            expect((await client.execute(batch.route, issue(19))).decision).toBe("stopped");
+            expect((await client.prepare(a)).decision).toBe("stopped");
+            await finish(a);
+            expect((await client.execute(batch.route, issue(20))).decision).toBe("fenced");
+            expect(sent).toBe(1);
+            expect(await sql("select from pma_platform.tool_operations")).toHaveLength(0);
         } finally {
-            await lock.query("ROLLBACK");
-            lock.release();
+            await server.close();
         }
-        expect(sent).toBe(1);
-        expect(await sql("select from pma_platform.tool_operations")).toHaveLength(1);
+    });
+    it("bounds outstanding numbers per lease and expires them even when they were never used", async () => {
+        const a = await start(), b = await start(), secret = id();
+        const server = await startSandboxService({ ...service.options, secret });
+        const time = vi.spyOn(performance, "now");
+        try {
+            const client = sandboxClient("http://127.0.0.1:" + server.port, secret);
+            const first = await client.prepare(a);
+            if (first.decision !== "ready") throw Error(first.decision);
+            for (let i = 0; i < 3; i++) expect((await client.prepare(a)).decision).toBe("ready");
+            expect((await client.prepare(a)).decision).toBe("unavailable");
+            expect((await client.prepare(b)).decision).toBe("ready");
+            const op = request(a);
+            op.address.id = first.numbers[0];
+            time.mockReturnValue(performance.now() + 61_000);
+            expect((await client.execute(first.route, op)).decision).toBe("unconfirmed");
+            expect((await client.prepare(a)).decision).toBe("ready");
+            expect(sent).toBe(0);
+        } finally {
+            time.mockRestore();
+            await server.close();
+        }
+    });
+    it("requires fresh numbers after restart and never moves a command to a new allocation", async () => {
+        const a = await start(), secret = id();
+        const launch = () => startSandboxService({ ...service.options, secret });
+        const client = (port: number) => sandboxClient("http://127.0.0.1:" + port, secret);
+        const original = await launch();
+        const issued = await client(original.port).prepare(a);
+        await original.close();
+        if (issued.decision !== "ready") throw Error(issued.decision);
+        const next = await launch();
+        try {
+            const receiver = client(next.port);
+            const req = request(a);
+            req.address.id = issued.numbers.pop()!;
+            expect((await receiver.execute(issued.route, req)).decision).toBe("unconfirmed");
+            const fresh = await receiver.prepare(a);
+            if (fresh.decision !== "ready") throw Error(fresh.decision);
+            expect(fresh.route.boot).not.toBe(issued.route.boot);
+            expect(fresh.route.allocation).toBe(issued.route.allocation);
+            expect((await receiver.execute(fresh.route, req)).decision).toBe("unconfirmed");
+            const late = request(a, 18);
+            late.address.id = fresh.numbers.pop()!;
+            await sql("DELETE FROM pma_platform.sandbox_turn_uses");
+            await sql("DELETE FROM pma_platform.workspace_allocations");
+            const replacement = await receiver.prepare(a);
+            if (replacement.decision !== "ready") throw Error(replacement.decision);
+            expect(replacement.route.allocation).not.toBe(fresh.route.allocation);
+            expect((await receiver.execute(fresh.route, late)).decision).toBe("unavailable");
+            expect((await receiver.execute(replacement.route, late)).decision).toBe("unconfirmed");
+            const newTask = request(a, 19);
+            newTask.address.id = replacement.numbers.pop()!;
+            expect((await receiver.execute(replacement.route, newTask)).decision).toBe("inline");
+            expect(sent).toBe(1);
+        } finally {
+            await next.close();
+        }
     });
     it("routes to the existing owner before admission and leaves an ambiguous send unknown", async () => {
         const a = await start(),
@@ -340,20 +410,25 @@ describe.skipIf(!db)("workspace ownership", () => {
             const { target } = await binding(a.turn.id);
             await server.manager.reconcile(target);
             const client = sandboxClient("http://127.0.0.1:" + other.port, secret);
+            const direct = sandboxClient("http://127.0.0.1:" + server.port, secret);
+            const batch = await client.prepare(a);
+            if (batch.decision !== "ready") throw Error(batch.decision);
+            expect(batch.route.backend).toBe("local");
             const r = request(a);
+            r.address.id = batch.numbers.pop()!;
             provider.execute = async () => {
                 sent++;
                 state = "unknown";
                 throw Error("guest response lost");
             };
-            expect(await client(r)).toBe("accepted");
-            expect(await client(r)).toBe("duplicate");
+            const results = await Promise.all(Array.from({length: 10}, (_, i) =>
+                (i % 2 ? client : direct).execute(batch.route, r)));
+            expect(results.filter(r => r.decision === "unconfirmed")).toHaveLength(9);
+            expect(results.find(r => r.decision === "inline")).toMatchObject({
+                reply: { isError: true, text: expect.stringContaining("Outcome unknown") },
+            });
             await expect.poll(async () => (await current()).recheck_id).toBeTruthy();
-            await expect
-                .poll(async () =>
-                    JSON.parse((await sql("select result from pma_platform.tool_operations"))[0].result),
-                )
-                .toMatchObject({ isError: true, text: expect.stringContaining("Outcome unknown") });
+            expect(await sql("select from pma_platform.tool_operations")).toHaveLength(0);
             expect(sent).toBe(1);
         } finally {
             await other.close();

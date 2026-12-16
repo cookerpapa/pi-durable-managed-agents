@@ -121,7 +121,7 @@ describe.skipIf(!base || !image)("real managed sandbox", () => {
             cleanup.push(() => service.close());
             let transport = sandboxClient("http://127.0.0.1:" + service.port, secret);
             const bad = sandboxClient("http://127.0.0.1:" + service.port, id());
-            await expect(bad({} as never)).rejects.toThrow("unavailable");
+            await expect(bad.submit({} as never)).rejects.toThrow("unavailable");
             const brokers = process.env.PMA_TEST_KAFKA_BROKERS;
             const topic = brokers ? "vm-" + id() : undefined;
             let kafka;
@@ -172,7 +172,7 @@ describe.skipIf(!base || !image)("real managed sandbox", () => {
                 maxSessions: 2,
                 leaseMs: 30000,
                 schedulerUrl: "ws://127.0.0.1:" + scheduler.port + "/worker",
-                sessionExtensions: (jobs) => [sandboxTools(jobs, (request) => transport(request))],
+                sessionExtensions: (jobs) => [sandboxTools(jobs, transport)],
                 onError: (e) => errors.push(e),
             });
             cleanup.push(() => worker.stop(2000));

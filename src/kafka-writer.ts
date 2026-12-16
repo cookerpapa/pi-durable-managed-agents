@@ -90,10 +90,13 @@ async function* readSessionLog(
 
 export async function waitForProjection(
     pool: Pool, topic: string, position: LogPosition, signal: AbortSignal,
+    pause: (ms: number) => Promise<void> = ms => delay(ms, undefined, { signal }),
 ): Promise<void> {
+    let interval = 100;
     for (;;) {
         signal.throwIfAborted();
         if (await projectionOffset(pool, topic, position.partition) > position.offset) return;
-        await delay(50, undefined, { signal });
+        await pause(interval);
+        interval = Math.min(interval * 2, 2000);
     }
 }

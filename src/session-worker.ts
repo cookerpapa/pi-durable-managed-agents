@@ -61,6 +61,7 @@ type OwnedSession = PressureSlot & {
     stop: boolean;
     reply: boolean;
     short?: ShortToolWaits;
+    heartbeat?: () => void;
     freezeMail?: () => void;
     clearBranches?: () => void;
     epoch: string;
@@ -243,6 +244,7 @@ export function startSessionWorker(options: WorkerOptions) {
         let settled = false;
         let parked = false;
         let closingLease = false;
+        let stopSettled = false;
         let renewal: Promise<void> | undefined;
         let cleanupDeadline: NodeJS.Timeout | undefined;
         function watchCleanup() {
@@ -258,7 +260,9 @@ export function startSessionWorker(options: WorkerOptions) {
         const loseLease = () => abort.abort(new SessionLeaseLost(lease.sessionId));
         let deadlineTimer = setTimeout(loseLease, Math.max(0, owner.expires - performance.now()));
         let kafkaStorage: KafkaSessionStorage | undefined;
-        const heartbeat = setInterval(() => {
+        let retry: NodeJS.Timeout | undefined;
+        let retryMs = 25;
+        const heartbeat = () => {
             if (closingLease || abort.signal.aborted || renewal) return;
             const began = performance.now();
             const storage = kafkaStorage?.refreshDue ? kafkaStorage : undefined;
@@ -266,6 +270,15 @@ export function startSessionWorker(options: WorkerOptions) {
             renewal = leases.renewWorker(lease, !!storage).then((renewed) => {
                 if (closingLease || abort.signal.aborted) return;
                 if (!renewed || performance.now() >= owner.expires) return loseLease();
+                if (renewed.busy) {
+                    retry = setTimeout(() => {
+                        retry = undefined;
+                        heartbeat();
+                    }, Math.min(retryMs, cadenceMs));
+                    retryMs = Math.min(retryMs * 2, 500);
+                    return;
+                }
+                retryMs = 25;
                 if (renewed.stop && !owner.stop) stopWork(owner);
                 clearTimeout(deadlineTimer);
                 owner.expires = began + options.leaseMs;
@@ -284,7 +297,11 @@ export function startSessionWorker(options: WorkerOptions) {
                 options.onError?.(error);
                 loseLease();
             }).finally(() => { renewal = undefined; });
-        }, cadenceMs);
+        };
+        owner.heartbeat = () => {
+            if (!retry && performance.now() >= owner.expires - options.leaseMs + cadenceMs / 2) heartbeat();
+        };
+        const pause = (ms: number) => waitForProgress(events, abort.signal, ms);
 
         try {
             await bootstrap;
@@ -418,7 +435,7 @@ export function startSessionWorker(options: WorkerOptions) {
                     if (await delivery.start(context, false, prepare)) break;
                     if ((await current.inspect(context)).tasks.length > 0) break;
                     if (lease.turn.continuedFrom && await delivery.continueRun(lease.turn.id, context)) break;
-                    await kafkaStorage?.waitUntilProjected(abort.signal);
+                    await kafkaStorage?.waitUntilProjected(abort.signal, pause);
                     if (await turns.finishEmpty(lease, lease.turn.id)) {
                         settled = true;
                         break;
@@ -440,10 +457,16 @@ export function startSessionWorker(options: WorkerOptions) {
                         if (t.record.owner === undefined) await current.abortTask(t.record.id,context);
                     }
                     for (const id of ids) await (await current.conversation(id,context))?.abort(context,{background:true});
-                    await kafkaStorage?.waitUntilProjected(abort.signal);
-                    if (await turns.leaseState(lease,lease.turn.id)==="running") {
-                        await turns.finishEmpty(lease,lease.turn.id);
+                    const drained = await current.inspect(context);
+                    if (drained.tasks.length || drained.submissions.length || current.wake().active) {
+                        if (observed === progress) await pause(100);
+                        continue;
                     }
+                    clearTimeout(cleanupDeadline);
+                    cleanupDeadline = undefined;
+                    await kafkaStorage?.waitUntilProjected(abort.signal, pause);
+                    const state = await turns.leaseState(lease, lease.turn.id);
+                    stopSettled = state === "completed" || (state === "running" && await turns.finishEmpty(lease, lease.turn.id));
                     break;
                 }
                 if (owner.reply) {
@@ -518,7 +541,8 @@ export function startSessionWorker(options: WorkerOptions) {
             reportWaits();
             const completed = settled && !abort.signal.aborted;
             closingLease = true;
-            clearInterval(heartbeat);
+            owner.heartbeat = undefined;
+            clearTimeout(retry);
             clearTimeout(deadlineTimer);
             watchCleanup();
             if (!completed) abort.abort();
@@ -545,7 +569,7 @@ export function startSessionWorker(options: WorkerOptions) {
                         if (!kafkaStorage) history.keep(lease.sessionId);
                     } else {
                         history.discard(lease.sessionId);
-                        if (!parked) await leases.expire(lease);
+                        if (!parked && !stopSettled) await leases.expire(lease);
                     }
                 } finally {
                     clearTimeout(cleanupDeadline);
@@ -691,6 +715,9 @@ export function startSessionWorker(options: WorkerOptions) {
         void release.finally(()=>{ trimming=false; });
     },options.memoryCheckMs ?? 1000);
     const repairTimer = setInterval(repairHints, cadenceMs);
+    const renewTimer = setInterval(() => {
+        for (const owner of sessions.values()) owner.heartbeat?.();
+    }, cadenceMs);
     connect();
     return {
         stats,
@@ -716,6 +743,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 for (const session of sessions.values()) session.abort.abort(new Error("Worker drain deadline reached"));
                 return await within(drained, 2_000);
             } finally {
+                clearInterval(renewTimer);
                 await wake.close();
             }
         },
