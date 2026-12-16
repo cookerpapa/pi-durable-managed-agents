@@ -1,5 +1,5 @@
 import { commandHash, ToolExecutor } from "../src/tool-executor.ts";
-import { ROOT_CONVERSATION_ID, type EntryId, type Seq, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type EntryId, type Seq, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
     fauxProvider,
@@ -11,7 +11,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { Pool } from "pg";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openaiDefaults } from "../src/agent-settings.ts";
 import { createAccountServer } from "../src/account-api.ts";
 import { provisionUser, accountAuthentication } from "../src/authentication.ts";
@@ -642,6 +642,7 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         expect(active.sessionId).toBe(msg.sessionId);
         await call(member + "disable", a.cookie, {});
         expect((await turns.active(msg.sessionId))?.stopRequested).toBe(true);
+        expect((await new SessionLeases(pool, 30000).renewWorker(active, false))?.stop).toBe(true);
         const command = { name: "echo", arguments: { text: "late" } };
         const executor = new ToolExecutor(pool, async () => {
             throw new Error("Disabled work must not dispatch");
@@ -862,11 +863,113 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
             await scheduler.close();
         }
     });
+    it("grants each warm claim separately and runs repeated generations without a per-request PG check", async () => {
+        await listen();
+        const user = await account("local_grant"), input = letter("first");
+        const prefix = "tenants/" + user.tenant + "/sessions";
+        const topic = randomUUID(), scheduler = await startWakeScheduler({ databaseUrl, secret, kafkaTopic: topic, pollMs: 40 });
+        const projection = new PartitionProjection(pool, topic, 0, 0n);
+        let offset = 0n;
+        const errors: unknown[] = [], requests: string[][] = [];
+        const baseModels = createModels();
+        const faux = fauxProvider({ api: "pma-test-model", provider: "pma-test", tokensPerSecond: 1_000_000 });
+        baseModels.setProvider(faux.provider);
+        const proxy = "https://model.test/v1", endpoint = proxy + "/responses";
+        const send = globalThis.fetch;
+        const transport = vi.spyOn(globalThis, "fetch").mockImplementation(async (uri, options) => {
+            if (uri !== endpoint) return send(uri, options);
+            requests.push(new Headers(options?.headers).get("x-pma-request")!.split(" "));
+            return new Response();
+        });
+        const sends: (typeof fetch)[] = [];
+        const models = new Proxy(baseModels, {
+            get(target, key) {
+                const fn = Reflect.get(target, key, target);
+                if (key !== "streamSimple") return typeof fn === "function" ? fn.bind(target) : fn;
+                return (...args: unknown[]) => {
+                    const send = (args[2] as { fetch: typeof fetch }).fetch;
+                    sends.push(send);
+                    if (sends.length === 1) {
+                        // A suspended event loop has crossed the deadline before its timer can run.
+                        const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 31_000);
+                        try { expect(() => send(endpoint)).toThrow("grant ended"); }
+                        finally { clock.mockRestore(); }
+                    }
+                    if (sends.length === 3) expect(() => sends[0](endpoint)).toThrow("grant ended");
+                    void send(endpoint);
+                    return Reflect.apply(fn, target, args);
+                };
+            },
+        });
+        faux.setResponses([message(tool("echo", {}), { stopReason: "toolUse" }), message("answer"), message("warm")]);
+        const query = vi.spyOn(pool, "query");
+        const worker = startSessionWorker({
+            pool, models, secret, agent: defaults.agent, maxSessions: 1, leaseMs: 30000, usageProxy: proxy,
+            schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: e => errors.push(e),
+            extensions: [defineExtension({ name: "test-echo", tools: [defineTool({
+                name: "echo", description: "echo", parameters: { type: "object", properties: {} }, replay: "safe",
+                async execute() { return { output: [{ type: "text", text: "ok" }] }; },
+            })] })],
+            kafka: {
+                topic, async disconnect() {}, async *readSession() { throw new Error("unexpected draft"); },
+                async publish(record) {
+                    const i = offset++;
+                    await projection.apply([{ offset: i, record }]);
+                    return { partition: 0, offset: i, bytes: 100 };
+                },
+            },
+        });
+        try {
+            expect((await call(prefix, user.cookie, input)).ok).toBe(true);
+            await expect.poll(() => sends.length === 2 && !worker.activeSessions).toBe(true);
+            expect(() => sends[0](endpoint)).toThrow("grant ended");
+            expect((await call(prefix + "/" + input.sessionId + "/messages", user.cookie, letter("again"))).ok).toBe(true);
+            await expect.poll(() => sends.length === 3 && !worker.activeSessions).toBe(true);
+            expect(worker.stats.warmHarnessHits).toBe(1);
+            expect(requests.map(x => x.slice(1))).toEqual(Array(3).fill([input.sessionId, user.tenant, user.userId, "generation"]));
+            expect(query.mock.calls.filter(([sql]) => /pma_platform\.available\(/.test(String(sql)))).toHaveLength(0);
+            expect(errors).toEqual([]);
+        } finally {
+            await worker.stop(1500);
+            await scheduler.close();
+            query.mockRestore();
+            transport.mockRestore();
+        }
+    }, 12000);
+
+    it("stops work on workspace deletion and rechecks unavailable work at claim and renewal", async () => {
+        await listen();
+        const user = await account("revoke_grants"), prefix = "tenants/" + user.tenant + "/";
+        const leases = new SessionLeases(pool, 30000), turns = new PlatformTurns(pool);
+        for (const path of ["api", "claim", "renew"]) {
+            const { workspaceId } = await (await call(prefix + "workspaces", user.cookie, { name: path })).json();
+            const mail = { ...letter(path), workspaceId };
+            expect((await call(prefix + "sessions", user.cookie, mail)).ok).toBe(true);
+            const first = path === "claim" ? undefined : await leases.claimNext();
+            if (first) {
+                expect(first.managed).toEqual({ tenant_id: user.tenant, assigned_user_id: user.userId });
+                expect((await leases.renewWorker(first, false))?.stop).toBe(false);
+            }
+            if (path === "api") {
+                expect((await call(prefix + "workspaces/" + workspaceId + "/delete", user.cookie, {})).ok).toBe(true);
+                expect((await turns.active(mail.sessionId))?.stopRequested).toBe(true);
+            } else {
+                // A recovery owner or missed hint still observes the persistent access change.
+                await pool.query("UPDATE pma_platform.workspaces SET deleted_at=now() WHERE workspace_id=$1", [workspaceId]);
+            }
+            const claimed = first ?? (await leases.claimNext())!;
+            if (!first) expect(claimed.turn.stopRequested).toBe(true);
+            expect((await leases.renewWorker(claimed, false))?.stop).toBe(true);
+            expect(await turns.finishEmpty(claimed, claimed.turn.id)).toBe(true);
+            expect(await leases.renewWorker(claimed, false)).toBeUndefined();
+        }
+    });
+
     it("refuses generation and compaction at the model port before reaching the provider", async () => {
         const models = createModels();
         const faux = fauxProvider();
         models.setProvider(faux.provider);
-        const gated = withCompleteToolCalls(models, true, async () => false);
+        const gated = withCompleteToolCalls(models, true, () => undefined);
         const ctx = { messages: [] };
         const stream = gated.streamSimple(faux.getModel(), ctx);
         expect((await stream.result()).stopReason).toBe("aborted");

@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream, type Model, type Api, type AssistantMessage } from "@earendil-works/pi-ai";
-import { gatewayArguments, type ModelOwner } from "./model-gateway.ts";
+import { gatewayArguments, type ModelGrant } from "./model-gateway.ts";
 import type { Models } from "@earendil-works/pi-ai/models";
 
 function withoutToolCalls(message: AssistantMessage): AssistantMessage {
@@ -75,37 +75,29 @@ function denied(model: Model<Api>): AssistantMessage {
     };
 }
 
-export function withCompleteToolCalls(models: Models, streamText = true, allowed?: () => Promise<boolean | ModelOwner>): Models {
+export function withCompleteToolCalls(models: Models, streamText = true, grant?: () => ModelGrant | undefined): Models {
     return new Proxy(models, {
         get(target, key) {
             const value = Reflect.get(target, key, target);
             if (typeof value !== "function") return value;
             if (key === "stream" || key === "streamSimple" || key === "streamDeferred") {
                 return (...args: unknown[]) => {
-                    const start = (owner: true | ModelOwner = true) => completeToolStream(
-                        Reflect.apply(value, target, owner === true ? args : gatewayArguments(owner, key, args)), streamText,
-                    );
-                    if (!allowed) return start();
-                    const stream = createAssistantMessageEventStream();
-                    const abort = () =>
+                    const current = grant?.();
+                    if (grant && !current?.active()) {
+                        const stream = createAssistantMessageEventStream();
                         stream.push({ type: "error", reason: "aborted", error: denied(args[0] as Model<Api>) });
-                    void allowed()
-                        .then(async (ok) => {
-                            if (!ok) return abort();
-                            const source = start(ok);
-                            for await (const event of source) stream.push(event);
-                            stream.end(await source.result());
-                        })
-                        .catch(abort);
-                    return stream;
+                        return stream;
+                    }
+                    return completeToolStream(Reflect.apply(value, target,
+                        current ? gatewayArguments(current, key, args) : args), streamText);
                 };
             }
             if (key === "complete" || key === "completeSimple" || key === "fetchDeferred") {
                 return async (...args: unknown[]) => {
-                    const owner = allowed ? await allowed() : true;
-                    if (!owner) return denied(args[0] as Model<Api>);
+                    const current = grant?.();
+                    if (grant && !current?.active()) return denied(args[0] as Model<Api>);
                     return completeResponse(await Reflect.apply(value, target,
-                        owner === true ? args : gatewayArguments(owner, key, args)));
+                        current ? gatewayArguments(current, key, args) : args));
                 };
             }
             return value.bind(target);

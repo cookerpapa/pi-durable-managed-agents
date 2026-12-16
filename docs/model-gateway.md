@@ -30,7 +30,7 @@ To test with disposable brokers, set `PMA_TEST_CPA_BINARY` to the absolute path 
 
 ## Wire contract
 
-After the existing Session authorization succeeds, the Worker sets one private `X-Pma-Request` header containing four space-separated UUIDs in the order request, Session, tenant, assigned user, followed by purpose. The request ID is generated per HTTP send, including retries by the client. The pinned Worker image generates UUIDv7. Runtimes without native v7 support use UUIDv4. The pinned Pi Durable 1.10.0 generation path calls `streamSimple`. Compaction calls `completeSimple`. Other methods carry `unknown`. A contract test covers both native paths.
+After a [local lease check](adr/0008-local-model-admission.md), the Worker sets one private `X-Pma-Request` header containing four space-separated UUIDs in the order request, Session, tenant, assigned user, followed by purpose. The request ID is generated per HTTP send, including retries by the client. The pinned Worker image generates UUIDv7. Runtimes without native v7 support use UUIDv4. The pinned Pi Durable 1.10.0 generation path calls `streamSimple`. Compaction calls `completeSimple`. Other methods carry `unknown`. A contract test covers both native paths.
 
 CPA's request interceptor omits the request body on both phases, removes the header before upstream selection and correlates usage and completion callbacks by CPA trace ID. The model provider's cache Session ID can change during compaction. The plugin ignores an absent or malformed header. It never copies arbitrary headers, errors, credentials, prompts or output into Kafka.
 

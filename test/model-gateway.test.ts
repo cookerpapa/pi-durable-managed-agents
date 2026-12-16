@@ -24,7 +24,7 @@ it("tags physical HTTP sends independently without modifying Pi headers or follo
     };
     const headers = new Headers({ authorization: "test", "x-pma-request": "discard" });
     const original = { fetch: send };
-    const tagged = gatewayArguments(who, "streamSimple", [null, null, original])[2] as typeof original;
+    const tagged = gatewayArguments({ active: () => true, owner: who }, "streamSimple", [null, null, original])[2] as typeof original;
     await tagged.fetch(who.proxy + "responses", { headers });
     await tagged.fetch(new Request(who.proxy + "responses", { headers }));
     expect(received[0][0]).not.toBe(received[1][0]);
@@ -37,6 +37,16 @@ it("tags physical HTTP sends independently without modifying Pi headers or follo
     expect(() => tagged.fetch("https://elsewhere.test/v1/responses")).toThrow("destination");
     expect(() => tagged.fetch(who.proxy + "models")).toThrow("destination");
     expect(received).toHaveLength(2);
+});
+
+it("rechecks the local lease on SDK retries even with usage tagging disabled", async () => {
+    const send = vi.fn(async () => new Response());
+    let live = true;
+    const opts = gatewayArguments({ active: () => live }, "completeSimple", [null, null, { fetch: send }])[2] as { fetch: typeof fetch };
+    await opts.fetch("https://proxy.test/v1/responses");
+    live = false;
+    expect(() => opts.fetch("https://proxy.test/v1/responses")).toThrow("grant ended");
+    expect(send).toHaveBeenCalledTimes(1);
 });
 
 it("uses the current grant for generation and compaction through the pinned Pi models port", async () => {
@@ -61,7 +71,7 @@ it("uses the current grant for generation and compaction through the pinned Pi m
         },
     });
     let i = 0;
-    const models = withCompleteToolCalls(methods, true, async () => grants[i++] ?? false);
+    const models = withCompleteToolCalls(methods, true, () => i < grants.length ? { active: () => true, owner: grants[i++] } : undefined);
     faux.setResponses(["First answer", "Second answer", "Summary"].map(text => fauxAssistantMessage(text)));
     const harness = await Harness.open(await openNodeSqliteStorage(":memory:"), {
         models, registry: createRegistry(), settings: { compaction: { enabled: false, keepRecentTokens: 50 } },

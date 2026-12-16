@@ -56,6 +56,8 @@ type WorkerOptions = {
 type OwnedSession = PressureSlot & {
     turnId: string;
     leaseId: string;
+    expires: number;
+    assignment?: TurnClaim["managed"];
     stop: boolean;
     reply: boolean;
     short?: ShortToolWaits;
@@ -104,7 +106,6 @@ export function startSessionWorker(options: WorkerOptions) {
     if (!options.secret) throw new Error("The Worker socket requires a management secret");
     const growthLimit = options.viewGrowthLimitBytes ?? 32 * 1024 * 1024;
     if (!Number.isSafeInteger(growthLimit) || growthLimit < REFRESH_GROWTH_BYTES) throw new Error("View growth limit must be at least 8 MiB");
-    const models = withCompleteToolCalls(options.models);
     const wake = new SessionWakeNotifier(options.pool.options, options.onError);
     const mailbox = new PlatformMailbox(options.pool, wake);
     const branches = new BranchWaits(options.pool, options.onError);
@@ -232,7 +233,7 @@ export function startSessionWorker(options: WorkerOptions) {
     }
 
     async function drive(
-        lease: TurnClaim, owner: OwnedSession, claimedAt: number, bootstrap: Promise<void>,
+        lease: TurnClaim, owner: OwnedSession, bootstrap: Promise<void>,
     ): Promise<void> {
         const {abort,events,mailHints}=owner;
         const context = withAbortSignal(abort.signal, BACKGROUND_CONTEXT);
@@ -255,22 +256,22 @@ export function startSessionWorker(options: WorkerOptions) {
         }
         abort.signal.addEventListener("abort", watchCleanup, { once: true });
         const loseLease = () => abort.abort(new SessionLeaseLost(lease.sessionId));
-        let expires = claimedAt + options.leaseMs;
-        let deadlineTimer = setTimeout(loseLease, Math.max(0, expires - performance.now()));
+        let deadlineTimer = setTimeout(loseLease, Math.max(0, owner.expires - performance.now()));
         let kafkaStorage: KafkaSessionStorage | undefined;
         const heartbeat = setInterval(() => {
             if (closingLease || abort.signal.aborted || renewal) return;
             const began = performance.now();
             const storage = kafkaStorage?.refreshDue ? kafkaStorage : undefined;
-            const result = storage ? leases.renewWithProjection(lease) : leases.renew(lease);
-            renewal = result.then((renewed) => {
+            if (began >= owner.expires) return loseLease();
+            renewal = leases.renewWorker(lease, !!storage).then((renewed) => {
                 if (closingLease || abort.signal.aborted) return;
-                if (!renewed) { loseLease(); return; }
+                if (!renewed || performance.now() >= owner.expires) return loseLease();
+                if (renewed.stop && !owner.stop) stopWork(owner);
                 clearTimeout(deadlineTimer);
-                expires = began + options.leaseMs;
-                deadlineTimer = setTimeout(loseLease, Math.max(0, expires - performance.now()));
-                if (storage && typeof renewed === "object") {
-                    void storage.refresh(renewed).then(changed => {
+                owner.expires = began + options.leaseMs;
+                deadlineTimer = setTimeout(loseLease, Math.max(0, owner.expires - performance.now()));
+                if (storage && renewed.projection) {
+                    void storage.refresh(renewed.projection).then(changed => {
                         if (changed) stats.storageRefreshes++;
                         else stats.refreshSkips++;
                         if (changed || storage.pendingAllocation) events.emit("view");
@@ -287,6 +288,7 @@ export function startSessionWorker(options: WorkerOptions) {
 
         try {
             await bootstrap;
+            if (performance.now() >= owner.expires) return loseLease();
             if (options.kafka) {
                 const cached = idleHarnesses.take(lease.sessionId);
                 if (cached?.storage.rebind(lease, abort.signal)) {
@@ -357,21 +359,17 @@ export function startSessionWorker(options: WorkerOptions) {
             registry.install(delivery.extension);
             if (!harness) {
                 const sessionId = lease.sessionId;
-                const authorizedModels = lease.managed ? withCompleteToolCalls(options.models, true, async () => {
-                    // A warm Harness can be rebound to a later Turn. Check its current owner.
+                const authorizedModels = withCompleteToolCalls(options.models, true, () => {
+                    // Take a fresh grant per invocation, but never give its HTTP retries a different owner.
                     const live = sessions.get(sessionId);
-                    if (!live || live.stop || live.abort.signal.aborted) return false;
-                    const result = await options.pool.query(`
-                        SELECT s.tenant_id, s.assigned_user_id FROM pma_platform.sessions s JOIN pma_platform.turns t USING(session_id)
-                        WHERE s.session_id=$1 AND t.lease_id=$2 AND t.lease_until>clock_timestamp()
-                          AND t.state='running' AND NOT t.stop_requested AND pma_platform.available(s)
-                    `, [sessionId, live.leaseId]);
-                    if (result.rowCount && !live.stop && !live.abort.signal.aborted && sessions.get(sessionId) === live) {
-                        return options.usageProxy ? { ...result.rows[0], sessionId, proxy: options.usageProxy } : true;
-                    }
-                    stopWork(live);
-                    return false;
-                }) : models;
+                    if (!live) return;
+                    return {
+                        active: () => sessions.get(sessionId) === live && !live.stop && !live.closing
+                            && !live.abort.signal.aborted && performance.now() < live.expires,
+                        owner: options.usageProxy && live.assignment
+                            ? { ...live.assignment, sessionId, proxy: options.usageProxy } : undefined,
+                    };
+                });
                 harness = await openAgentHarness(storage, { models: authorizedModels, registry, onWake: onWake(lease.sessionId), settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 } } }, context);
                 stats.harnessOpens++;
             }
@@ -385,7 +383,7 @@ export function startSessionWorker(options: WorkerOptions) {
             owner.clearBranches = waits.close;
             for (const task of tasks) waits.observe(task.record);
             const preview = previews?.attach(lease.sessionId, lease.leaseId, abort.signal,
-                () => !owner.closing && performance.now() < expires && sessions.get(lease.sessionId) === owner,
+                () => !owner.closing && performance.now() < owner.expires && sessions.get(lease.sessionId) === owner,
                 busy ? await current.snapshot(LiveDoc, ROOT_CONVERSATION_ID, context) : undefined);
             let progress = 0;
             let committed = 0;
@@ -576,10 +574,11 @@ export function startSessionWorker(options: WorkerOptions) {
             const mailHints = hints.get(lease.sessionId)!;
             const owner: OwnedSession = {
                 epoch:lease.epoch,turnId:lease.turn.id,leaseId:lease.leaseId,stop:!!lease.turn.stopRequested,reply:false,
+                expires: began + options.leaseMs, assignment: lease.managed,
                 mailHints,abort,events,finished:Promise.resolve(),
             };
             sessions.set(lease.sessionId, owner);
-            owner.finished = drive(lease, owner, began, bootstrap).catch((error) => options.onError?.(error)).finally(() => {
+            owner.finished = drive(lease, owner, bootstrap).catch((error) => options.onError?.(error)).finally(() => {
                 sessions.delete(lease.sessionId);
                 owner.reclaim?.();
                 checkDrain();

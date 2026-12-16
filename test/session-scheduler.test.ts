@@ -474,6 +474,42 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         expect((await pool.query("SELECT session_id FROM pi_durable.sessions WHERE session_id=$1", [pending])).rows).toEqual([]);
     });
 
+    it("keeps scanning if a competing Kafka claimant commits after the queue snapshot", async () => {
+        for (let i = 0; i < 8; i++) await admit(target());
+        const slow = new Pool({ connectionString: databaseUrl, max: 1 });
+        const gate = await pool.connect();
+        const key = Math.floor(Math.random() * 1_000_000_000);
+        // OFFSET is evaluated inside the statement snapshot, before the first row lock.
+        slow.on("connect", client => {
+            const query = client.query;
+            client.query = new Proxy(query, {
+                apply(fn, owner, args) {
+                    if (typeof args[0] === "string" && args[0].includes("SKIP LOCKED LIMIT $2"))
+                        args[0] += ` OFFSET (SELECT 0 FROM pg_advisory_xact_lock(${key}))`;
+                    return Reflect.apply(fn, owner, args);
+                },
+            });
+        });
+        try {
+            await gate.query("SELECT pg_advisory_lock($1)", [key]);
+            const delayed = new SessionLeases(slow, 30000, undefined, "topic").claimBatch(4);
+            let first;
+            try {
+                await expect.poll(async () => (await pool.query(
+                    "SELECT FROM pg_locks WHERE locktype='advisory' AND objid=$1 AND NOT granted", [key],
+                )).rowCount).toBe(1);
+                first = await new SessionLeases(pool, 30000, undefined, "topic").claimBatch(4);
+            } finally {
+                await gate.query("SELECT pg_advisory_unlock($1)", [key]);
+            }
+            const second = await delayed;
+            expect(new Set([...first, ...second].map(c => c.sessionId)).size).toBe(8);
+        } finally {
+            gate.release();
+            await slow.end();
+        }
+    });
+
     it("merges expired direct leases with queued work and keeps Kafka recovery behind its fence", async () => {
         for (let i = 0; i < 3; i++) await admit(target());
         const direct = new SessionLeases(pool, 30_000);

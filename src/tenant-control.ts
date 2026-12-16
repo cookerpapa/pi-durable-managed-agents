@@ -373,6 +373,15 @@ export class TenantControl {
                 operation === "delete" &&
                 parts.length === 3
             ) {
+                // Take Session locks before the workspace lock, in the same order as tool admission.
+                await db.query(
+                    `SELECT pma_platform.request_turn_stop(s.session_id,t.id)
+                     FROM pma_platform.sessions s JOIN pma_platform.turns t USING (session_id)
+                     WHERE s.tenant_id=$1 AND s.assigned_user_id=$2 AND s.workspace_id=$3
+                       AND t.state<>'completed' AND t.workspace_snapshot->>'workspaceId'=$3
+                     ORDER BY s.session_id`,
+                    [tenantId, userId, uuid(target)],
+                );
                 const result = await db.query(
                     `UPDATE pma_platform.workspaces SET deleted_at=coalesce(deleted_at,clock_timestamp())
                      WHERE tenant_id=$1 AND assigned_user_id=$2 AND workspace_id=$3 AND name<>'Default'`,

@@ -6,7 +6,12 @@ import { turnFromRow, type PlatformTurn, type TurnRow } from "./turn-record.ts";
 
 export type SessionLease = Readonly<{ sessionId: string; epoch: string; leaseId: string }>;
 export type RenewedProjection = Readonly<{ lease: SessionLease; nextSeq: string; deadline: number }>;
-export type TurnClaim = SessionLease & { turn: PlatformTurn; agentPath: string; managed?: boolean; projectedNextSeq?: string };
+export type TurnClaim = SessionLease & {
+    turn: PlatformTurn;
+    agentPath: string;
+    managed?: { tenant_id: string; assigned_user_id: string };
+    projectedNextSeq?: string;
+};
 
 export class SessionLeaseLost extends Error {
     constructor(sessionId: string) {
@@ -113,11 +118,13 @@ export class SessionLeases {
         return inTransaction(this.pool, "claim", async (client) => {
             type Candidate = { session_id: string; uninitialized?: boolean };
             const select = claimableTurns(kafka, "claim");
+            // Recheck the queued Turn if another claim commits between the scan snapshot and row locking.
+            const lock = kafka ? "FOR UPDATE OF l,t SKIP LOCKED" : "FOR UPDATE OF l SKIP LOCKED";
             const locked: Candidate[] = [];
             if (preferredSession) {
                 const preferred = await client.query<Candidate>(`
                     ${select} AND t.session_id=$1 AND NOT (t.session_id=ANY($2::uuid[]))
-                    FOR UPDATE OF l SKIP LOCKED LIMIT 1
+                    ${lock} LIMIT 1
                 `, [preferredSession, excludedSessions, binding]);
                 locked.push(...preferred.rows);
             }
@@ -127,7 +134,7 @@ export class SessionLeases {
                 const rest = await client.query<Candidate>(`
                     ${select} AND NOT (t.session_id=ANY($1::uuid[]))
                     ORDER BY t.created_at,t.session_id
-                    FOR UPDATE OF l SKIP LOCKED LIMIT $2
+                    ${lock} LIMIT $2
                 `, [skip, limit - locked.length, binding]);
                 locked.push(...rest.rows);
             }
@@ -171,34 +178,52 @@ export class SessionLeases {
                 ) SELECT set_config('pma.lease_ms',$1,true)
             `, [String(this.durationMs), sessions, binding]);
             const { rows } = await client.query<TurnRow & {
-                epoch: string; lease_id: string; projected_next_seq: string | null; managed: boolean; agent_path: string;
+                epoch: string; lease_id: string; projected_next_seq: string | null; agent_path: string;
+                tenant_id: string | null; assigned_user_id: string | null; available: boolean;
             }>(`
                 WITH candidate AS MATERIALIZED (
                     SELECT l.session_id,c.position,t.id,l.epoch,s.next_seq AS projected_next_seq,
-                        EXISTS(SELECT FROM pma_platform.sessions a WHERE a.session_id=l.session_id AND a.tenant_id IS NOT NULL) AS managed
+                        a.tenant_id,a.assigned_user_id,pma_platform.available(a) AS available
                     FROM unnest($1::uuid[]) WITH ORDINALITY c(session_id,position)
                     JOIN pma_platform.session_fencing l USING (session_id)
                     ${kafkaLeaseProjection}
+                    LEFT JOIN pma_platform.sessions a ON a.session_id=l.session_id
                     JOIN pma_platform.turns t ON t.session_id=l.session_id AND t.state='queued'
                     WHERE l.storage_binding=$2 AND ${kafka ? claimableKafkaLease : claimableDirectLease}
                 ), started AS (
                     UPDATE pma_platform.turns t SET state='running'
                     FROM candidate c WHERE t.id=c.id
-                    RETURNING t.*,c.epoch,c.projected_next_seq,c.managed
+                    RETURNING t.*,c.epoch,c.projected_next_seq,c.tenant_id,c.assigned_user_id,c.available
                 )
                 SELECT t.*,pma_platform.agent_path(t.session_id) AS agent_path FROM started t JOIN candidate c USING (session_id)
                 ORDER BY c.position
             `, [sessions, binding]);
+            for (const row of rows) {
+                if (row.tenant_id && !row.available && !row.stop_requested) {
+                    await client.query("SELECT pma_platform.request_turn_stop($1,$2)", [row.session_id, row.id]);
+                    row.stop_requested = true;
+                }
+            }
             return rows.map((claimed) => ({
                 sessionId: claimed.session_id,
                 agentPath: claimed.agent_path,
-                ...(claimed.managed ? {managed:true} : {}),
+                ...(claimed.tenant_id && claimed.assigned_user_id ? {
+                    managed: { tenant_id: claimed.tenant_id, assigned_user_id: claimed.assigned_user_id },
+                } : {}),
                 epoch: claimed.epoch,
                 leaseId: claimed.lease_id,
                 projectedNextSeq: kafka ? claimed.projected_next_seq ?? undefined : undefined,
                 turn: turnFromRow(claimed),
             }));
         });
+    }
+
+    async renewWorker(lease: TurnClaim, refresh: boolean) {
+        const deadline = performance.now() + this.durationMs;
+        const row = await this.updateDeadline(lease, this.durationMs, refresh, !!lease.managed);
+        if (!row) return;
+        const projection = refresh ? this.projection(lease, deadline, row.next_seq) : undefined;
+        return { stop: row.stop_requested, projection };
     }
 
     async renew(lease: SessionLease): Promise<boolean> {
@@ -209,8 +234,12 @@ export class SessionLeases {
         const deadline = performance.now() + this.durationMs;
         const row = await this.updateDeadline(lease, this.durationMs, true);
         if (!row) return;
-        if (row.next_seq == null) throw new Error("Kafka Session metadata missing at renewal");
-        return { lease, nextSeq: row.next_seq, deadline };
+        return this.projection(lease, deadline, row.next_seq);
+    }
+
+    private projection(lease: SessionLease, deadline: number, nextSeq?: string): RenewedProjection {
+        if (nextSeq == null) throw new Error("Kafka Session metadata missing at renewal");
+        return { lease, nextSeq, deadline };
     }
 
     async expire(lease: SessionLease): Promise<boolean> {
@@ -219,19 +248,26 @@ export class SessionLeases {
         return expired;
     }
 
-    private updateDeadline(lease: SessionLease, durationMs: number, projection = false) {
+    private updateDeadline(lease: SessionLease, durationMs: number, projection = false, managed = false) {
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query(`
                 SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 AND epoch=$2
                     AND NOT epoch_reserved AND storage_binding=$3 FOR UPDATE
             `, [lease.sessionId, lease.epoch, storageBinding(this.kafkaTopic)]);
             if (locked.rowCount !== 1) return;
-            const changed = await client.query<{ next_seq?: string }>(`
+            const changed = await client.query<{ id: string; stop_requested: boolean; available: boolean; next_seq?: string }>(`
                 UPDATE pma_platform.turns SET lease_until=clock_timestamp()+$3::bigint*interval '1 millisecond'
-                WHERE session_id=$1 AND lease_id=$2::uuid AND lease_until>clock_timestamp()
-                RETURNING ${projection ? "(SELECT next_seq FROM pi_durable.sessions WHERE session_id=$1) AS next_seq" : "1"}
+                WHERE session_id=$1 AND lease_id=$2::uuid AND state='running' AND lease_until>clock_timestamp()
+                RETURNING id,stop_requested,
+                    ${managed ? "EXISTS(SELECT FROM pma_platform.sessions s WHERE s.session_id=$1 AND pma_platform.available(s))" : "true"} AS available
+                    ${projection ? ",(SELECT next_seq FROM pi_durable.sessions WHERE session_id=$1) AS next_seq" : ""}
             `, [lease.sessionId, lease.leaseId, durationMs]);
-            return changed.rows[0];
+            const row = changed.rows[0];
+            if (row && !row.available && !row.stop_requested) {
+                await client.query("SELECT pma_platform.request_turn_stop($1,$2)", [lease.sessionId, row.id]);
+                row.stop_requested = true;
+            }
+            return row;
         });
     }
 }

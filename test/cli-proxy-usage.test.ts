@@ -76,7 +76,7 @@ it.skipIf(!brokers || !binary)("runs the official gateway with synthetic credent
             const res = await fetch(proxy + "/models", { headers }).catch(() => null);
             return res?.ok && (await res.text()).includes(model);
         }, { timeout: 10000 }).toBe(true);
-        const sender = gatewayArguments({ ...identity, proxy }, "streamSimple", [null, null, {}])[2] as { fetch: typeof fetch };
+        const sender = gatewayArguments({ active: () => true, owner: { ...identity, proxy } }, "streamSimple", [null, null, {}])[2] as { fetch: typeof fetch };
         const result = await sender.fetch(proxy + "/responses", { method: "POST", headers, signal: AbortSignal.timeout(9000),
             body: JSON.stringify({ model, stream: true, input: [{ role: "user", content: canary }] }) });
         expect(result.status).toBe(200);
