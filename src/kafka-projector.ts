@@ -6,6 +6,10 @@ import { decodeSessionRecord } from "./session-log.ts";
 
 const { CODES, KafkaConsumer } = kafka;
 const batchSize = 128;
+const readSize = 256;
+const maxBatchWaitMs = 50;
+const idleReadMs = 100;
+const drainIntervalMs = 10;
 const maxQueued = 4096;
 const batchBytes = 8 * 1024 * 1024;
 const queueBytes = 64 * 1024 * 1024;
@@ -92,7 +96,6 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
     consumer.on("event.error", (error) => {
         if (error.isFatal) failure ??= error;
     });
-    consumer.setDefaultConsumeTimeout(25);
 
     async function assign(offered: Assignment[], current: number): Promise<void> {
         const loaded = await Promise.all(offered.map(async ({ partition, topic }) => {
@@ -112,11 +115,10 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
             partitions.set(partition, { projection, queue: [], bytes: 0, readyAt: 0 });
         }
     }
-    function schedule(partition: Partition): void {
+    function schedule(partition: Partition, now: number): void {
         if (partition.inFlight || !partition.queue.length
-            || (partition.queue.length < batchSize && partition.bytes < batchBytes && Date.now() < partition.readyAt)) return;
+            || (partition.queue.length < batchSize && partition.bytes < batchBytes && now < partition.readyAt)) return;
         const { batch, bytes } = takeProjectionBatch(partition.queue);
-        partition.readyAt = Date.now() + 8;
         partition.inFlight = partition.projection.apply(batch).finally(() => {
             partition.bytes -= bytes;
             partition.inFlight = undefined;
@@ -131,15 +133,22 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
             consumer.connect(undefined, (error) => error ? reject(error) : resolve());
         });
         consumer.subscribe([options.topic]);
+        let readWasFull = false;
         while (!options.signal.aborted && !failure) {
             if (pending) {
                 const { current, offered } = pending;
                 pending = undefined;
                 await assign(offered, current);
+                readWasFull = false;
+                continue;
             }
-            let queued = 0, bytes = 0;
+            const now = performance.now();
+            let queued = 0, bytes = 0, waitMs = drainIntervalMs;
             for (const partition of partitions.values()) {
-                schedule(partition);
+                schedule(partition, now);
+                if (partition.queue.length && !partition.inFlight) {
+                    waitMs = Math.min(waitMs, Math.ceil(partition.readyAt - now));
+                }
                 queued += partition.queue.length;
                 bytes += partition.bytes;
             }
@@ -147,16 +156,24 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
                 await delay(5);
                 continue;
             }
+            // The binding applies its timeout to each record. Only block when asking for one.
             const generation = assignment;
-            const messages = await new Promise<Message[]>((resolve, reject) => {
-                consumer.consume(256, (error, records) => error ? reject(error) : resolve(records));
-            });
+            const count: number = readWasFull || queued > 0 ? readSize : 1;
+            if (!readWasFull && queued > 0) await delay(waitMs);
+            if (options.signal.aborted || failure) break;
             if (generation !== assignment) continue;
+            consumer.setDefaultConsumeTimeout(count === 1 ? idleReadMs : 0);
+            const messages = await new Promise<Message[]>((resolve, reject) => {
+                consumer.consume(count, (error, records) => error ? reject(error) : resolve(records));
+            });
+            readWasFull = generation === assignment && messages.length === count;
+            if (generation !== assignment) continue;
+            const readyAt = performance.now() + maxBatchWaitMs;
             for (const message of messages) {
                 const partition = partitions.get(message.partition);
                 if (!partition) throw new Error("Kafka delivered a record outside the loaded assignment");
                 if (!Number.isSafeInteger(message.offset) || message.offset < 0) throw new Error("Invalid Kafka offset");
-                if (!partition.queue.length) partition.readyAt = Date.now() + 8;
+                if (!partition.queue.length) partition.readyAt = readyAt;
                 partition.queue.push(message);
                 partition.bytes += message.value?.length ?? 0;
             }
