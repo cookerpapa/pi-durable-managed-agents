@@ -32,19 +32,20 @@ DECLARE
     r record;
 BEGIN
     PERFORM set_config('synchronous_commit','on',true);
+    -- Bound all three lookups even when statistics predate a burst of claims.
     SELECT array_agg(i) INTO locked FROM (
         SELECT q.i FROM unnest(ids,owners,generations) WITH ORDINALITY q(s,l,g,i)
         JOIN pma_platform.session_fencing f ON (f.session_id,f.epoch)=(q.s,q.g)
         JOIN pma_platform.turns t ON (t.session_id,t.lease_id)=(q.s,q.l)
         WHERE f.storage_binding=binding AND NOT f.epoch_reserved AND f.retired_at IS NULL
-          AND t.state='running' AND t.lease_until>clock_timestamp()
+          AND t.session_id=ANY(ids) AND t.state='running' AND t.lease_until>clock_timestamp()
         ORDER BY f.session_id FOR UPDATE OF f,t SKIP LOCKED
     ) acquired;
     FOR r IN
         UPDATE pma_platform.turns t SET lease_until=clock_timestamp()+ms*interval '1 millisecond'
         FROM unnest(ids,owners,refresh,managed) WITH ORDINALITY q(s,l,wants_seq,requires_access,i)
         WHERE (t.session_id,t.lease_id)=(q.s,q.l) AND q.i=ANY(locked)
-          AND t.state='running' AND t.lease_until>clock_timestamp()
+          AND t.session_id=ANY(ids) AND t.state='running' AND t.lease_until>clock_timestamp()
         RETURNING t.session_id,t.id,q.i,t.stop_requested,
             NOT q.requires_access OR EXISTS(SELECT FROM pma_platform.sessions a WHERE a.session_id=t.session_id AND pma_platform.available(a)) AS allowed,
             CASE WHEN q.wants_seq THEN (SELECT h.next_seq FROM pi_durable.sessions h WHERE h.session_id=t.session_id) END AS seq
@@ -62,6 +63,6 @@ BEGIN
         JOIN pma_platform.turns t ON (t.session_id,t.lease_id)=(q.s,q.l)
         WHERE (locked IS NULL OR q.i<>ALL(locked))
           AND f.storage_binding=binding AND NOT f.epoch_reserved AND f.retired_at IS NULL
-          AND t.state='running' AND t.lease_until>clock_timestamp();
+          AND t.session_id=ANY(ids) AND t.state='running' AND t.lease_until>clock_timestamp();
     END IF;
 END $$;

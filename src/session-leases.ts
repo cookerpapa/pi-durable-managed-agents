@@ -21,6 +21,7 @@ export class SessionLeaseLost extends Error {
 }
 
 export const MAX_SESSION_CLAIM_BATCH = 128;
+export const MAX_RENEWAL_BATCH = 16;
 
 export async function ensureSessionFencing(client: PoolClient, sessionId: string): Promise<void> {
     await client.query(`
@@ -145,7 +146,7 @@ export class SessionLeases {
                 if (this.renewals === group) this.renewals = [];
                 void this.renewGroup(group).catch(error => group.forEach(job => job.reject(error)));
             });
-            if (group.length === 16) this.renewals = [];
+            if (group.length === MAX_RENEWAL_BATCH) this.renewals = [];
         });
     }
 

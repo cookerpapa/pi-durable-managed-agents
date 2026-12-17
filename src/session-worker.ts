@@ -20,6 +20,7 @@ import { MAX_SESSION_CLAIM_BATCH, SessionLeaseLost, SessionLeases, type TurnClai
 import { chooseWaits, durableWait, memoryPressure, type PressureSlot } from "./worker-capacity.ts";
 import { deliverReplies, SessionJobs, ShortToolWaits } from "./tool-replies.ts";
 import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
+import { WorkerRenewals } from "./worker-renewals.ts";
 import { WorkerRegistration } from "./worker-registration.ts";
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
@@ -65,7 +66,6 @@ type OwnedSession = PressureSlot & {
     settlementHint?: boolean;
     deferProgress?: boolean;
     short?: ShortToolWaits;
-    heartbeat?: () => void;
     freezeMail?: () => void;
     clearBranches?: () => void;
     epoch: string;
@@ -120,6 +120,7 @@ export function startSessionWorker(options: WorkerOptions) {
     const stats = { claims: 0, warmHarnessHits: 0, harnessOpens: 0, storageRefreshes: 0, parks: 0, trimmed: 0,
         storagePauses: 0, storageWaiting: 0, refreshSkips: 0, refreshFailures: 0 };
     const cadenceMs = Math.max(1, Math.floor(options.leaseMs / 3));
+    const renewals = new WorkerRenewals(options.maxSessions, cadenceMs);
     let socket: WebSocket | undefined;
     let registration: WorkerRegistration | undefined;
     const previews = options.live && new WorkerPreviews(options.live, (lease, port) => {
@@ -259,7 +260,7 @@ export function startSessionWorker(options: WorkerOptions) {
         let parked = false;
         let closingLease = false;
         let stopSettled = false;
-        let renewal: Promise<void> | undefined;
+        let renewal: Promise<number | void> | undefined;
         let cleanupDeadline: NodeJS.Timeout | undefined;
         function watchCleanup() {
             if (retiring) checkDrain();
@@ -274,23 +275,19 @@ export function startSessionWorker(options: WorkerOptions) {
         const loseLease = () => abort.abort(new SessionLeaseLost(lease.sessionId));
         let deadlineTimer = setTimeout(loseLease, Math.max(0, owner.expires - performance.now()));
         let kafkaStorage: KafkaSessionStorage | undefined;
-        let retry: NodeJS.Timeout | undefined;
         let retryMs = 25;
-        const heartbeat = () => {
+        const untrack = renewals.track(owner.expires - options.leaseMs, () => {
             if (closingLease || abort.signal.aborted || renewal) return;
             const began = performance.now();
             const storage = kafkaStorage?.refreshDue ? kafkaStorage : undefined;
             if (began >= owner.expires) return loseLease();
-            renewal = leases.renewWorker(lease, !!storage).then((renewed) => {
+            return renewal = leases.renewWorker(lease, !!storage).then((renewed) => {
                 if (closingLease || abort.signal.aborted) return;
                 if (!renewed || performance.now() >= owner.expires) return loseLease();
                 if (renewed.busy) {
-                    retry = setTimeout(() => {
-                        retry = undefined;
-                        heartbeat();
-                    }, Math.min(retryMs, cadenceMs));
+                    const wait = Math.min(retryMs, cadenceMs);
                     retryMs = Math.min(retryMs * 2, 500);
-                    return;
+                    return wait;
                 }
                 retryMs = 25;
                 if (renewed.stop && !owner.stop) stopWork(owner);
@@ -311,10 +308,8 @@ export function startSessionWorker(options: WorkerOptions) {
                 options.onError?.(error);
                 loseLease();
             }).finally(() => { renewal = undefined; });
-        };
-        owner.heartbeat = () => {
-            if (!retry && performance.now() >= owner.expires - options.leaseMs + cadenceMs / 2) heartbeat();
-        };
+        });
+        abort.signal.addEventListener("abort", untrack, { once: true });
         const pause = (ms: number) => waitForProgress(events, abort.signal, ms);
 
         try {
@@ -580,8 +575,8 @@ export function startSessionWorker(options: WorkerOptions) {
             reportWaits();
             const completed = settled && !abort.signal.aborted;
             closingLease = true;
-            owner.heartbeat = undefined;
-            clearTimeout(retry);
+            untrack();
+            abort.signal.removeEventListener("abort", untrack);
             clearTimeout(deadlineTimer);
             watchCleanup();
             if (!completed) abort.abort();
@@ -765,9 +760,6 @@ export function startSessionWorker(options: WorkerOptions) {
         void release.finally(()=>{ trimming=false; });
     },options.memoryCheckMs ?? 1000);
     const repairTimer = setInterval(repairHints, cadenceMs);
-    const renewTimer = setInterval(() => {
-        for (const owner of sessions.values()) owner.heartbeat?.();
-    }, cadenceMs);
     connect();
     return {
         stats,
@@ -793,7 +785,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 for (const session of sessions.values()) session.abort.abort(new Error("Worker drain deadline reached"));
                 return await within(drained, 2_000);
             } finally {
-                clearInterval(renewTimer);
+                renewals.close();
                 await wake.close();
             }
         },

@@ -235,6 +235,21 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
             expect(retry).toHaveBeenCalledWith({ kind: "fence", sessionId, epoch: "2" });
         } finally { await next.close(); }
     });
+
+    it("updates an existing renewal function without replacing a live lease", async () => {
+        await admit(target());
+        const leases = new SessionLeases(pool, 30_000);
+        const [claim] = await leases.claimBatch(1);
+        await pool.query(`
+            CREATE OR REPLACE FUNCTION pma_platform.renew_worker_leases(
+                ids uuid[], owners uuid[], generations bigint[], refresh boolean[], managed boolean[], binding text, ms bigint
+            ) RETURNS TABLE(slot bigint, must_stop boolean, next_seq bigint, busy boolean)
+            LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'old renewal'; END $$;
+        `);
+        await migratePostgres(pool);
+        expect(await leases.renewWorker(claim, false)).toMatchObject({ busy: false, stop: false });
+    });
+
     it("renews the unblocked leases together without extending a busy, stale or expired owner", async () => {
         const topic = randomUUID();
         const leases = new SessionLeases(pool, 30_000, undefined, topic);
