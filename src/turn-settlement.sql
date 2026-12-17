@@ -27,6 +27,13 @@ BEGIN
     SET state = 'completed', finished_at = clock_timestamp(), lease_id = NULL, lease_until = NULL
     WHERE session_id = target_session AND (state = 'running' OR (empty_only AND state = 'queued' AND continued_from IS NULL));
     settled := FOUND;
+    IF settled THEN
+        DELETE FROM pma_platform.tool_operations o
+        WHERE o.session_id=target_session AND o.state<>'pending' AND EXISTS (
+            SELECT FROM pi_durable.tasks t WHERE t.session_id=target_session AND t.id=o.task_id
+              AND t.kind='"pi.tool"' AND t.status='terminal'
+        );
+    END IF;
     IF pma_platform.open_next_turn(target_session) IS NOT NULL OR settled THEN
         PERFORM pg_notify('pma_turn_ready', 'session:' || target_session::text);
     END IF;

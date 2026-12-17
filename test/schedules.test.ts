@@ -13,8 +13,6 @@ import {
 import { inTransaction } from "../src/postgres.ts";
 import { afterTime, calendar, instant, timezone } from "../src/schedule-time.ts";
 import { fireSchedules, manageSchedule } from "../src/schedules.ts";
-import { commandHash } from "../src/tool-executor.ts";
-import type { TaskId } from "@earendil-works/pi-durable";
 
 const url = process.env.PMA_TEST_DATABASE_URL;
 const noon = Date.parse("2026-12-15T04:00:00Z");
@@ -217,7 +215,7 @@ describe.skipIf(!url)("schedule delivery", () => {
         });
         expect((await pool.query("SELECT FROM pma_platform.schedules")).rowCount).toBe(0);
     });
-    it.each(["stop", "lease", "fence"])("refuses a stale agent mutation after %s", async (reason) => {
+    it.each(["stop", "lease", "fence"])("refuses a stale schedule read after %s", async (reason) => {
         await mail.accept(
             { sessionId: s },
             { source: "user", senderId: "u", mode: "steer", requestKey: "u", content: "job" },
@@ -228,16 +226,6 @@ describe.skipIf(!url)("schedule delivery", () => {
         if (reason === "lease") await leases.expire(lease);
         if (reason === "fence") await pool.query("UPDATE pma_platform.session_fencing SET epoch_reserved=true");
         const control = agentControl(pool, lease);
-        const op = {
-            tool: "schedule" as const,
-            id: uuid(),
-            deadline: Date.now() + 60000,
-            epoch: lease.epoch,
-            commandHash: commandHash({ name: "schedule", arguments: daily }),
-        };
-        await expect(control.submit(16 as TaskId, op, daily)).resolves.toEqual({
-            decision: reason === "stop" ? "stopped" : "fenced",
-        });
         await expect(control.plans()).rejects.toThrow("unavailable");
         expect((await pool.query("SELECT FROM pma_platform.schedules")).rowCount).toBe(0);
     });

@@ -36,14 +36,15 @@ BEGIN
     SELECT * INTO prior FROM pma_platform.tool_operations
         WHERE session_id=s AND (task_id=t OR operation_id=op);
     IF FOUND THEN
-        RETURN QUERY SELECT CASE WHEN prior.task_id=t AND prior.operation_id=op AND prior.issued_epoch=issued
-            AND prior.deadline IS NOT DISTINCT FROM due AND prior.request_hash=digest
+        RETURN QUERY SELECT CASE WHEN prior.task_id=t AND prior.operation_id=op AND prior.content->>'issuedEpoch'=issued::text
+            AND (prior.content->>'deadline')::timestamptz IS NOT DISTINCT FROM due AND prior.content->>'kind'='remote' AND prior.content->>'requestHash'=encode(digest,'hex')
             THEN 'duplicate' ELSE 'conflict' END, NULL::jsonb;
         RETURN;
     END IF;
     IF clock_timestamp()>=due THEN RETURN QUERY SELECT 'expired', NULL::jsonb; RETURN; END IF;
-    INSERT INTO pma_platform.tool_operations(session_id,task_id,operation_id,issued_epoch,deadline,request_hash)
-        VALUES(s,t,op,issued,due,digest);
+    INSERT INTO pma_platform.tool_operations(session_id,task_id,operation_id,state,content)
+        VALUES(s,t,op,'waiting',jsonb_build_object('kind','remote','issuedEpoch',issued::text,
+            'deadline',due,'requestHash',encode(digest,'hex')));
 
     RETURN QUERY SELECT 'accepted',claim.workspace_snapshot;
 END $$;

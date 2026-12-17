@@ -201,8 +201,10 @@ export class PlatformMailbox {
             SELECT session_id,NULL::bigint,id FROM pma_platform.turns
               WHERE session_id=ANY($1::uuid[]) AND state='running' AND stop_requested
             UNION ALL
-            SELECT DISTINCT session_id,NULL::bigint,NULL::uuid FROM pma_platform.tool_operations
-              WHERE result IS NOT NULL AND session_id=ANY($1::uuid[])
+            SELECT DISTINCT o.session_id,NULL::bigint,NULL::uuid FROM pma_platform.tool_operations o
+              WHERE o.state='completed' AND o.session_id=ANY($1::uuid[])
+                AND NOT EXISTS (SELECT FROM pi_durable.tasks t WHERE t.session_id=o.session_id
+                    AND t.id=o.task_id AND t.status='terminal')
         `, [ids])).rows;
     }
 

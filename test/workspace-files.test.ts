@@ -448,7 +448,7 @@ describe.skipIf(!base)("workspace file service", () => {
             const result = async () =>
                 (
                     await pool.query(
-                        "SELECT result FROM pma_platform.tool_operations WHERE session_id=$1 AND task_id=$2",
+                        "SELECT content->>'result' AS result FROM pma_platform.tool_operations WHERE session_id=$1 AND task_id=$2",
                         [sessionId, taskId],
                     )
                 ).rows[0]?.result;

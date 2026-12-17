@@ -1,3 +1,4 @@
+import { platformResult } from "./platform-command.ts";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { readImage } from "./read-image.ts";
 import type { Context } from "@earendil-works/chord/context";
@@ -38,7 +39,8 @@ export function isReplyWait(record: {
     const op = record.memos?.[memo] as Operation | undefined;
     const keys = record.state.signals;
     return (
-        record.kind === "pi.tool" && op && keys?.length === 1 && keys[0].signal === ready.name && keys[0].key === op.id
+        record.kind === "pi.tool" && op && keys?.length === 1 && keys[0].key === op.id
+        && keys[0].signal === (op.tool ? platformResult.name : ready.name)
     );
 }
 
@@ -199,8 +201,12 @@ export async function deliverReplies(
     local?: ShortToolWaits,
 ) {
     const { rows } = await pool.query<{ task_id: string; operation_id: string; body: string | null }>(
-        `SELECT task_id, operation_id, CASE WHEN operation_id=ANY($2::uuid[]) THEN result END AS body
-         FROM pma_platform.tool_operations WHERE session_id=$1 AND result IS NOT NULL`,
+        `SELECT o.task_id, o.operation_id,
+                CASE WHEN o.operation_id=ANY($2::uuid[]) OR o.content->>'kind'='platform'
+                     THEN o.content->>'result' END AS body
+         FROM pma_platform.tool_operations o WHERE o.session_id=$1 AND o.state='completed'
+            AND NOT EXISTS (SELECT FROM pi_durable.tasks t
+                WHERE t.session_id=o.session_id AND t.id=o.task_id AND t.status='terminal')`,
         [sessionId, local?.pendingIds() ?? []],
     );
     for (const row of rows) {
@@ -209,8 +215,9 @@ export async function deliverReplies(
         if (local?.offer(id, row.operation_id, row.body)) continue;
         const task = await harness.getTask(id, context);
         const op = task?.memos?.[memo] as Operation | undefined;
-        if (task?.kind !== "pi.tool" || op?.tool || op?.id !== row.operation_id || stopping()) continue;
-        await harness.signal(id, ready, op.id, true, context);
+        if (task?.kind !== "pi.tool" || op?.id !== row.operation_id || stopping()) continue;
+        if (op.tool && row.body !== null) await harness.signal(id, platformResult, op.id, row.body, context);
+        else if (!op.tool) await harness.signal(id, ready, op.id, true, context);
     }
 }
 
@@ -237,7 +244,7 @@ export class SessionJobs {
     private async result(id: TaskId, op: Operation, signaled = false) {
         if (signaled) {
             const { rows: [hit] } = await this.pool.query<{ result: string }>(
-                "SELECT result FROM pma_platform.tool_operations WHERE session_id=$1 AND task_id=$2 AND operation_id=$3 AND result IS NOT NULL",
+                "SELECT content->>'result' AS result FROM pma_platform.tool_operations WHERE session_id=$1 AND task_id=$2 AND operation_id=$3 AND state='completed'",
                 [this.lease.sessionId, id, op.id],
             );
             if (hit) return { text: JSON.parse(hit.result) as JobReply, remaining: 0 };
@@ -250,8 +257,8 @@ export class SessionJobs {
                 rows: [row],
             } = await client.query<{ result: string | null; remaining: number }>(
                 `
-                SELECT (SELECT result FROM pma_platform.tool_operations
-                         WHERE session_id=$1 AND task_id=$2 AND operation_id=$3) AS result,
+                SELECT (SELECT content->>'result' AS result FROM pma_platform.tool_operations
+                         WHERE session_id=$1 AND task_id=$2 AND operation_id=$3 AND state='completed') AS result,
                        ceil(extract(epoch FROM ($4::timestamptz-clock_timestamp())) * 1000)::float8 AS remaining
             `,
                 [this.lease.sessionId, id, op.id, op.deadline === null ? null : new Date(op.deadline)],

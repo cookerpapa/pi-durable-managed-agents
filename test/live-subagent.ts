@@ -1,3 +1,4 @@
+import { drivePlatform } from "./fixtures/platform.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
@@ -98,6 +99,7 @@ try {
         );
         try {
             const root = await harness.root(context, { agent });
+            await drivePlatform(harness, context, { pool, sessionId });
             harness.observeCommits({ advance: delivery.observe, end() {} });
             await delivery.start(context, false);
             await harness.waitForIdle(context);
@@ -122,6 +124,7 @@ try {
                 context,
             );
             try {
+                await drivePlatform(childHarness, context, { pool, sessionId: childLease.sessionId });
                 childHarness.observeCommits({ advance: childMail.observe, end() {} });
                 await childMail.start(context, false);
                 await childHarness.waitForIdle(context);

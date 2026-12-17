@@ -1,3 +1,4 @@
+import { drivePlatform } from "./fixtures/platform.ts";
 import { randomUUID } from "node:crypto";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ROOT_CONVERSATION_ID, hook, ToolTask, type Harness, type HookRegistration } from "@earendil-works/pi-durable";
@@ -74,13 +75,11 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
             const opened = await openHarness(storage, {
                 hooks,
                 models: secondModel ? [{id:"faux-1"}, {id:"faux-2",reasoning:true}] : undefined,
-                subagents: subagents ? {...direct,async submit(...args) {
-                    if (args[1].cutSeq) await flush();
-                    return direct.submit(...args);
-                }} : undefined,
+                subagents: subagents ? direct : undefined,
                 extensions: [delivery.extension], execute: async () => { executions++; return "ok"; },
             });
             harness = opened.harness;
+            if (subagents) await drivePlatform(harness, context, { pool, sessionId, flush });
             harness.observeCommits({ advance: delivery.observe, end() {} });
             return { ...opened, delivery, storage };
         }

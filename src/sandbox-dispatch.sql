@@ -47,15 +47,18 @@ BEGIN
             'deadline',(extract(epoch FROM due)*1000)::bigint)) THEN RETURN 'unrecognized';
     END IF;
     SELECT * INTO prior FROM pma_platform.tool_operations WHERE session_id=s AND (task_id=t OR operation_id=op);
-    IF FOUND THEN RETURN CASE WHEN prior.operation_id=op AND prior.task_id=t AND prior.request_hash=digest
-        AND prior.result=body AND prior.issued_epoch=issued AND prior.deadline=due THEN 'duplicate' ELSE 'conflict' END;
+    IF FOUND THEN RETURN CASE WHEN prior.operation_id=op AND prior.task_id=t AND prior.content->>'kind'='sandbox'
+        AND prior.content->>'requestHash'=encode(digest,'hex')
+        AND prior.content->>'result'=body AND prior.content->>'issuedEpoch'=issued::text
+        AND (prior.content->>'deadline')::timestamptz=due THEN 'duplicate' ELSE 'conflict' END;
     END IF;
     IF due IS NULL OR clock_timestamp()>=due THEN RETURN 'late'; END IF;
-    INSERT INTO pma_platform.tool_operations(session_id,task_id,operation_id,issued_epoch,deadline,request_hash,result)
-        VALUES(s,t,op,issued,due,digest,body);
+    INSERT INTO pma_platform.tool_operations(session_id,task_id,operation_id,state,content)
+        VALUES(s,t,op,'completed',jsonb_build_object('kind','sandbox','issuedEpoch',issued::text,
+            'deadline',due,'requestHash',encode(digest,'hex'),'result',body));
     RETURN 'saved';
 END $$;
 
 DROP TRIGGER IF EXISTS wake_on_sandbox_reply ON pma_platform.tool_operations;
 CREATE TRIGGER wake_on_sandbox_reply AFTER INSERT ON pma_platform.tool_operations
-FOR EACH ROW WHEN (NEW.result IS NOT NULL) EXECUTE FUNCTION pma_platform.check_parked_turn();
+FOR EACH ROW WHEN (NEW.state='completed') EXECUTE FUNCTION pma_platform.check_parked_turn();

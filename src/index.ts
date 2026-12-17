@@ -6,7 +6,7 @@ export { type AgentIdentity, listAgents } from "./agent-identity.ts";
 export { migratePostgres } from "./postgres.ts";
 export { PostgresStorage } from "./storage.ts";
 export { agentControl, type AgentControl } from "./agent-control.ts";
-export { BranchWaits } from "./branch-waits.ts";
+export { executeNextCommand, startPlatformCommands } from "./platform-executor.ts";
 export { createSubagentExtension } from "./subagent.ts";
 export { createUserMailbox, type UserMailMode } from "./user-mailbox.ts";
 export { PlatformMailbox, platformMailRequestId, type MailTarget, type MailDraft } from "./platform-mailbox.ts";

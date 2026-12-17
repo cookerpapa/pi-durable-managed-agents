@@ -1,3 +1,4 @@
+import { drivePlatform } from "./platform.ts";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -20,13 +21,10 @@ export { context };
 
 // The standalone native tests have no platform lease. Echo the identities across SDK restarts.
 export const echoAgentOperation: AgentControl = {
-    epoch: "1",
+    workspace: null,
     address: "main",
     async plans() {return []},
     async list() { return [{ address: "main", state: "running" }]; },
-    async submit(_task, op) {
-        return { text: "ok", isError: false, details: { id: op.id, messageId: op.messageId ?? null, child: op.childId ?? null } };
-    },
 };
 export type Target = { kind: "sqlite"; path: string } | { kind: "postgres"; sessionId: string };
 
@@ -77,6 +75,7 @@ export async function openHarness(storage: Storage, options: {
         registry,
         settings: { steeringMode: "all", followUpMode: "one-at-a-time", progress: { persistWithinMs: 0 }, compaction: { enabled: false, keepRecentTokens: 40 } },
     }, context);
+    if (options.subagents === echoAgentOperation) await drivePlatform(harness, context);
     const model = faux.getModel();
     const root = await harness.root(context, { agent: { model: { provider: model.provider, modelId: model.id } } });
     return { harness, root, faux, registry };

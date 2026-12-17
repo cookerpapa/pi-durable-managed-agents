@@ -1,5 +1,7 @@
 # 9. Route before dispatch and limit workspace commands to one submission
 
+See [decision 10](0010-platform-commands.md) for the current reply cleanup at Turn settlement. The earlier per-tool cleanup lock has been removed.
+
 Accepted 2026-12-16
 
 A Worker only needs its existing private sandbox endpoint. On first use under a lease, a command-free prepare request uses PostgreSQL's existing workspace reservation and Turn use. Only the backend that owns the ready allocation issues a bounded batch of expiring UUIDs. Commands carry a fixed backend, boot, allocation and operation. Forwarding may reach only that intended backend via a configured peer. A replacement process cannot spend the old numbers. Each backend ID must route to a unique serving process. No additional directory or service is required.

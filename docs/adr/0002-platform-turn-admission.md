@@ -1,5 +1,7 @@
 # ADR-0002. One independently scheduled Session per agent
 
+See [decision 10](0010-platform-commands.md) for the current command path replacing direct mutations and branch polling.
+
 Each managed agent has a physical Session, root Conversation, Kafka writer epoch and at most one active Turn. A Turn freezes that agent's workspace. Each new Pi run applies its Conversation's settings with the input. An interrupted run resumes with the committed settings. A steer keeps the current run's settings.
 
 ## Agent addresses and discovery

@@ -457,9 +457,8 @@ describe.skipIf(!db)("workspace ownership", () => {
             }
             const saved = request(a, ++task);
             saved.address.id = batch.numbers.pop()!;
-            await sql(`INSERT INTO pma_platform.tool_operations(session_id,task_id,operation_id,issued_epoch,request_hash,result)
-                VALUES($1,$2,$3,$4,$5,'{}')`, a.sessionId, task, saved.address.id, a.epoch,
-                Buffer.from(saved.address.commandHash, "hex"));
+            await sql(`INSERT INTO pma_platform.tool_operations(session_id,task_id,operation_id,state,content)
+                VALUES($1,$2,$3,'completed','{"kind":"sandbox","result":"{}"}')`, a.sessionId, task, saved.address.id);
             expect((await client.execute(batch.route, saved)).decision).toBe("conflict");
             expect(sent).toBe(1);
         } finally {

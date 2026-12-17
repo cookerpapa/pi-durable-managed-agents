@@ -1,3 +1,5 @@
+import { commandChannel } from "./platform-command.ts";
+import { startPlatformCommands } from "./platform-executor.ts";
 import { timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -290,6 +292,7 @@ export async function startWakeScheduler(options: {
             const stop = () => { void client.end().catch(() => {}); };
             abort.signal.addEventListener("abort", stop, { once: true });
             client.on("notification", ({ channel, payload }) => {
+                if (channel === commandChannel) return commands.wake();
                 if (channel !== SESSION_WAKE_CHANNEL) return;
                 if (payload?.startsWith("stop:")) {
                     const owner = owners.get(payload.split(":")[1]);
@@ -307,6 +310,8 @@ export async function startWakeScheduler(options: {
             try {
                 await client.connect();
                 await client.query("LISTEN " + SESSION_WAKE_CHANNEL);
+                await client.query("LISTEN " + commandChannel);
+                commands.wake();
                 listening = true;
                 requestCheck();
                 if (!abort.signal.aborted) await disconnected;
@@ -329,6 +334,7 @@ export async function startWakeScheduler(options: {
         });
     });
     const port = (server.address() as { port: number }).port;
+    const commands = startPlatformCommands(options.databaseUrl, options.onError);
     const listener = listen();
     const stopTimers = options.kafkaTopic ? undefined : startTurnTimers(pool, defaultPollMs, options.onError);
     requestCheck();
@@ -361,6 +367,7 @@ export async function startWakeScheduler(options: {
             routes?.close();
             for (const socket of sockets.clients) socket.terminate();
             await Promise.all([listener, polling, new Promise<void>((resolve) => server.close(() => resolve()))]);
+            await commands.close();
             await stopTimers?.();
             await pool.end();
         },

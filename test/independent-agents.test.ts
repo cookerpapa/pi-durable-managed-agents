@@ -1,3 +1,5 @@
+import { deliverReplies } from "../src/tool-replies.ts";
+import { drivePlatform } from "./fixtures/platform.ts";
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 import { startFencePublisher } from "../src/fence-publisher.ts";
 import { runKafkaProjector } from "../src/kafka-projector.ts";
@@ -19,7 +21,7 @@ import {
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-    agentControl,
+    agentControl, executeNextCommand,
     createPlatformMailDelivery,
     forkSession,
     changeHistory,
@@ -122,7 +124,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
             await turns.configure(address(id), config);
             await mail.accept(address(id), user(input));
         };
-        const open = async (id: string, hooks?: readonly HookRegistration[], previous?: TurnClaim) => {
+        const open = async (id: string, hooks?: readonly HookRegistration[], previous?: TurnClaim, automatic = true) => {
             const lease = previous ?? (await leases.claimBatch(1, [], id))[0];
             assert.equal(lease.sessionId, id);
             const store = kafka
@@ -133,16 +135,11 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
             const direct = agentControl(pool,lease);
             const opened = await openHarness(store, {
                 hooks,
-                subagents: {
-                    ...direct,
-                    async submit(...args) {
-                        if(kafka && args[1].cutSeq) await flush();
-                        return direct.submit(...args);
-                    },
-                },
+                subagents: direct,
                 extensions: [delivery.extension],
             });
             harness = opened.harness;
+            if (automatic) await drivePlatform(harness, ctx, { pool, sessionId: id, flush: kafka ? flush : undefined });
             harness.observeCommits({ advance: delivery.observe, end() {} });
             const start = async () => {
                 await delivery.start(ctx, (await harness.inspect(ctx)).tasks.length > 0);
@@ -890,7 +887,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(errors.filter((s) => s.includes("already in use"))).toHaveLength(1);
     });
 
-    it("commits the new child and its mail before history and never re-executes a replayed result", async () => {
+    it("delivers only after command projection and never re-executes a replayed result", async () => {
         const { create, open, flush, log, leases, writer } = setup(true);
         const id = randomUUID();
         await create(id, "start");
@@ -905,9 +902,9 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const [child] = await listAgents(pool, id);
         const saved = await letters(child.sessionId);
         expect(saved).toHaveLength(2);
-        expect((await pool.query("SELECT FROM pi_durable.entries WHERE session_id=$1", [id])).rowCount).toBe(0);
+        expect((await pool.query("SELECT FROM pi_durable.entries WHERE session_id=$1", [id])).rowCount).toBeGreaterThan(0);
         expect(
-            (await pool.query("SELECT FROM pma_platform.tool_operations WHERE result IS NOT NULL")).rowCount,
+            (await pool.query("SELECT FROM pma_platform.tool_operations WHERE state='completed'")).rowCount,
         ).toBe(2);
         const cut = log.findIndex(
             ({ record }) =>
@@ -947,7 +944,7 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         expect(await sqlErrors(pool, id)).toEqual([]);
     });
 
-    it("rolls back membership and the operation together on an initial mailbox failure", async () => {
+    it("rolls back membership and retries the pending command after an initial mailbox failure", async () => {
         const { create, open, flush } = setup(true);
         const id = randomUUID();
         await create(id, "start");
@@ -955,18 +952,27 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
             BEGIN RAISE EXCEPTION 'injected write failure'; END $$;
             CREATE TRIGGER fail_assignment BEFORE INSERT ON pma_platform.user_or_agent_messages
             FOR EACH ROW WHEN (NEW.source='agent') EXECUTE FUNCTION fail_assignment()`);
-        const a = await open(id);
+        const a = await open(id, undefined, undefined, false);
         a.faux.setResponses([delegate("helper", "fresh"), msg("end")]);
-        await a.start();
-        await a.harness.close(ctx);
+        const running = a.start();
+        await expect.poll(async () => (await a.harness.inspect(ctx)).tasks.some(t =>
+            t.record.kind === "pi.tool" && t.record.state.status === "sleeping")).toBe(true);
+        expect(await executeNextCommand(pool)).toBe(false);
+        await flush();
+        await expect(executeNextCommand(pool)).rejects.toThrow("injected write failure");
         expect(await listAgents(pool, id)).toHaveLength(0);
-        for (const table of ["agent_links", "tool_operations"])
-            expect((await pool.query("SELECT FROM pma_platform." + table)).rowCount).toBe(0);
+        expect((await pool.query("SELECT state FROM pma_platform.tool_operations")).rows).toEqual([{ state: "pending" }]);
         expect((await pool.query("SELECT FROM pma_platform.sessions")).rowCount).toBe(1);
         await pool.query("DROP TRIGGER fail_assignment ON pma_platform.user_or_agent_messages");
+        expect(await executeNextCommand(pool)).toBe(true);
+        expect(await executeNextCommand(pool)).toBe(false);
+        await deliverReplies(pool, id, a.harness, ctx, () => false);
+        await running;
+        await a.harness.close(ctx);
         await flush();
-        expect(await listAgents(pool, id)).toHaveLength(0);
-        expect(await sqlErrors(pool, id)).toHaveLength(1);
+        expect(await listAgents(pool, id)).toHaveLength(1);
+        expect((await pool.query("SELECT FROM pma_platform.tool_operations")).rowCount).toBe(0);
+        expect(await sqlErrors(pool, id)).toHaveLength(0);
     });
 
     const version = async (id: string) => (await historyVersion(pool, id))!;

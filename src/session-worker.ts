@@ -24,7 +24,6 @@ import { WorkerRenewals } from "./worker-renewals.ts";
 import { WorkerRegistration } from "./worker-registration.ts";
 import { MailHints } from "./mail-hints.ts";
 import { PostgresStorage } from "./storage.ts";
-import { BranchWaits } from "./branch-waits.ts";
 import { installMcp, type McpAccess } from "./mcp-tools.ts";
 import { skillExtension, type SkillAccess } from "./skill-tool.ts";
 import { agentControl } from "./agent-control.ts";
@@ -67,7 +66,6 @@ type OwnedSession = PressureSlot & {
     deferProgress?: boolean;
     short?: ShortToolWaits;
     freezeMail?: () => void;
-    clearBranches?: () => void;
     epoch: string;
     mailHints: MailHints;
     abort: AbortController;
@@ -113,7 +111,6 @@ export function startSessionWorker(options: WorkerOptions) {
     if (!Number.isSafeInteger(growthLimit) || growthLimit < REFRESH_GROWTH_BYTES) throw new Error("View growth limit must be at least 8 MiB");
     const wake = new SessionWakeNotifier(options.pool.options, options.onError);
     const mailbox = new PlatformMailbox(options.pool, wake);
-    const branches = new BranchWaits(options.pool, options.onError);
     const turns = new PlatformTurns(options.pool);
     const leases = new SessionLeases(options.pool, options.leaseMs, wake, options.kafka?.topic);
     const sessions = new Map<string, OwnedSession>();
@@ -178,7 +175,6 @@ export function startSessionWorker(options: WorkerOptions) {
         reportWaits();
         owner.stop = true;
         owner.freezeMail?.();
-        owner.clearBranches?.();
         owner.events.emit("progress");
     }
 
@@ -337,7 +333,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 if (reason === "fenced") loseLease();
                 else stopWork(owner);
             };
-            registry.install(createSubagentExtension(storage, agentControl(options.pool, lease, refuse)));
+            registry.install(createSubagentExtension(storage, agentControl(options.pool, lease)));
             if (kafkaStorage) {
                 const live = kafkaStorage;
                 registry.install(defineExtension({
@@ -409,10 +405,6 @@ export function startSessionWorker(options: WorkerOptions) {
             const busy = tasks.length > 0;
             if (lease.managed && options.mcp)
                 await installMcp(registry,current,context,busy,jobs,lease,options.mcp);
-            const waits = branches.attach(lease.sessionId, current, context,
-                () => !owner.stop && !owner.closing && !abort.signal.aborted, deliveryFailed);
-            owner.clearBranches = waits.close;
-            for (const task of tasks) waits.observe(task.record);
             const preview = previews?.attach(lease.sessionId, lease.leaseId, abort.signal,
                 () => !owner.closing && performance.now() < owner.expires && sessions.get(lease.sessionId) === owner,
                 busy ? await current.snapshot(LiveDoc, ROOT_CONVERSATION_ID, context) : undefined);
@@ -426,7 +418,6 @@ export function startSessionWorker(options: WorkerOptions) {
                     delivery.observe(publication);
                     owner.short?.observe(publication);
                     for (const change of publication.changes) {
-                        if (change.type === "task") waits.observe(change.value);
                         if (change.type === "document" && change.conversationId === ROOT_CONVERSATION_ID &&
                             change.record.kind === LiveDoc.definition.kind) {
                             owner.deferProgress = deferWorkspaceProgress(change.kind === "retire" ? undefined : change.value as LiveState);
@@ -529,7 +520,6 @@ export function startSessionWorker(options: WorkerOptions) {
                             durableWait(view,wakeNow.at,owner.wait?.since ?? Date.now());
                         if (owner.wait && (owner.reclaim || stopped || retiring)) {
                             owner.closing=true;
-                            waits.close();
                             delivery.close();
                             const before=committed;
                             watchCleanup();
@@ -568,7 +558,6 @@ export function startSessionWorker(options: WorkerOptions) {
             if (!abort.signal.aborted && !(error instanceof SessionLeaseLost)) options.onError?.(error);
         } finally {
             owner.closing=true;
-            owner.clearBranches?.();
             waiting.delete(owner);
             interruptible.delete(owner);
             owner.wait=undefined;

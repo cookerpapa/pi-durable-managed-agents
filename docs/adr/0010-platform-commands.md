@@ -1,0 +1,13 @@
+# 10. Project accepted platform commands before executing them
+
+Accepted 2026-12-18. Supersedes direct platform mutations and branch polling in decision 2. Decision 9 still governs external dispatch.
+
+The Pi tool memo contains the validated operation, immutable arguments, chosen workspace and any generated identities or history cutoff. The first accepted write of that memo persists a pending operation in the transaction that advances the partition. Inspect the original writes before reducing Task updates. Preserve Pi's per-tool ordering at the source. Replayed memos use the same identity. A terminal Task alone cannot reconstruct a command.
+
+A loop in the existing scheduler process consumes pending rows with PostgreSQL row locking, LISTEN and a periodic reconciliation. In one synchronous transaction it locks one row with SKIP LOCKED, checks present permissions, applies the database mutation and records the reply. The same PG transaction also makes the earlier asynchronous projection durable. Failed transactions release the claim. A scan moves past a failed row, so a persistent failure cannot stall unrelated Sessions. Each new scan can retry it. Business failures are results. A second broker, workflow service or per-Session observer would require a second commit boundary for a mutation that PG can already commit atomically.
+
+The command survives release, Stop and fencing once accepted. It carries no execution lease or tool timeout. A parked Pi task consumes a keyed result signal through its own writer. A late result for a terminal platform task is discarded after applying the command. A Turn settlement removes finished operations with confirmed terminal Tasks in one statement. Pending commands survive settlement. Active and absent Tasks retain their replies. External admissions and callbacks continue to validate their own operation metadata and never enter the platform queue.
+
+The operation key and Task key have different lifetimes. `(session_id,task_id)` admits one operation per Pi Task. The UUID is the result signal key, the stable identity of a newly created schedule and, on the sandbox path, a one-use number issued by the execution service. Keep the UUID and its uniqueness check while these protocols share this table. No additional command ID is allocated.
+
+Drain all Turns, operations, edits and pending fences and project the last acknowledged offsets before upgrading the schema and affected roles together. Rollback requires a matched drain and restoring the preceding definitions and empty operation table. Never rewind past a committed platform effect.

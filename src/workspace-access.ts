@@ -35,7 +35,10 @@ export async function workspaceAccess(db: Pool | PoolClient, who: Access): Promi
                      ? `t.state='running' AND t.lease_id=$2 AND t.lease_until>clock_timestamp()
                     AND f.epoch=$3 AND NOT f.epoch_reserved`
                      : `EXISTS (SELECT FROM pma_platform.tool_operations o WHERE o.session_id=s.session_id
-                 AND o.task_id=$2 AND o.operation_id=$3 AND o.result IS NULL AND o.deadline>clock_timestamp())`
+                 AND o.task_id=$2 AND o.operation_id=$3 AND o.state='waiting'
+                 AND o.content->>'kind'='remote' AND (o.content->>'deadline')::timestamptz>clock_timestamp()
+                 AND NOT EXISTS (SELECT FROM pi_durable.tasks x WHERE x.session_id=o.session_id
+                     AND x.id=o.task_id AND x.status='terminal'))`
              }`
         }
         AND m.disabled_at IS NULL AND w.deleted_at IS NULL`,

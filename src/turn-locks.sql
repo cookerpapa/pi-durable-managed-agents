@@ -25,12 +25,3 @@ BEGIN
     RETURN 'requested';
 END
 $$;
-
--- Admission and late reply inserts take FOR UPDATE before checking Task status.
-CREATE OR REPLACE FUNCTION pma_platform.retire_tool_reply() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1 FROM pma_platform.session_fencing WHERE session_id=NEW.session_id FOR KEY SHARE;
-    DELETE FROM pma_platform.tool_operations WHERE session_id=NEW.session_id AND task_id=NEW.id;
-    RETURN NULL;
-END
-$$;

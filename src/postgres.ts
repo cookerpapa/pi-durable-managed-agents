@@ -79,12 +79,12 @@ export async function migratePostgres(pool: Pool): Promise<void> {
     await inTransaction(pool, "write", async (client) => {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
-            mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; claim_turns: boolean; dispatch: boolean; legacy_dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
+            mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; claim_turns: boolean; dispatch: boolean; legacy_dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; commandState: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
             session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.schedules') IS NOT NULL AS schedules,
                 to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
-                to_regprocedure('pma_platform.run_agent_tool(uuid,bigint,jsonb,bigint,uuid,json)') IS NOT NULL AS "agentCommands",
+                to_regprocedure('pma_platform.apply_agent_command(uuid,bigint,uuid)') IS NOT NULL AS "agentCommands",
                 to_regclass('pma_platform.mcp_grants') IS NOT NULL AS mcp,
                 to_regprocedure('pma_platform.claim_turns(integer,uuid[],uuid,text,bigint)') IS NOT NULL AS claim_turns,
                 to_regprocedure('pma_platform.prepare_sandbox(uuid,bigint,uuid,text,uuid)') IS NOT NULL AS dispatch,
@@ -100,6 +100,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 to_regprocedure('pma_platform.park_turn(uuid,bigint,uuid,timestamptz)') IS NOT NULL AS parking,
                 to_regclass('pma_platform.platform_turns_continuation') IS NOT NULL AS continuation,
                 to_regclass('pma_platform.tool_operations') IS NOT NULL AS operations,
+                EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('pma_platform.tool_operations')
+                    AND attname='state' AND NOT attisdropped) AS "commandState",
                 to_regclass('pma_platform.agent_links') IS NOT NULL AS routes,
                 EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('pma_platform.turns')
                        AND attname='model_snapshot' AND NOT attisdropped) AS turn_model,
@@ -170,7 +172,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             await install("tenants");
         }
         if (schema.tenants && schema.operations &&
-            (!schema.agentCommands || !schema.tree || (schema.sandboxes && !schema.dispatch) || schema.legacy_dispatch)) await client.query(`
+            (!schema.commandState || !schema.agentCommands || !schema.tree || (schema.sandboxes && !schema.dispatch) || schema.legacy_dispatch)) await client.query(`
             LOCK TABLE pma_platform.turns IN SHARE ROW EXCLUSIVE MODE;
             DO $$ BEGIN
                 IF EXISTS (SELECT FROM pma_platform.turns WHERE state<>'completed' OR lease_id IS NOT NULL)
@@ -183,7 +185,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.schedules) await install("schedules");
         if (!schema.tree) await install("agent-tree");
         await install("turn-locks");
-        if (!schema.tenants || !schema.session_events || !schema.agentCommands || !schema.tree) {
+        if (!schema.commandState || !schema.tenants || !schema.session_events || !schema.agentCommands || !schema.tree) {
             await install("turn-stop");
         }
         await install("history-edits");
@@ -191,8 +193,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             ON pma_platform.user_or_agent_messages(session_id, created_at, id)
             WHERE source='user' AND content IS NOT NULL AND state<>'withdrawn'`);
         if (!schema.tenants || schema.legacy_sandbox_type) await install("workspace-choice");
-        if (!schema.operations) {
-            if (schema.parking) await client.query(`
+        if (!schema.commandState) {
+            if (schema.parking && !schema.operations) await client.query(`
                 LOCK TABLE pma_platform.pending_tool_results IN ACCESS EXCLUSIVE MODE;
                 DO $$ BEGIN
                     IF EXISTS (SELECT FROM pma_platform.pending_tool_results) OR EXISTS (
@@ -211,8 +213,8 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.mcp) await install("mcp");
         if (!schema.sandboxes) await install("sandbox");
         await install("bind-workspace");
-        if (!schema.dispatch || !schema.sandboxes) await install("tool-admission");
-        if (!schema.dispatch || !schema.sandboxes || schema.legacy_dispatch) await install("sandbox-dispatch");
+        if (!schema.commandState || !schema.dispatch || !schema.sandboxes) await install("tool-admission");
+        if (!schema.commandState || !schema.dispatch || !schema.sandboxes || schema.legacy_dispatch) await install("sandbox-dispatch");
         if (!schema.tenants || !schema.continuation) await client.query(await readFile(new URL("./turn-continue.sql", import.meta.url), "utf8"));
         if (!schema.tenants || !schema.parking || !schema.session_turns || schema.turn_model) {
             await client.query(await readFile(new URL("./turn-admission.sql", import.meta.url), "utf8"));
@@ -274,14 +276,14 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                   AND s.request_id=to_json('platform-mail:' || m.id::text)::text
             `);
         }
-        if (!schema.session_events || !schema.session_settings || !schema.continuation || !schema.sleeping || !schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
+        if (!schema.commandState || !schema.session_events || !schema.session_settings || !schema.continuation || !schema.sleeping || !schema.turn_task_settlement || schema.legacy_handoff_offset || schema.single_reservation) {
             await client.query(await readFile(new URL("./turn-settlement.sql", import.meta.url), "utf8"));
         }
         if (!schema.session_turns || schema.single_reservation) {
             await client.query(`SELECT pma_platform.open_next_turn(session_id)
                 FROM (SELECT DISTINCT session_id FROM pma_platform.user_or_agent_messages WHERE state IN ('pending','sending')) waiting`);
         }
-        if (!schema.agentCommands || !schema.routes || !schema.tree) await install("agent-routing");
+        if (!schema.commandState || !schema.agentCommands || !schema.routes || !schema.tree) await install("agent-routing");
         if (!schema.routes || !schema.native_projection || schema.legacy_projection_state) {
             await client.query(await readFile(new URL("./native-projection.sql", import.meta.url), "utf8"));
         }

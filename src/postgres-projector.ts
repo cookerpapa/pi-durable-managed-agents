@@ -1,3 +1,4 @@
+import { collectCommands, enqueueCommands, type PlatformCommands } from "./platform-command.ts";
 import type { Pool } from "pg";
 import { projectDraft, type DraftStart, type LiveDocuments } from "./kafka-drafts.ts";
 import { applyNativeProjection, canBatchNativeCommit, type NativeCommit } from "./native-projection.ts";
@@ -66,6 +67,7 @@ export class PartitionProjection {
                 position,
             );
             if (rows[0]?.next_offset !== expected.toString()) throw new Error("Kafka projection position changed");
+            const commands: PlatformCommands = [];
             const commits: NativeCommit[] = [];
             async function flush() {
                 if (!commits.length) return;
@@ -123,6 +125,7 @@ export class PartitionProjection {
                 if (String(record.seq) !== state.next_seq) throw new Error("Kafka native commit sequence is out of order");
                 if (state.kafka_partition === null) await bindPartition(db, state, this.partition, record.epoch);
                 else if (state.kafka_partition !== this.partition) throw new Error("Kafka Session partition changed");
+                collectCommands(commands, record.sessionId, record.writes);
                 const projected = projectDraft(record, offset, state.live_documents, (id, draft) => {
                     draftStarts.set(record.sessionId + "/" + id, { session_id: record.sessionId, id, draft });
                 });
@@ -134,6 +137,7 @@ export class PartitionProjection {
                 state.next_seq = String(BigInt(record.seq) + 1n);
             }
             await flush();
+            if (commands.length) await enqueueCommands(client, commands);
             if (draftStarts.size) await client.query(
                 `UPDATE pi_durable.documents d SET kafka_draft_start=r.draft
                  FROM jsonb_to_recordset($1::jsonb) AS r(session_id uuid,id bigint,draft jsonb)

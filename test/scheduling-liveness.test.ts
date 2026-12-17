@@ -307,7 +307,7 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
         return { claim, leases, turn, sessionId, writer, other, begin, finishTool, save, close };
     }
 
-    it("allows tool retirement during renewal and a subsequent Stop while settlement waits", async () => {
+    it("projects a terminal tool during renewal and allows a subsequent Stop while settlement waits", async () => {
         const { sessionId, turn, claim, leases, writer, other, begin, finishTool, close } = await toolRace();
         try {
             await begin();
@@ -335,33 +335,25 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
         } finally { await close(); }
     });
 
-    it.each(["COMMIT", "ROLLBACK"])("guards a missing reply until terminal projection ends with %s", async outcome => {
-        const { claim, leases, writer, other, begin, finishTool, save, close } = await toolRace();
-        try {
-            await begin();
-            await finishTool();
-            expect(await leases.renewWorker(claim, false)).toMatchObject({ busy: false, stop: false });
-            await other.query("SET LOCAL lock_timeout='100ms'");
-            await expect(save()).rejects.toMatchObject({ code: "55P03" });
-            await other.query("ROLLBACK");
-            await writer.query(outcome);
-            expect((await save()).rows[0].decision).toBe(outcome === "COMMIT" ? "closed" : "saved");
-        } finally { await close(); }
-    });
-
-    it("retires the reply if the insert wins the race with terminal projection", async () => {
-        const { sessionId, writer, other, begin, finishTool, save, close } = await toolRace();
+    it.each(["COMMIT", "ROLLBACK"])("keeps temporary replies until settlement and handles %s", async outcome => {
+        const { sessionId, claim, leases, writer, other, begin, finishTool, save, close } = await toolRace();
         try {
             await begin();
             expect((await save()).rows[0].decision).toBe("saved");
-            await writer.query("SET LOCAL lock_timeout='100ms'");
-            await expect(finishTool()).rejects.toMatchObject({ code: "55P03" });
-            await writer.query("ROLLBACK");
             await other.query("COMMIT");
-            await writer.query("BEGIN");
             await finishTool();
+            expect(await leases.renewWorker(claim, false)).toMatchObject({ busy: false, stop: false });
+            const count = async () => (await writer.query("SELECT FROM pma_platform.tool_operations WHERE session_id=$1",[sessionId])).rowCount;
             await writer.query("COMMIT");
-            expect((await pool.query("SELECT FROM pma_platform.tool_operations WHERE session_id=$1", [sessionId])).rowCount).toBe(0);
+            await writer.query("BEGIN");
+            expect(await count()).toBe(1);
+            expect(await new PlatformMailbox(pool).pendingWork([sessionId])).not.toContainEqual(
+                {session_id:sessionId,conversation_id:null,stop_id:null});
+            await writer.query("SELECT pma_platform.settle_session_turn($1,false)",[sessionId]);
+            expect(await count()).toBe(0);
+            await writer.query(outcome);
+            expect(await count()).toBe(outcome === "COMMIT" ? 0 : 1);
+            expect((await save()).rows[0].decision).toBe("closed");
         } finally { await close(); }
     });
 

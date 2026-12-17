@@ -1,3 +1,4 @@
+import { collectCommands, enqueueCommands, type PlatformCommands } from "./platform-command.ts";
 // Adapted from Pi Durable 1.0.0 SQLite storage (Earendil Inc., MIT). See LICENSE-PI-DURABLE.
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -562,6 +563,9 @@ export class PostgresStorage implements Storage {
 				if (index) await client.query("SAVEPOINT next_batch");
 				try {
 					await PostgresStorage.writeNativeBatch(transaction, writes, (first + index) as Seq, candidate, entries);
+					const commands: PlatformCommands = [];
+					collectCommands(commands, this.sessionId, writes);
+					if (commands.length) await enqueueCommands(client, commands);
 				} catch (error) {
 					if (!(error instanceof BatchRefused || (error instanceof Error && "code" in error && error.code === "PMA02"))) throw error;
 					if (!index) throw new BatchRefused(error.message, { cause: error });

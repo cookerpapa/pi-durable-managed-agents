@@ -1,3 +1,4 @@
+import { executeNextCommand } from "../src/platform-executor.ts";
 import { commandHash, ToolExecutor } from "../src/tool-executor.ts";
 import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type EntryId, type Seq, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -224,6 +225,24 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
             await other.close();
         }
     }, 12_000);
+
+    it("rechecks membership when an accepted platform command runs", async () => {
+        await listen();
+        const member = await account("revoke_schedule");
+        const { sessionId } = await (await call("tenants/" + member.tenant + "/sessions", member.cookie, letter("start"))).json();
+        const command = { name: "schedule", arguments: { action: "create", name: "test", message: "report", after: "1h" } };
+        const id = randomUUID();
+        await pool.query("INSERT INTO pma_platform.tool_operations VALUES ($1,7,$2,'pending',$3)", [
+            sessionId, id, { kind: "platform", id, tool: command.name, arguments: command.arguments, commandHash: commandHash(command) },
+        ]);
+        await pool.query("UPDATE pma_platform.tenant_members SET disabled_at=clock_timestamp() WHERE tenant_id=$1",
+            [member.tenant]);
+        expect(await executeNextCommand(pool)).toBe(true);
+        const { rows: [saved] } = await pool.query("SELECT state,content FROM pma_platform.tool_operations WHERE operation_id=$1", [id]);
+        expect(saved.state).toBe("completed");
+        expect(JSON.parse(saved.content.result)).toMatchObject({ text: "Schedules unavailable.", isError: true });
+        expect((await pool.query("SELECT FROM pma_platform.schedules WHERE session_id=$1", [sessionId])).rowCount).toBe(0);
+    });
 
     it("keeps the first state ahead of racing receipts and skips withdrawn and scheduled inputs", async () => {
         await listen();

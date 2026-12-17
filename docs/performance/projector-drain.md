@@ -38,3 +38,5 @@ The scheduling tests hold a Kafka read open while the current transaction comple
 ```sh
 npm test -- test/projector-drain.test.ts test/scheduling-liveness.test.ts test/kafka-projector.test.ts test/kafka-recovery.test.ts
 ```
+
+See the [follow-up with two physical NVMe devices](projector-two-nvme.md) for persistent storage comparisons and the effect of concurrent database maintenance.
