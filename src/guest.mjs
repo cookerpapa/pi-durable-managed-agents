@@ -10,23 +10,47 @@ const fileLimit = 2 * 1024 * 1024;
 const shortened = "\n[Output truncated]";
 function bounded(text) {
     const bytes = Buffer.from(text);
-    return bytes.length <= limit ? text : bytes.subarray(0, limit).toString() + shortened;
+    if (bytes.length <= limit) return text;
+    let end = limit;
+    while ((bytes[end] & 0xc0) === 0x80) end--;
+    return bytes.toString("utf8", 0, end) + shortened;
 }
+
+function outputTail() {
+    const window = Buffer.alloc(limit);
+    let end = 0, length = 0;
+    function capture(text) {
+        const chunk = Buffer.from(text);
+        length += chunk.length;
+        if (chunk.length >= limit) {
+            chunk.copy(window, 0, chunk.length - limit);
+            end = 0;
+            return;
+        }
+        const written = chunk.copy(window, end);
+        if (written < chunk.length) chunk.copy(window, 0, written);
+        end = (end + chunk.length) % limit;
+    }
+    function result() {
+        if (length <= limit) return window.toString("utf8", 0, length);
+        const tail = Buffer.concat([window.subarray(end), window.subarray(0, end)]);
+        let start = 0;
+        while ((tail[start] & 0xc0) === 0x80) start++;
+        return tail.toString("utf8", start) + shortened;
+    }
+    return { capture, result };
+}
+
 function bash(script) {
     return new Promise((resolve, reject) => {
         const child = spawn("/bin/bash", ["--noprofile", "--norc", "-c", script], {
             stdio: ["ignore", "pipe", "pipe"],
             detached: true,
         });
-        let length = 0,
-            timedOut = false;
-        const chunks = [];
-        const capture = (chunk) => {
-            if (length < limit) chunks.push(chunk.subarray(0, limit - length));
-            length += chunk.length;
-        };
-        child.stdout.on("data", capture);
-        child.stderr.on("data", capture);
+        let timedOut = false;
+        const tail = outputTail();
+        child.stdout.setEncoding("utf8").on("data", tail.capture);
+        child.stderr.setEncoding("utf8").on("data", tail.capture);
         const timer = setTimeout(() => {
             timedOut = true;
             if (child.pid && child.exitCode === null && !child.signalCode) {
@@ -40,8 +64,7 @@ function bash(script) {
         child.once("error", reject);
         child.once("close", (status, signal) => {
             clearTimeout(timer);
-            let text = Buffer.concat(chunks).toString();
-            if (length > limit) text += shortened;
+            let text = tail.result();
             if (timedOut) text += "\nCommand timed out. Partial effects may remain.";
             else if (status !== 0) text += "\nExit " + (status ?? signal);
             resolve({ text: text || "(no output)", isError: timedOut || status !== 0 });

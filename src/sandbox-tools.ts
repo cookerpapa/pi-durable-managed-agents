@@ -31,7 +31,7 @@ const parameters = {
     ),
 };
 const descriptions = {
-    bash: "Run Bash in the current directory. Timeout is in seconds. Only /workspace survives sandbox replacement. A different sandbox label means temporary state and processes may have changed.",
+    bash: "Run Bash in the current directory. Timeout is in seconds. Returns the tail of combined stdout and stderr, up to 32 KiB and 2,000 lines. Only /workspace survives sandbox replacement. A different sandbox label means temporary state and processes may have changed.",
     read: "Read an image (PNG, JPEG, WebP, GIF or BMP up to 32 MiB) or a UTF-8 text file up to 2 MiB. Images are fitted to model limits. Text uses a 1-based line offset and is capped at 32 KiB.",
     write: "Write a UTF-8 file, creating parent directories. Replaces an existing file.",
     edit: "Replace exactly one occurrence of oldText with newText in a UTF-8 file.",
@@ -109,6 +109,7 @@ export function sandboxTools(jobs: SessionJobs, transport: WorkspaceTransport) {
                 name,
                 description: descriptions[name],
                 parameters: parameters[name],
+                outputLimits: { retain: name === "bash" ? "tail" : "head" },
                 replay: "safe",
                 async execute(args, api, ctx) {
                     const command: ToolCommand = { name, arguments: args };

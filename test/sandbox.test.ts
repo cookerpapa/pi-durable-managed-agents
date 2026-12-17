@@ -210,6 +210,9 @@ describe.skipIf(!base || !image)("real managed sandbox", () => {
                 msg(call(tool, args), { stopReason: "toolUse" });
             let history = "";
             faux.setResponses([
+                use("bash", {
+                    command: `node -e 'console.error("hidden-first-line\\n" + "log\\n".repeat(2300) + "failure-on-last-line")'; exit 23`,
+                }),
                 use("write", { path: "app.js", content: "console.log(2+2)" }),
                 use("edit", { path: "app.js", oldText: "2+2", newText: "3+4" }),
                 use("bash", { command: "node app.js; echo temp > /tmp/pma-test; echo ran-tests" }),
@@ -229,8 +232,14 @@ PY`,
                 use("read", { path: "broken.png" }),
                 use("edit", { path: "app.js", oldText: "missing", newText: "wrong" }),
                 use("bash", { command: "echo stderr-marker >&2; exit 17" }),
-                use("bash", { command: "node -e \"process.stdout.write('x'.repeat(60000))\"" }),
-                use("bash", { command: "sleep 6", timeout: 1 }),
+                use("bash", {
+                    command: `node -e 'process.stdout.write("hidden-prefix" + "x".repeat(1048576) + "界" + "z".repeat(32760) + "-final")'`,
+                }),
+                use("bash", {
+                    command: `node -e 'require("fs").writeFileSync("long.txt", "skip-this-line\\n" + "r".repeat(32767) + "界hidden-suffix")'`,
+                }),
+                use("read", { path: "long.txt", offset: 2 }),
+                use("bash", { command: "echo before-sleep; sleep 6", timeout: 1 }),
                 ({ messages }) => {
                     history = JSON.stringify(messages.filter((m) => m.role === "toolResult"));
                     return msg("built");
@@ -246,7 +255,17 @@ PY`,
             expect(history).toContain("match exactly once");
             expect(history).toContain("stderr-marker");
             expect(history).toContain("Exit 17");
-            expect(history).toContain("[Output truncated]");
+            expect(history).not.toContain("hidden-first-line");
+            expect(history).toContain("failure-on-last-line");
+            expect(history).toContain("Exit 23");
+            expect(history).toMatch(/\[Sandbox [a-f0-9]{12}\] Environment activated/);
+            expect(history).not.toContain("hidden-prefix");
+            expect(history).toContain("z".repeat(32760) + "-final\\n[Output truncated]");
+            expect(history).not.toContain("skip-this-line");
+            expect(history).toContain("r".repeat(32767) + "\\n[Output truncated]");
+            expect(history).not.toContain("hidden-suffix");
+            expect(history).not.toContain("\uFFFD");
+            expect(history).toContain("before-sleep");
             expect(history).toContain("Command timed out");
             expect(history).toContain('"isError":true');
             const x = await allocation();
@@ -263,7 +282,7 @@ PY`,
                         [sessionId],
                     )
                 ).rows.map((row) => row.section);
-            // Pure chat and nine tool rounds kept one description of this workspace.
+            // Pure chat and repeated tool rounds kept one description of this workspace.
             expect(await workspaceSections()).toEqual([expect.stringContaining(workspace)]);
             const reap = async () => {
                 await pool.query(

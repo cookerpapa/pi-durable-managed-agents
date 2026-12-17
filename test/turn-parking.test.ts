@@ -573,6 +573,35 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             : []);
     }
 
+    it("keeps the end of Bash and the beginning of read through Pi's line limit", async () => {
+        const { addWorker, errors } = await lab();
+        const output = "first-row\n" + "log\n".repeat(2400) + "last-row";
+        const { faux } = addWorker(1, 1_000_000, {
+            async prepare() {
+                return { decision: "ready", route: { backend: "test", allocation: randomUUID(), boot: randomUUID() },
+                    numbers: [randomUUID(), randomUUID()] };
+            },
+            async execute() {
+                return { decision: "inline", reply: { text: output, isError: false } };
+            },
+        });
+        const seen = new Map<string, string>();
+        faux.setResponses([
+            msg([call("bash", { command: "pwd" }), call("read", { path: "log" })], { stopReason: "toolUse" }),
+            ({ messages }) => {
+                for (const m of messages) if (m.role === "toolResult" && m.content[0]?.type === "text")
+                    seen.set(m.toolName, m.content[0].text);
+                return msg("done");
+            },
+        ]);
+        const a = target();
+        const letter = await start(a);
+        await expect.poll(() => mail.status(a, letter.id)).toMatchObject({ submissionStatus: "done" });
+        expect(seen.get("bash")).toBe("log\n".repeat(1999) + "last-row");
+        expect(seen.get("read")).toBe("first-row\n" + "log\n".repeat(1999));
+        expect(errors).toEqual([]);
+    });
+
     it("defers workspace progress across warm claims and confirms each operation before dispatch", async () => {
         const { addWorker, writer, records, errors } = await lab();
         const opened = vi.spyOn(Harness, "open");

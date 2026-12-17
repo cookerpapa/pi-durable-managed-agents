@@ -159,7 +159,10 @@ export function sandboxDispatch(
             : "";
         grant.activated = false;
         const work = runGuest(provider, target, gate.workspace.cwd, command, deadline).then(result => {
-            const text = "[Sandbox " + sessionLabel(target.allocation) + "] " + notice + result.text;
+            const label = "[Sandbox " + sessionLabel(target.allocation) + "] " + notice;
+            const text = command.name === "bash"
+                ? result.text + (result.text.endsWith("\n") ? "" : "\n") + label.trimEnd()
+                : label + result.text;
             return result.cwdUnavailable
                 ? { text, isError: true, unavailableDirectory: gate.workspace }
                 : { ...result, text };

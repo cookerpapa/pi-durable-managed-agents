@@ -298,13 +298,18 @@ describe.skipIf(!base)("live transcript", () => {
             await projector.apply(log.slice(0, through));
             const result = await pool.query("SELECT id FROM pma_platform.turns WHERE session_id=$1", [sessionId]);
             expect((await call(route + "/stop", { turnId: result.rows[0].id })).ok).toBe(true);
-            const aborted = () =>
-                viewer.events.find((e) =>
-                    e.data.entries?.some((r: TranscriptEntry) => r.type === "assistant" && r.outcome === "interrupted"),
-                );
-            await expect.poll(aborted).toBeDefined();
-            const row = aborted()!.data.entries[0];
-            expect(aborted()!.data.draft.op).toBe("clear");
+            const aborted = () => {
+                for (const { event, data } of viewer.events) {
+                    if (event !== "session.update" && event !== "session.snapshot") continue;
+                    const snapshot = event === "session.snapshot";
+                    const row = (snapshot ? data.preview : data.entries).find(
+                        (r: TranscriptEntry) => r.type === "assistant" && r.outcome === "interrupted",
+                    );
+                    if (row) return { row, cleared: snapshot ? data.draft === null : data.draft?.op === "clear" };
+                }
+            };
+            await expect.poll(aborted).toMatchObject({ cleared: true });
+            const { row } = aborted()!;
             expect(row.parts[0].text.length).toBeGreaterThan(0);
             expect(row.parts[0].text.length).toBeLessThan(full.length);
             expect(full.startsWith(row.parts[0].text)).toBe(true);

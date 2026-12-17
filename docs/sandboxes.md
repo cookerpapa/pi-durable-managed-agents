@@ -49,6 +49,10 @@ On the Worker, supply `PMA_SANDBOX_URL=http://127.0.0.1:8321` and the same `PMA_
 
 ## Workspace command delivery
 
+The Guest keeps the last 32 KiB of combined Bash stdout and stderr in memory. It continues draining both streams after reaching that limit. The result includes a truncation marker when bytes were dropped, followed by any exit or timeout information. The execution service puts the sandbox label and activation notice at the end of a Bash result so Pi's 2,000-line limit preserves them. Use explicit redirection to a workspace file if the full log is needed.
+
+For text files, `read` applies the requested line offset and limit first, then keeps the first 32 KiB of that selection. Pi also retains the beginning when applying its line limit. Both byte boundaries preserve complete UTF-8 characters.
+
 New Turns can bind the same ready sandbox concurrently. PostgreSQL locks the live workspace and then that allocation in share mode through registration. If the allocation disappears while the request waits, preparation can retry without a command. Creation and retirement retain exclusive access. The [Worker timing experiments](performance/kafka-worker-latency.md) include a burst of first uses on one workspace.
 
 - `POST /prepare` accepts only `sessionId`, `epoch` and `leaseId`. It authorizes the frozen workspace and reserves or reuses its allocation. A `preparing` response allows the Worker to repeat this command-free step. This consumes no model or Guest command. Preparation may boot the VM.
