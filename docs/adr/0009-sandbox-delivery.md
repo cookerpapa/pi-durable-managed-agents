@@ -21,3 +21,11 @@ Consume the one-use number and authorize each command in one fresh READ COMMITTE
 Cached authorization allowed stale commands after a same-epoch handoff and required a revocation protocol for membership and workspace deletion. A prepared read removes dispatch row locks and keeps these changes visible to the next statement. No new grant store or queue is needed.
 
 Drain active work and apply the schema, sandbox and Worker changes together. To roll back, drain again and restore the preceding admission function and matched application roles. No new business table or persistent route identity is introduced.
+
+## Amendment, 2026-12-17, concurrent renewal and reply cleanup
+
+A terminal tool must exclude a late insert even when no saved reply exists. The admission and reply writers take `FOR UPDATE` on the Session fencing row before checking the Task. Terminal cleanup takes `FOR KEY SHARE` on that row before deleting the saved result. A completion that arrives second waits and then sees the terminal Task under READ COMMITTED. The wait also protects an insert that began before projection.
+
+Renewal and Stop use `FOR NO KEY UPDATE` on the same fencing row. They can overlap cleanup and still exclude competing renewals, fence reservation and reply writers. Renewal keeps its update lock on the Turn. A Stop during renewal needs no stronger fencing lock. Two shared readers that both upgraded for Stop and settlement deadlocked in the concurrency test. The [PostgreSQL lock matrix](https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-ROWS) supports these modes without a second lock namespace.
+
+Install the three functions in one migration. Rollback restores their previous definitions together. The schema, operation identities and recovery rules are unchanged.

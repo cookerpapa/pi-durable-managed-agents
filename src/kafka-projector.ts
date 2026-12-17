@@ -115,12 +115,22 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
             partitions.set(partition, { projection, queue: [], bytes: 0, readyAt: 0 });
         }
     }
-    function schedule(partition: Partition, now: number): void {
-        if (partition.inFlight || !partition.queue.length
-            || (partition.queue.length < batchSize && partition.bytes < batchBytes && now < partition.readyAt)) return;
-        const { batch, bytes } = takeProjectionBatch(partition.queue);
-        partition.inFlight = partition.projection.apply(batch).finally(() => {
+    function ready(partition: Partition, now: number) {
+        return partition.queue.length > 0
+            && (partition.queue.length >= batchSize || partition.bytes >= batchBytes || now >= partition.readyAt);
+    }
+
+    async function drain(partition: Partition, generation: number) {
+        do {
+            const { batch, bytes } = takeProjectionBatch(partition.queue);
+            await partition.projection.apply(batch);
             partition.bytes -= bytes;
+        } while (generation === assignment && !failure && !options.signal.aborted && ready(partition, performance.now()));
+    }
+
+    function schedule(partition: Partition, now: number): void {
+        if (partition.inFlight || !ready(partition, now)) return;
+        partition.inFlight = drain(partition, assignment).finally(() => {
             partition.inFlight = undefined;
         });
         track(partition.inFlight);

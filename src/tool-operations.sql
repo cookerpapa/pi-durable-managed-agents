@@ -40,13 +40,6 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION pma_platform.retire_tool_reply() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1 FROM pma_platform.session_fencing WHERE session_id=NEW.session_id FOR UPDATE;
-    DELETE FROM pma_platform.tool_operations WHERE session_id=NEW.session_id AND task_id=NEW.id;
-    RETURN NULL;
-END
-$$;
 DROP TRIGGER IF EXISTS retire_tool_reply ON pi_durable.tasks;
 CREATE CONSTRAINT TRIGGER retire_tool_reply AFTER INSERT OR UPDATE OF status ON pi_durable.tasks
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind='"pi.tool"' AND NEW.status='terminal')

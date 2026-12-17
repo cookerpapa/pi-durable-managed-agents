@@ -281,6 +281,90 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
         expect((await before()).getTime()).toBeGreaterThan(previous.getTime());
     });
 
+    async function toolRace() {
+        await admit(target());
+        const leases = new SessionLeases(pool, 30_000, undefined, randomUUID());
+        const [claim] = await leases.claimBatch(1);
+        const { sessionId, turn, leaseId, epoch } = claim;
+        const writer = await pool.connect(), other = await pool.connect();
+        const begin = async () => {
+            await writer.query("BEGIN;SET LOCAL lock_timeout='2s';SET LOCAL synchronous_commit=off");
+            await other.query("BEGIN;SET LOCAL lock_timeout='2s'");
+        };
+        const finishTool = async () => {
+            await writer.query(`
+                INSERT INTO pi_durable.tasks(session_id,id,conversation_id,kind,status,abort_requested,background,record)
+                VALUES ($1,71,1,'"pi.tool"','terminal',false,false,'{}')`, [sessionId]);
+            await writer.query("SET CONSTRAINTS ALL IMMEDIATE");
+        };
+        const op = [sessionId, randomUUID(), epoch, new Date(Date.now() + 60_000), Buffer.alloc(32), leaseId];
+        const save = () => other.query("SELECT pma_platform.save_sandbox_reply($1,71,$2,$3,$4,$5,$6,'{}') AS decision", op);
+        const close = async () => {
+            await Promise.all([writer, other].map(async c => {
+                try { await c.query("ROLLBACK"); } finally { c.release(); }
+            }));
+        };
+        return { claim, leases, turn, sessionId, writer, other, begin, finishTool, save, close };
+    }
+
+    it("allows tool retirement during renewal and a subsequent Stop while settlement waits", async () => {
+        const { sessionId, turn, claim, leases, writer, other, begin, finishTool, close } = await toolRace();
+        try {
+            await begin();
+            const { rows: [renewed] } = await other.query(`
+                SELECT busy FROM pma_platform.renew_worker_leases(
+                  ARRAY[$1::uuid],ARRAY[$2::uuid],ARRAY[$3::bigint],ARRAY[false],ARRAY[false],
+                  (SELECT storage_binding FROM pma_platform.session_fencing WHERE session_id=$1),30000)`,
+                [sessionId, claim.leaseId, claim.epoch]);
+            expect(renewed.busy).toBe(false);
+            await finishTool();
+            expect((await leases.renewWorker(claim, false))?.busy).toBe(true);
+            const { rows: [backend] } = await other.query("SELECT pg_backend_pid() AS id");
+            const settling = writer.query("SELECT pma_platform.settle_session_turn($1,false) AS settled", [sessionId])
+                .then(result => result.rows[0], (error: unknown) => error);
+            await expect.poll(async () => (await pool.query(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid))) AS waiting",
+                [backend.id])).rows[0].waiting).toBe(true);
+            const stopped = await other.query("SELECT pma_platform.request_turn_stop($1,$2) AS result", [sessionId,turn.id]);
+            expect(stopped.rows[0].result).toBe("requested");
+            await other.query("COMMIT");
+            expect(await settling).toEqual({ settled: true });
+            await writer.query("COMMIT");
+            expect((await pool.query("SELECT state,stop_requested,lease_id FROM pma_platform.turns WHERE id=$1", [turn.id])).rows)
+                .toEqual([{ state: "completed", stop_requested: true, lease_id: null }]);
+        } finally { await close(); }
+    });
+
+    it.each(["COMMIT", "ROLLBACK"])("guards a missing reply until terminal projection ends with %s", async outcome => {
+        const { claim, leases, writer, other, begin, finishTool, save, close } = await toolRace();
+        try {
+            await begin();
+            await finishTool();
+            expect(await leases.renewWorker(claim, false)).toMatchObject({ busy: false, stop: false });
+            await other.query("SET LOCAL lock_timeout='100ms'");
+            await expect(save()).rejects.toMatchObject({ code: "55P03" });
+            await other.query("ROLLBACK");
+            await writer.query(outcome);
+            expect((await save()).rows[0].decision).toBe(outcome === "COMMIT" ? "closed" : "saved");
+        } finally { await close(); }
+    });
+
+    it("retires the reply if the insert wins the race with terminal projection", async () => {
+        const { sessionId, writer, other, begin, finishTool, save, close } = await toolRace();
+        try {
+            await begin();
+            expect((await save()).rows[0].decision).toBe("saved");
+            await writer.query("SET LOCAL lock_timeout='100ms'");
+            await expect(finishTool()).rejects.toMatchObject({ code: "55P03" });
+            await writer.query("ROLLBACK");
+            await other.query("COMMIT");
+            await writer.query("BEGIN");
+            await finishTool();
+            await writer.query("COMMIT");
+            expect((await pool.query("SELECT FROM pma_platform.tool_operations WHERE session_id=$1", [sessionId])).rowCount).toBe(0);
+        } finally { await close(); }
+    });
+
     it("reports no successful renewals if a batched write rolls back", async () => {
         const leases = new SessionLeases(pool, 30_000);
         await admit(target());

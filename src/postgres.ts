@@ -182,6 +182,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         `);
         if (!schema.schedules) await install("schedules");
         if (!schema.tree) await install("agent-tree");
+        await install("turn-locks");
         if (!schema.tenants || !schema.session_events || !schema.agentCommands || !schema.tree) {
             await install("turn-stop");
         }

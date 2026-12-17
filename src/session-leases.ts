@@ -198,7 +198,7 @@ export class SessionLeases {
         return inTransaction(this.pool, "write", async (client) => {
             const locked = await client.query(`
                 SELECT 1 FROM pma_platform.session_fencing WHERE session_id=$1 AND epoch=$2
-                    AND NOT epoch_reserved AND storage_binding=$3 FOR UPDATE
+                    AND NOT epoch_reserved AND storage_binding=$3 FOR NO KEY UPDATE
             `, [lease.sessionId, lease.epoch, storageBinding(this.kafkaTopic)]);
             if (locked.rowCount !== 1) return;
             const changed = await client.query<{ next_seq?: string }>(`

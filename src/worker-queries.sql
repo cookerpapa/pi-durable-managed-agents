@@ -39,7 +39,9 @@ BEGIN
         JOIN pma_platform.turns t ON (t.session_id,t.lease_id)=(q.s,q.l)
         WHERE f.storage_binding=binding AND NOT f.epoch_reserved AND f.retired_at IS NULL
           AND t.session_id=ANY(ids) AND t.state='running' AND t.lease_until>clock_timestamp()
-        ORDER BY f.session_id FOR UPDATE OF f,t SKIP LOCKED
+        ORDER BY f.session_id
+        FOR NO KEY UPDATE OF f SKIP LOCKED
+        FOR UPDATE OF t SKIP LOCKED
     ) acquired;
     FOR r IN
         UPDATE pma_platform.turns t SET lease_until=clock_timestamp()+ms*interval '1 millisecond'
