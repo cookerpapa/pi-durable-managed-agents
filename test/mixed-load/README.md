@@ -13,6 +13,18 @@ node test/mixed-load/report.mjs /tmp/pi-smoke
 
 Choose a new output directory per run. The driver writes synthetic Session IDs, aggregate resource observations and timing metadata. It keeps credentials and simulated message bodies out of the event files. Allow room for event files, PG and three copies of each Kafka partition. Report generation reads the traces into memory after the load stops. Running it on the same host during another test can interfere with CPU and disk measurements.
 
+### Sustained continuations
+
+For the [30-minute run](../../docs/performance/sustained-mixed-load.md), leave arrivals at zero so the driver sends new work to the same parents after each settlement. Keep the default model speed. Use the same release for the driver, Worker and Projector.
+
+```sh
+node test/mixed-load/run.mjs --sessions 256 --workers 1 --slots 256 --seed baseline \
+    --history growing --late-replies --warmup 20 --seconds 1800 --out /tmp/pma-soak
+node --max-old-space-size=10240 test/mixed-load/report.mjs /tmp/pma-soak
+```
+
+The report reads individual lines so that one Worker trace can exceed the Node string limit. It still retains parsed events for matching and exact quantiles. The larger heap allowance applies only to the offline analyzer. On a run that settled despite a role error, keep the driver's failure status. If `final.json` exists, run the report separately. When a final count or runtime check fails, the analyzer saves `report.failed.json` with the failed check, observed tool Task transitions, and the role and relative time of each runtime error. It still exits with a failure. A Stop may race the final model event or interrupt a Task before Guest delivery. Check the Session timeline before interpreting differences between proposed calls, native Tasks, results and Guest starts. Only a passing run produces `report.json`.
+
 | Control | Meaning |
 |---|---|
 | `--sessions` | Initial parent Sessions, default 256. Each gets a real Turn. |

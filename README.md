@@ -524,7 +524,7 @@ This lower-level interface is available for inputs that already belong to an ope
 
 ## Verification
 
-The [mixed load driver](test/mixed-load/README.md) runs real Pi loops against local model and Guest simulators. The [slot and admission study](docs/performance/mixed-load.md) compares steady continuations with independently scheduled new sessions and reports queue age, Worker resources, tool start and projection latency.
+The [mixed load driver](test/mixed-load/README.md) runs real Pi loops against local model and Guest simulators. The [slot and admission study](docs/performance/mixed-load.md) compares steady continuations with independently scheduled new sessions and reports queue age, Worker resources, tool start and projection latency. The [30-minute stability and scaling study](docs/performance/sustained-mixed-load.md) includes a recovered projection stall, Stop races and separate write-path replays.
 
 The [continuous loop benchmark](docs/performance/loop-capacity.md) compares direct PG and Kafka with independent tool admission, durable replies and active projection. The [remote admission experiment](docs/performance/tool-admission.md) measures Kafka ACK through dispatch with projection stopped. The [tool reply experiment](docs/performance/tool-reply-recovery.md) exercises delayed delivery, Kafka fencing and PostgreSQL rollback in an isolated database.
 

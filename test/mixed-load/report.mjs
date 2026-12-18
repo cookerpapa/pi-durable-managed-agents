@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 
@@ -40,10 +41,14 @@ function counts(a) {
 }
 const events = {};
 for (const name of readdirSync(dir).filter((s) => s.endsWith(".ndjson"))) {
-    const rows = readFileSync(join(dir, name), "utf8").trim().split("\n");
-    for (const line of rows) {
-        const e = JSON.parse(line);
-        (events[e.type] ??= []).push(e);
+    const trace = await open(join(dir, name));
+    try {
+        for await (const line of trace.readLines()) {
+            const e = JSON.parse(line);
+            (events[e.type] ??= []).push(e);
+        }
+    } finally {
+        await trace.close();
     }
 }
 const {
@@ -410,21 +415,35 @@ const summary = {
         runtimeErrors: (events.error ?? []).length,
     },
 };
-for (const stats of Object.values(roles)) {
-    if (stats.maxOccupied !== undefined) assert(stats.maxOccupied <= slots, "Worker exceeded its hard limit");
+try {
+    for (const stats of Object.values(roles)) {
+        if (stats.maxOccupied !== undefined) assert(stats.maxOccupied <= slots, "Worker exceeded its hard limit");
+    }
+    assert.equal(summary.totals.assignments, summary.totals.results, "Tool result count differs from model calls");
+    assert.equal(
+        summary.totals.guest,
+        summary.totals.assignments - (summary.totals.tools.subagent ?? 0) - (summary.totals.tools.send_message ?? 0),
+        "Expected one Guest start per workspace call",
+    );
+    assert.equal(summary.totals.unsent, 0);
+    assert.equal(summary.totals.refused, 0);
+    assert.equal(summary.totals.publish, summary.totals.project);
+    assert.equal(summary.totals.firstClaimed, roots.length);
+    assert.equal(summary.db.drainedLag, 0);
+    assert.equal(summary.totals.runtimeErrors, 0, "Runtime errors during workload");
+} catch (error) {
+    const failures = (events.error ?? []).map(({ role, t }) => ({ role, seconds: round((t - start) / 1000) }));
+    const toolTaskUpdates = { pending: 0, terminal: 0 };
+    for (const record of publish) {
+        for (const state of record.state) {
+            if (state === "pi.tool/pending") toolTaskUpdates.pending++;
+            if (state === "pi.tool/terminal") toolTaskUpdates.terminal++;
+        }
+    }
+    const diagnostic = { ...summary, check: error.message, failures, toolTaskUpdates };
+    writeFileSync(join(dir, "report.failed.json"), JSON.stringify(diagnostic, null, 2) + "\n");
+    throw error;
 }
-assert.equal(summary.totals.runtimeErrors, 0);
-assert.equal(summary.totals.assignments, summary.totals.results, "Tool result count differs from model calls");
-assert.equal(
-    summary.totals.guest,
-    summary.totals.assignments - (summary.totals.tools.subagent ?? 0) - (summary.totals.tools.send_message ?? 0),
-    "Expected one Guest start per workspace call",
-);
-assert.equal(summary.totals.unsent, 0);
-assert.equal(summary.totals.refused, 0);
-assert.equal(summary.totals.publish, summary.totals.project);
-assert.equal(summary.totals.firstClaimed, roots.length);
-assert.equal(summary.db.drainedLag, 0);
 writeFileSync(join(dir, "report.json"), JSON.stringify(summary, null, 2) + "\n");
 console.log(
     JSON.stringify(
