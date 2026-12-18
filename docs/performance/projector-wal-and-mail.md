@@ -59,3 +59,5 @@ Each Session ID remained a separate PG notification. A single sender with 25 ms 
 A second test connected two SSE viewers through independent API processes. The sender was killed just after the database commit and before queuing either hint. The other connection received the pending letter on its original SSE stream after 14.1 seconds. Retrying with the same request key returned the existing letter. The [heartbeat repair](../../src/session-events.ts) also handles an active Session without an assigned Worker.
 
 With 240,000 historical mailbox rows and 7,120 pending letters, a warm metadata pass over 1,200 Sessions used five queries and read 4,234 pending rows. Across 40 measured passes, the median was 9.05 ms and p95 was 10.07 ms. The plan used the existing partial index on pending and sending mail. This measurement covered fetching and grouping metadata. It excluded transcript reads and SSE delivery.
+
+The [WAL source study](wal-sources.md) measures renewal batches, Task upserts, per-index WAL and buffer sizes with the post-commit mail path.
