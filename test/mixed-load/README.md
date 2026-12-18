@@ -1,0 +1,43 @@
+# Mixed Agent Loop benchmark
+
+This test drives a pinned Pi Durable Harness, authenticated HTTP and SSE, the actual scheduler and fence publisher, one Kafka producer per Worker, partition projection, the sandbox service and platform command delivery. The model endpoint streams synthetic OpenAI Responses events. The provider at the Guest boundary returns generated results and simulated delays. It never runs a shell command or opens a user workspace. It does read the storage manager's synthetic mount probe. The test has no upstream model key.
+
+## Run on an isolated host
+
+Use Node 24.18, the project lockfile, PostgreSQL 17 and three Kafka 4.1.1 brokers on loopback. Run `npm ci` from the repository root. Give the disposable PG role permission to create databases. Point `PMA_TEST_DATABASE_URL` at its administrative database and set `PMA_TEST_KAFKA_BROKERS` to the three test addresses. Each invocation owns one random database and topic and removes both at exit. Never use a shared development or production instance. The WAL counter is cluster-wide.
+
+```sh
+node test/mixed-load/run.mjs --sessions 20 --pace 0.1 --seconds 15 --ramp 1 --warmup 2 --out /tmp/pi-smoke
+node test/mixed-load/report.mjs /tmp/pi-smoke
+```
+
+Choose a new output directory per run. The driver writes synthetic Session IDs, aggregate resource observations and timing metadata. It keeps credentials and simulated message bodies out of the event files. Allow room for event files, PG and three copies of each Kafka partition. Report generation reads the traces into memory after the load stops. Running it on the same host during another test can interfere with CPU and disk measurements.
+
+| Control | Meaning |
+|---|---|
+| `--sessions` | Initial parent Sessions, default 256. Each gets a real Turn. |
+| `--workers`, `--slots` | Worker process count and slots per Worker. Default one process with capacity for all initial Sessions. |
+| `--projectors` | Consumers sharing 12 partitions, default two. |
+| `--ramp`, `--warmup`, `--seconds` | Initial admission spread, extra time before measurement, and measurement length in seconds. Defaults are 6, 15 and 180. |
+| `--rate` | With zero, poll every 250 ms to continue idle parents in their existing Sessions. Team parents run one delegation task and can be woken by child mail. A positive rate disables the refills and schedules that many new parent Sessions per second independently of completions. |
+| `--profile` | Isolate chat, inspect, change, build or team. Default population shares are 20%, 30%, 30%, 15% and 5% of initial parents and separately of scheduled arrivals. Child Sessions are additional. |
+| `--history` | `mixed` shuffles the depths independently. `growing` introduces longer histories later to exercise cold opens. The isolated single-profile runs default to growing. |
+| `--seed` | Reproduce profile, generation and command plans. Scheduling, UUIDs, interruption, timing and the number of warm refills vary. |
+| `--viewers` | Fraction of initial parents selected for live SSE, default 0.25. A subset reconnects. |
+| `--pace` | Scale simulated delays. Use 1 for measurements. |
+| `--late-replies` | Inject a Guest that can outlive the ordinary command deadline. By default long Bash calls request up to 600 seconds and the simulated provider observes the supplied timeout. |
+
+## Workload and interpretation
+
+Seeded native histories come from previous Pi tool conversations, copied into each disposable Session before it receives mail. Depths are 0, 4, 14, 30 and 74 prior tool results with shares of 30%, 35%, 20%, 10% and 5%. The model reports input usage using HTTP bytes divided by four, so compactions exercise the real SDK policy with approximate token counts. Simulated thinking adds time before the first output. The model receives the complete request body but does not infer from it. Real model quality, external network latency, sandbox boot time and CPU consumption inside a Guest are outside the test.
+
+The model issues short and long responses, parallel reads, edits, writes, builds, image reads and two child delegations with explicit replies. Steer, follow-up, Stop, timers, history Fork and viewer reconnects are synthetic user actions. Schedules are enabled in windows spanning at least 45 seconds including ramp and warmup. Fork probes create idle branches. The app always accesses the test API on localhost. Roles share the host, and the scheduler and fence publisher share one test process.
+
+At the end the simulator finishes pending operations early and answers new requests immediately so the test can verify settlement. The accelerated drain cannot establish a natural recovery time. Tool duration uses completed samples. Unfinished tool calls are counted separately. Model wait, streaming, Guest execution and Storage time are Session-seconds clipped to the window. Parallel calls within one Session are unioned in each category. Categories can overlap, particularly storage and streaming.
+
+- `postToClaim` runs from the initial HTTP call through Worker claim. `matureToClaim` covers independent arrivals scheduled at least 30 seconds before the end, from planned arrival to first claim. Inspect `maturePending` and `unclaimedAtEnd` alongside the percentiles. Claims made during drain can bias whole-run figures.
+- `commitMs` measures Pi's entire storage call. `publishMs` measures publication through the JS delivery callback. `visibleMs` measures from the same publication start until PG returns the partition transaction. `ackToProjected` subtracts Worker-observed publication time and can be negative if the JS callback was delayed.
+- `toolStart` measures from completion of the simulated model stream to entry into the simulated Guest. This includes routing, storage commits, binding, queueing and parallel tool dispatch. `stop` ends at the HTTP response. Neither measure includes the full time until user-visible completion.
+- The driver verifies every scheduled primary Session is claimed, no lease generation unexpectedly changes, and outstanding work, mail, operations and projection lag drain. The report checks published positions, tool-result counts, duplicate Guest keys, refusals and runtime errors. Inspect `diagnostic` for tool error timing. Temporal correlation alone does not prove the cause of a tool failure.
+
+Use the [measured baselines](../../docs/performance/mixed-load.md) for the parameters behind the examples.
