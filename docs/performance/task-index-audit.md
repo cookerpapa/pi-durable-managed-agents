@@ -1,6 +1,6 @@
 # Task index audit for managed Sessions
 
-Read-path audit on 2026-12-18 against [65fe914](https://github.com/cookerpapa/pi-durable-managed-agents/tree/65fe914b2027f1002d9a1c67c1f3a204eea43549). The audit used an isolated PG 17.12 cluster. The [matched upgrade](../../README.md#matched-upgrade) now installs the primary-key-plus-live-index layout.
+Read-path audit on 2026-12-18 against [65fe914](https://github.com/cookerpapa/pi-durable-managed-agents/tree/65fe914b2027f1002d9a1c67c1f3a204eea43549). The audit used an isolated PG 17.12 cluster. The [matched upgrade](https://github.com/cookerpapa/pi-managed-agents/blob/main/docs/runtime.md#matched-upgrade) now installs the primary-key-plus-live-index layout.
 
 **Implemented hosted baseline** — retain the primary key on `(session_id,id)` and a live Task index on `(session_id,status,id)` restricted to `status <> 'terminal'`. Keep the stored columns and all query filters. Treat each additional historical index as a separate decision about scan latency.
 

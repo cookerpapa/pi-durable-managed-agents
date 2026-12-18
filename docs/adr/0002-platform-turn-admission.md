@@ -20,7 +20,7 @@ The groups share no cursor or lock for ordering. Keep independent sandbox calls,
 
 ## Agent tools and branch waits
 
-The [agent tools](../../README.md#subagents) execute independently of history projection. Replaying Tool Results cannot create children or deliver mail.
+The [agent tools](https://github.com/cookerpapa/pi-managed-agents/blob/main/docs/agents.md#subagents) execute independently of history projection. Replaying Tool Results cannot create children or deliver mail.
 
 After Pi records the operation ID, the Worker's trusted agent tool adapter calls a restricted PostgreSQL function. The function checks the lease, fencing, Stop, deadline and permissions, then commits the change and its receipt together with synchronous commit enabled. Retries use the original operation ID and deadline with the current lease. A completed operation returns its stored result.
 
