@@ -133,12 +133,12 @@ export function traffic(cfg, owners, write, fail) {
         for (const [i, r] of owners.entries()) {
             r.listen = rng() < viewers;
             r.fork = r.profile === "chat" && rng() < 0.18;
-            if (i < n && i % 10 === 0 && duration >= 45000)
+            if (!cfg.burst && i < n && i % 10 === 0 && duration >= 45000)
                 controls.push({ r, due: start + ramp + 6000, fire: start + duration * 0.68, kind: "schedule" });
             const due = i < n ? start + (ramp * (i + rng())) / n : measure + (1000 * (i - n)) / rate;
             controls.push({ r, due, kind: "start" });
             const chance = rng();
-            if (i >= n) continue;
+            if (cfg.burst || i >= n) continue;
             if (chance < 0.28)
                 controls.push({
                     r,

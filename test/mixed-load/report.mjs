@@ -17,6 +17,10 @@ const {
     seconds,
     workers,
     slots = n / workers,
+    initial = slots,
+    holdMs = 0,
+    burstAt,
+    memoryMiB,
     projectors,
     pace,
 } = json("run");
@@ -86,6 +90,15 @@ const first = (list, key = "t") => {
     for (const e of list) if (!result.has(e.sid) || result.get(e.sid) > e[key]) result.set(e.sid, e[key]);
     return result;
 };
+// A reactivated Turn may move to another Worker. Merge its claim timeline before matching handoffs.
+claim.sort((a, b) => a.t - b.t);
+const resumes = new Map();
+for (const e of publish) {
+    if (e.kind !== "work_parked") continue;
+    const prior = claim.findLast((c) => c.sid === e.sid && c.t <= e.from);
+    const next = claim.find((c) => c.sid === e.sid && c.t > e.from);
+    if (next && prior && next.turn === prior.turn) resumes.set(e, next.t);
+}
 const claimed = first(claim),
     body = first([...model, ...cancel], "from");
 const starts = post.filter((x) => x.kind === "start");
@@ -118,10 +131,7 @@ function profileStats(name) {
     const issues = publish
         .filter(match)
         .filter((e) => e.kind === "work_parked")
-        .map((e) => {
-            const next = claim.find((c) => c.sid === e.sid && c.t > e.from);
-            return { sid: e.sid, from: e.t, t: next?.t ?? end };
-        });
+        .map((e) => ({ sid: e.sid, from: e.t, t: resumes.get(e) ?? end }));
     return {
         roots: roots.filter((r) => !name || r.profile === name).length,
         publishing: new Set(p.map((e) => e.sid)).size,
@@ -177,6 +187,9 @@ for (const role of new Set(sample.map((e) => e.role))) {
         const last = sample.filter((x) => x.role === role).at(-1);
         Object.assign(roles[role], {
             active: dist(rows.map((x) => x.active)),
+            target: dist(rows.map((x) => x.target ?? slots)),
+            maxOccupied: Math.max(...rows.map((x) => x.active + (x.reserved ?? 0))),
+            memoryBlocked: rows.filter((x) => x.blocked).length,
             opens: last.harnessOpens,
             warmHits: last.warmHarnessHits,
             refresh: last.storageRefreshes,
@@ -248,7 +261,23 @@ for (const frame of sse) {
     const key = frame.sid + "/" + frame.from;
     if (!firstSnapshots.has(key)) firstSnapshots.set(key, cost(frame));
 }
+const wakeBatch = model.filter((r) => r.burst);
+const burstKeys = new Set(wakeBatch.flatMap((r) => r.calls.map((c) => c.key)));
+const withinBurst = (e) => e.from >= burstAt && e.from < burstAt + 2000;
+const reclaimed = [...resumes].filter(([e, t]) => timed(e) && t < end);
 const summary = {
+    initial,
+    holdMs,
+    memoryMiB,
+    fastReclaims: reclaimed.filter(([e, t]) => t - e.t < 500).length,
+    burst: burstAt && {
+        responses: wakeBatch.length,
+        spreadMs: dist(wakeBatch.map((r) => r.done - burstAt)),
+        toolStart: dist(guest.filter((r) => burstKeys.has(r.key)).map((r) => r.dispatched)),
+        commit: dist(commit.filter(withinBurst).map(cost)),
+        after: dist(commit.filter((e) => e.from >= burstAt + 5000 && e.t < end).map(cost)),
+    },
+
     glimpses,
     arrivalBuckets,
     diagnostic,
@@ -381,6 +410,9 @@ const summary = {
         runtimeErrors: (events.error ?? []).length,
     },
 };
+for (const stats of Object.values(roles)) {
+    if (stats.maxOccupied !== undefined) assert(stats.maxOccupied <= slots, "Worker exceeded its hard limit");
+}
 assert.equal(summary.totals.runtimeErrors, 0);
 assert.equal(summary.totals.assignments, summary.totals.results, "Tool result count differs from model calls");
 assert.equal(

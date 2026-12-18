@@ -18,6 +18,7 @@ import { population, profiles } from "./workload.mjs";
 
 const { values: v } = parseArgs({
     options: {
+        burst: { type: "boolean" },
         "late-replies": { type: "boolean" },
         ...Object.fromEntries(
             [
@@ -25,6 +26,9 @@ const { values: v } = parseArgs({
                 "seconds",
                 "seed",
                 "slots",
+                "initial",
+                "hold-ms",
+                "memory-mib",
                 "workers",
                 "projectors",
                 "out",
@@ -46,6 +50,11 @@ const pace = Number(v.pace ?? 1),
     seconds = Number(v.seconds ?? 180),
     warmup = Number(v.warmup ?? 15);
 const slots = Number(v.slots ?? n / workers);
+const initial = Number(v.initial ?? slots);
+const holdMs = Number(v["hold-ms"] ?? 0);
+const memoryMiB = Number(v["memory-mib"] ?? 4096);
+assert(Number.isInteger(initial) && initial > 0 && initial <= slots);
+assert(Number.isSafeInteger(holdMs) && holdMs >= 0 && Number.isSafeInteger(memoryMiB) && memoryMiB > 0);
 const rate = Number(v.rate ?? 0),
     lateReplies = Boolean(v["late-replies"]);
 const viewers = Number(v.viewers ?? 0.25),
@@ -92,7 +101,9 @@ const more = population(Math.floor(seconds * rate), seed + "/extra", v.profile, 
 const roots = [...population(n, seed, v.profile, order), ...more.map((r) => ({ ...r, index: r.index + n }))].map(
     (r) => ({ ...r, id: uuid() }),
 );
+const admission = { initial, holdMs, memoryMiB, burst: !!v.burst };
 const cfg = {
+    ...admission,
     n,
     rate,
     lateReplies,
@@ -245,7 +256,11 @@ try {
     const opening = now() + 100,
         start = opening + ramp + warmup * 1000,
         end = start + seconds * 1000;
+    const burstAt = v.burst ? start + 1000 : undefined;
+    if (burstAt) children.get("model").send({ burstAt });
     save("run", {
+        ...admission,
+        burstAt,
         node: process.version,
         n,
         slots,

@@ -17,6 +17,10 @@ Choose a new output directory per run. The driver writes synthetic Session IDs, 
 |---|---|
 | `--sessions` | Initial parent Sessions, default 256. Each gets a real Turn. |
 | `--workers`, `--slots` | Worker process count and slots per Worker. Default one process with capacity for all initial Sessions. |
+| `--initial` | Adaptive initial target and minimum for each Worker. Defaults to its fixed slot limit. |
+| `--hold-ms` | Ordinary wait residency after Pi sleeps, default 0. |
+| `--memory-mib` | Worker RSS budget for admission, default 4096 MiB. This does not configure an OS memory limit. |
+| `--burst` | Hold early model responses until one second into the measurement, then emit eight tokens plus the planned calls without pacing. Suppresses extra user actions. Check the response count and actual release spread. |
 | `--projectors` | Consumers sharing 12 partitions, default two. |
 | `--ramp`, `--warmup`, `--seconds` | Initial admission spread, extra time before measurement, and measurement length in seconds. Defaults are 6, 15 and 180. |
 | `--rate` | With zero, poll every 250 ms to continue idle parents in their existing Sessions. Team parents run one delegation task and can be woken by child mail. A positive rate disables the refills and schedules that many new parent Sessions per second independently of completions. |
@@ -41,3 +45,5 @@ At the end the simulator finishes pending operations early and answers new reque
 - The driver verifies every scheduled primary Session is claimed, no lease generation unexpectedly changes, and outstanding work, mail, operations and projection lag drain. The report checks published positions, tool-result counts, duplicate Guest keys, refusals and runtime errors. Inspect `diagnostic` for tool error timing. Temporal correlation alone does not prove the cause of a tool failure.
 
 Use the [measured baselines](../../docs/performance/mixed-load.md) for the parameters behind the examples.
+
+The [capacity study](../../docs/performance/worker-capacity.md) includes commands for the adaptive and burst cases. The per-Worker report includes the target and the maximum sampled total of active plus reserved slots. `fastReclaims` counts confirmed parks in the measurement followed within 500 ms by another claim of the same Turn, also inside the window. The burst report measures Guest starts for calls in the held responses, commits started during the first two seconds and commits after five seconds.

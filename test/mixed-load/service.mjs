@@ -18,7 +18,22 @@ import { openaiDefaults } from "../../src/agent-settings.ts";
 import { config, meter, now } from "./meter.mjs";
 
 const role = process.argv[2];
-const { dir, databaseUrl, model, secret, origin, brokers, topic, schedulerUrl, proxy, executor, slots } = config();
+const {
+    dir,
+    databaseUrl,
+    model,
+    secret,
+    origin,
+    brokers,
+    topic,
+    schedulerUrl,
+    proxy,
+    executor,
+    slots,
+    initial,
+    holdMs,
+    memoryMiB,
+} = config();
 const pool = new Pool({ connectionString: databaseUrl, max: 10 });
 let worker;
 const { write, close } = meter(dir, role, () => ({
@@ -26,6 +41,9 @@ const { write, close } = meter(dir, role, () => ({
     ...(worker
         ? {
               active: worker.activeSessions,
+              target: worker.targetCapacity,
+              reserved: worker.reservedSlots,
+              blocked: worker.memoryLimited,
               reclaimable: worker.reclaimableSlots,
               ...worker.stats,
           }
@@ -163,6 +181,9 @@ if (role === "control") {
         secret,
         leaseMs: 30000,
         maxSessions: slots,
+        initialCapacity: initial,
+        waitResidencyMs: holdMs,
+        memoryBudgetBytes: memoryMiB * 1024 * 1024,
         onError,
         live: { secret, host: "127.0.0.1", port: 0 },
         sessionExtensions: (jobs) => [sandboxTools(jobs, sandbox)],

@@ -1,4 +1,5 @@
 import type { HarnessInspection } from "@earendil-works/pi-durable";
+import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { getHeapStatistics } from "node:v8";
 import { isReplyWait } from "./tool-replies.ts";
 
@@ -32,9 +33,92 @@ export function chooseWaits<T extends PressureSlot>(sessions: Iterable<T>, count
     return candidates.slice(0, count);
 }
 
-export function memoryPressure(limit = process.constrainedMemory?.() || 0) {
-    return (
-        (limit > 0 && process.memoryUsage.rss() >= limit * 0.85) ||
-        process.memoryUsage().heapUsed >= getHeapStatistics().heap_size_limit * 0.85
-    );
+export function waitResidency(wait: Wait, holdMs: number, now: number): number {
+    if (!wait.signal && wait.at !== undefined && wait.at - now > 30_000) return 0;
+    return Math.max(0, wait.since + holdMs - now);
+}
+
+function memoryUsage(limit?: number): number {
+    const budget = Math.min(limit ?? Infinity, process.constrainedMemory?.() || Infinity);
+    const usage = process.memoryUsage();
+    return Math.max(usage.rss / budget, usage.heapUsed / getHeapStatistics().heap_size_limit);
+}
+
+const trimAt = 0.8;
+const pauseAt = 0.85;
+
+export type Load = { utilization: number; lagMs: number; memory: number };
+
+export function loadSampler(adaptive: boolean, budget?: number) {
+    const delay = adaptive ? monitorEventLoopDelay({ resolution: 10 }) : undefined;
+    let previous = performance.eventLoopUtilization();
+    delay?.enable();
+    return {
+        read(): Load {
+            const current = performance.eventLoopUtilization();
+            const utilization = performance.eventLoopUtilization(current, previous).utilization;
+            previous = current;
+            const lagMs = delay ? delay.percentile(99) / 1e6 : 0;
+            delay?.reset();
+            return { utilization, lagMs, memory: memoryUsage(budget) };
+        },
+        close() {
+            delay?.disable();
+        },
+    };
+}
+
+export class WorkerCapacity {
+    readonly min: number;
+    readonly max: number;
+    target: number;
+    private paused = false;
+    private trim = false;
+    private cool = 0;
+    private hot = 0;
+
+    constructor(max: number, initial = max) {
+        if (!Number.isSafeInteger(max) || !Number.isSafeInteger(initial) || initial < 1 || initial > max)
+            throw new Error("Invalid Worker capacity");
+        this.min = this.target = initial;
+        this.max = max;
+    }
+
+    get blocked() {
+        return this.paused;
+    }
+    get trimIdle() {
+        return this.trim;
+    }
+
+    observeMemory(memory: number) {
+        this.trim = memory >= trimAt;
+        this.paused = memory >= (this.paused ? trimAt : pauseAt);
+    }
+
+    available(active: number, batchSize: number) {
+        return this.blocked ? 0 : Math.max(0, Math.min(batchSize, this.target - active));
+    }
+
+    canReclaim(active: number) {
+        return !this.blocked && active === this.target && (this.target === this.max || !this.cool);
+    }
+
+    sample(active: number, batchSize: number, load: Load) {
+        const { utilization, lagMs, memory } = load;
+        this.observeMemory(memory);
+        if (this.min === this.max) return;
+        const nearLimit = active > 0 && active >= this.target - Math.min(batchSize, Math.floor(this.target / 8));
+        const cool = utilization < 0.65 && lagMs < 20 && memory < 0.7;
+        const hot = utilization >= 0.8 || lagMs >= 30 || memory >= pauseAt;
+        this.cool = cool && nearLimit ? this.cool + 1 : 0;
+        this.hot = hot ? this.hot + 1 : 0;
+        if (this.cool >= 3) {
+            this.target = Math.min(this.max, this.target + 16);
+            this.cool = 0;
+        } else if (this.hot >= 3) {
+            this.target = Math.max(this.min, Math.floor(this.target * 0.9));
+            this.hot = 0;
+        }
+    }
 }

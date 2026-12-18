@@ -37,6 +37,8 @@ Pi Durable 1.10.0 may group several ordered commits. Each accepted batch keeps i
 
 ## Reclaimable capacity and ordered handoff
 
+Capacity is local to each Worker. An optional adaptive target bounds new claims below the configured hard limit. Pressure is sampled locally and changes only future offers. A pending claim reserves its batch until PG returns, even across a target decrease. Existing owners keep running and renewing. A Worker may keep a newly sleeping tool resident briefly before advertising it for reclamation. Urgent memory cleanup and shutdown bypass this delay. Wakes are still hints, and the Worker rechecks its budget before claiming.
+
 Only free slots can accept claims. Workers also advertise how many resident Sessions can give up their slot. When free slots and pending claims cannot cover the queue, the scheduler can request reclamation. A Worker chooses locally, rechecks Pi's whole task graph and closes the Harness before publishing work_parked. The marker carries the Session, epoch, lease ID and optional earliest deadline. It consumes no Pi sequence. A successful Kafka acknowledgment releases local capacity. Projection alone can release the matching lease. Direct PostgreSQL storage performs the same transition after close.
 
 A sleeping Turn has no lease. Deferred triggers check for unprocessed work after the preceding native writes. A matching result, an eligible input, Stop or a due timer puts the original Turn back on the queue. A reserved fence wins over a late park. Normal wake preserves the epoch and obtains a new lease. The Worker checks cancellation before activating recovered tasks. Tool replies are durably admitted independently of the Worker and retained through projected task settlement.

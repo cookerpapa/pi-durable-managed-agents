@@ -17,7 +17,7 @@ import { PlatformMailbox } from "./platform-mailbox.ts";
 import { createPlatformMailDelivery } from "./platform-mail-delivery.ts";
 import { PlatformTurns } from "./platform-turns.ts";
 import { MAX_SESSION_CLAIM_BATCH, SessionLeaseLost, SessionLeases, type TurnClaim } from "./session-leases.ts";
-import { chooseWaits, durableWait, memoryPressure, type PressureSlot } from "./worker-capacity.ts";
+import { chooseWaits, durableWait, loadSampler, waitResidency, WorkerCapacity, type PressureSlot, type Load } from "./worker-capacity.ts";
 import { deliverReplies, SessionJobs, ShortToolWaits } from "./tool-replies.ts";
 import { SessionWakeNotifier, MAIL_REFRESH_FRAME } from "./session-wake-notifier.ts";
 import { WorkerRenewals } from "./worker-renewals.ts";
@@ -35,6 +35,9 @@ type WorkerOptions = {
     schedulerUrl: string;
     secret: string;
     maxSessions: number;
+    initialCapacity?: number;
+    waitResidencyMs?: number;
+    memoryBudgetBytes?: number;
     claimBatchSize?: number;
     leaseMs: number;
     cleanupTimeoutMs?: number;
@@ -50,6 +53,7 @@ type WorkerOptions = {
     mcp?: McpAccess;
     sessionExtensions?: (jobs: SessionJobs) => readonly Extension[];
     underMemoryPressure?: () => boolean;
+    sampleLoad?: () => Load;
     memoryCheckMs?: number;
     viewGrowthLimitBytes?: number;
     onError?: (error: unknown) => void;
@@ -101,7 +105,11 @@ async function within(work: Promise<unknown>, ms: number): Promise<boolean> {
 }
 
 export function startSessionWorker(options: WorkerOptions) {
-    if (!Number.isSafeInteger(options.maxSessions) || options.maxSessions < 1) throw new Error("Invalid Worker capacity");
+    const capacity = new WorkerCapacity(options.maxSessions, options.initialCapacity);
+    if (options.memoryBudgetBytes !== undefined &&
+        (!Number.isSafeInteger(options.memoryBudgetBytes) || options.memoryBudgetBytes < 1)) throw new Error("Invalid Worker memory budget");
+    const residency = options.waitResidencyMs ?? 0;
+    if (!Number.isSafeInteger(residency) || residency < 0) throw new Error("Invalid wait residency");
     const batchSize = options.claimBatchSize ?? 8;
     if (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > MAX_SESSION_CLAIM_BATCH) {
         throw new Error("Invalid Worker claim batch size");
@@ -132,28 +140,38 @@ export function startSessionWorker(options: WorkerOptions) {
     let claiming: Promise<void> | undefined;
     let repairing: Promise<void> | undefined;
     let stopped = false;
-    let offered = false;
+    let offered = 0;
+    let reserved = 0;
     let retiring = false;
-    const underPressure = options.underMemoryPressure ?? memoryPressure;
-    let memoryLimited = underPressure();
+    const sampler = loadSampler(capacity.min < capacity.max && !options.sampleLoad, options.memoryBudgetBytes);
+    function readLoad() {
+        const load = options.sampleLoad?.() ?? sampler.read();
+        return options.underMemoryPressure?.() ? { ...load, memory: 1 } : load;
+    }
+    capacity.observeMemory(readLoad().memory);
     const waiting = new Set<OwnedSession>();
     const interruptible = new Set<OwnedSession>();
     let reported = 0;
     let reclaiming = false;
+    function reclaimable() {
+        return waiting.size + (residency ? 0 : interruptible.size);
+    }
     function reportWaits() {
-        const count = !stopped && !retiring && !claiming && !reclaiming && sessions.size === options.maxSessions
-            ? Math.min(waiting.size + interruptible.size, batchSize) : 0;
+        const count = !stopped && !retiring && !claiming && !reclaiming && capacity.canReclaim(sessions.size)
+            ? Math.min(reclaimable(), batchSize) : 0;
         if (count !== reported && socket?.readyState === WebSocket.OPEN) {
             reported = count;
             socket.send("reclaimable:" + count);
         }
     }
 
-    function requestReclaim(count: number) {
-        const chosen = chooseWaits(waiting, count);
-        for (const owner of interruptible) {
-            if (chosen.length >= count) break;
-            if (!owner.reclaim && !owner.closing && !owner.stop) chosen.push(owner);
+    function requestReclaim(count: number, urgent = false) {
+        const chosen = chooseWaits(urgent ? sessions.values() : waiting, count);
+        if (urgent || !residency) {
+            for (const owner of interruptible) {
+                if (chosen.length >= count) break;
+                if (!owner.reclaim && !owner.closing && !owner.stop) chosen.push(owner);
+            }
         }
         return Promise.all(chosen.map(owner => new Promise<void>(resolve => {
             waiting.delete(owner);
@@ -197,23 +215,28 @@ export function startSessionWorker(options: WorkerOptions) {
     function retire(): void {
         if (stopped || retiring) return;
         retiring = true;
-        offered = false;
+        offered = 0;
         if (socket?.readyState === WebSocket.OPEN) socket.send("draining");
         drainDeadline = setTimeout(() => {
             for (const session of sessions.values()) session.abort.abort(new Error("Worker retirement deadline reached"));
             finishRetirement();
         }, options.retireDrainMs ?? 60_000);
-        void requestReclaim(sessions.size);
+        void requestReclaim(sessions.size, true);
         checkDrain();
     }
 
     function offer(): void {
+        if (stopped || retiring || socket?.readyState !== WebSocket.OPEN) return;
+        const limit = capacity.available(sessions.size, batchSize);
+        if (offered > limit) {
+            offered = 0;
+            socket.send("draining");
+        }
         reportWaits();
-        if (stopped || retiring || memoryLimited || offered || claiming || sessions.size >= options.maxSessions || socket?.readyState !== WebSocket.OPEN) return;
-        offered = true;
+        if (!limit || offered || claiming) return;
+        offered = limit;
         const connection = socket;
-        const capacity = Math.min(batchSize, options.maxSessions - sessions.size);
-        connection.send("ready:" + capacity, (error) => { if (error) connection.terminate(); });
+        connection.send("ready:" + limit, (error) => { if (error) connection.terminate(); });
     }
 
     async function loadHints(destinations: ReadonlyMap<string, MailHints>): Promise<void> {
@@ -548,11 +571,13 @@ export function startSessionWorker(options: WorkerOptions) {
                     owner.reclaim();
                     owner.reclaim=undefined;
                 }
-                if (owner.wait) waiting.add(owner);
+                const now = Date.now();
+                const hold = owner.wait ? waitResidency(owner.wait, residency, now) : 0;
+                if (owner.wait && !hold) waiting.add(owner);
                 else waiting.delete(owner);
                 reportWaits();
-                const ms=deadlineAt===undefined ? cadenceMs : Math.min(cadenceMs, Math.max(0, deadlineAt-Date.now()));
-                if (observed === progress) await waitForProgress(events, abort.signal, ms);
+                const ms = deadlineAt === undefined ? cadenceMs : Math.min(cadenceMs, Math.max(0, deadlineAt - now));
+                if (observed === progress) await waitForProgress(events, abort.signal, hold ? Math.min(ms, hold) : ms);
             }
         } catch (error) {
             if (!abort.signal.aborted && !(error instanceof SessionLeaseLost)) options.onError?.(error);
@@ -602,12 +627,13 @@ export function startSessionWorker(options: WorkerOptions) {
         }
     }
 
-    async function claim(preferredSession?: string): Promise<void> {
+    async function claim(limit: number, preferredSession?: string): Promise<void> {
         stats.claims++;
         const began = performance.now();
         // The single in-flight claim owns these locally free slots until it returns.
-        const limit = Math.min(batchSize, options.maxSessions - sessions.size);
+        reserved = limit;
         const claimed = await leases.claimBatch(limit, [...sessions.keys()], preferredSession);
+        reserved = 0;
         if (stopped || retiring) {
             await Promise.all(claimed.map((lease) => leases.expire(lease)));
             return;
@@ -676,7 +702,7 @@ export function startSessionWorker(options: WorkerOptions) {
                 if (!Number.isSafeInteger(count)||count<1||count>MAX_SESSION_CLAIM_BATCH||reclaiming) return;
                 reported=0;
                 reclaiming=true;
-                const needed=Math.max(0,count-(options.maxSessions-sessions.size));
+                const needed = capacity.canReclaim(sessions.size) && !claiming ? count : 0;
                 void requestReclaim(needed).finally(()=>{
                     reclaiming=false;
                     if (connection.readyState===WebSocket.OPEN) connection.send("reclaimed");
@@ -706,13 +732,16 @@ export function startSessionWorker(options: WorkerOptions) {
                 }
                 return;
             }
-            if (retiring || !offered || claiming || sessions.size >= options.maxSessions || (kind !== "wake" && !kind.startsWith("wake:"))) return;
-            offered = false;
+            if (retiring || !offered || claiming || (kind !== "wake" && !kind.startsWith("wake:"))) return;
+            const limit = capacity.available(sessions.size, offered);
+            if (!limit) return offer();
+            offered = 0;
             const preferred = kind.startsWith("wake:") ? kind.slice("wake:".length) : undefined;
-            claiming = claim(preferred).catch((error) => {
+            claiming = claim(limit, preferred).catch((error) => {
                 options.onError?.(error);
                 void registration?.claim([]);
             }).finally(() => {
+                reserved = 0;
                 claiming = undefined;
                 offer();
             });
@@ -723,43 +752,41 @@ export function startSessionWorker(options: WorkerOptions) {
             registration = undefined;
             socket = undefined;
             reported = 0;
-            offered = false;
+            offered = 0;
             if (!stopped) reconnect = setTimeout(connect, 500);
         });
     }
 
-    let trimming=false;
-    const checkMemory=setInterval(()=>{
-        if (trimming || stopped || retiring) return;
-        const high = underPressure();
-        if (high !== memoryLimited) {
-            memoryLimited = high;
-            if (!high) offer();
-            else if (offered) {
-                offered = false;
-                if (socket?.readyState === WebSocket.OPEN) socket.send("draining");
-            }
-        }
-        if (!high) return;
-        const discarded=history.trimIdle()+idleHarnesses.size;
-        trimming=true;
-        stats.trimmed+=discarded;
-        const release=discarded ? idleHarnesses.close() : requestReclaim(1);
+    let trimming = false;
+    const checkCapacity = setInterval(() => {
+        if (stopped || retiring) return;
+        capacity.sample(sessions.size + reserved, batchSize, readLoad());
+        offer();
+        if (trimming || !capacity.trimIdle) return;
+        const discarded = history.trimIdle() + idleHarnesses.size;
+        stats.trimmed += discarded;
+        if (!discarded && !capacity.blocked) return;
+        trimming = true;
+        const release = discarded ? idleHarnesses.close() : requestReclaim(1, true);
         reportWaits();
-        void release.finally(()=>{ trimming=false; });
-    },options.memoryCheckMs ?? 1000);
+        void release.finally(() => { trimming = false; });
+    }, options.memoryCheckMs ?? 1000);
     const repairTimer = setInterval(repairHints, cadenceMs);
     connect();
     return {
         stats,
         retired,
         get retiring() { return retiring; },
-        get reclaimableSlots() { return waiting.size + interruptible.size; },
+        get reclaimableSlots() { return reclaimable(); },
+        get targetCapacity() { return capacity.target; },
+        get reservedSlots() { return reserved; },
+        get memoryLimited() { return capacity.blocked; },
         get activeSessions() { return sessions.size; },
         async stop(graceMs = 30_000): Promise<boolean> {
             stopped = true;
             clearTimeout(reconnect);
-            clearInterval(checkMemory);
+            clearInterval(checkCapacity);
+            sampler.close();
             clearInterval(repairTimer);
             for (const owner of sessions.values()) {
                 owner.short?.interrupt();

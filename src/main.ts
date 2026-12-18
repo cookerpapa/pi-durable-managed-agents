@@ -1,4 +1,3 @@
-import { memoryPressure } from "./worker-capacity.ts";
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -313,7 +312,9 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         agent: { model: { provider: selected.provider, modelId } },
         schedulerUrl: required("PMA_SCHEDULER_URL"),
         secret: await workerSecret(),
-        underMemoryPressure: () => memoryPressure(memoryLimit),
+        memoryBudgetBytes: memoryLimit,
+        initialCapacity: process.env.PMA_WORKER_INITIAL_HARNESSES ? positiveInteger("PMA_WORKER_INITIAL_HARNESSES", 1) : undefined,
+        waitResidencyMs: Number(process.env.PMA_WORKER_WAIT_RESIDENCY_MS ?? 0),
         maxSessions: positiveInteger("PMA_WORKER_HARNESSES", 4),
         viewGrowthLimitBytes: positiveInteger("PMA_VIEW_GROWTH_MIB", 32) * 1024 * 1024,
         claimBatchSize: positiveInteger("PMA_WORKER_CLAIM_BATCH", 8),

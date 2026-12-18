@@ -415,6 +415,9 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             replay: "safe" as "safe" | "unsafe",
             loseDispatchAck: false,
             pressure: false,
+            utilization: 0,
+            initialCapacity: undefined as number | undefined,
+            residency: 0,
             timeout: 120_000 as number | null,
         };
         const writer: KafkaWriter = {
@@ -514,7 +517,10 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
                 schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`,
                 kafka: kafka ? (liveWriter ?? writer) : undefined,
                 onError: (e) => errors.push(e),
+                initialCapacity: hooks.initialCapacity,
+                waitResidencyMs: hooks.residency,
                 underMemoryPressure: () => hooks.pressure,
+                sampleLoad: () => ({ utilization: hooks.utilization, lagMs: 0, memory: 0.4 }),
                 memoryCheckMs: 40,
                 sessionExtensions: (jobs) => [
                     ...(workspace ? [sandboxTools(jobs, workspace)] : []),
@@ -1619,6 +1625,110 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
             release.resolve();
         }
     }, 10000);
+
+    it("adds capacity while full and lets an in-flight claim finish through a decrease", async () => {
+        const { addWorker, hooks, errors } = await lab();
+        hooks.initialCapacity = 1;
+        const a = target(), b = target(), c = target();
+        const release = latch(), first = latch(), second = latch();
+        hooks.utilization = 0.7;
+        const { worker, faux } = addWorker(2);
+        faux.setResponses([
+            async () => { first.resolve(); await release.promise; return msg("A"); },
+            async () => { second.resolve(); await release.promise; return msg("B"); },
+            msg("C"),
+        ]);
+        const original = SessionLeases.prototype.claimBatch;
+        const entered = latch(), claimed = latch();
+        const spy = vi.spyOn(SessionLeases.prototype, "claimBatch").mockImplementation(async function (this: SessionLeases, ...args) {
+            const rows = await original.apply(this, args);
+            if (rows.some(x => x.sessionId === b.sessionId)) {
+                entered.resolve();
+                await claimed.promise;
+            }
+            return rows;
+        });
+        try {
+            await start(a);
+            await first.promise;
+            await start(b);
+            expect(worker.targetCapacity).toBe(1);
+            hooks.utilization = 0.3;
+            await entered.promise;
+            expect(worker.reservedSlots).toBe(1);
+            hooks.utilization = 0.95;
+            await expect.poll(() => worker.targetCapacity).toBe(1);
+            claimed.resolve();
+            await second.promise;
+            const last = await start(c);
+            await delay(160);
+            expect(worker.activeSessions).toBe(2);
+            expect(worker.reservedSlots).toBe(0);
+            expect((await turns.active(c.sessionId))?.state).toBe("queued");
+            release.resolve();
+            await expect.poll(() => mail.status(c, last.id)).toMatchObject({ submissionStatus: "done" });
+            expect(worker.stats.parks).toBe(0);
+            expect(errors).toEqual([]);
+        } finally {
+            spy.mockRestore();
+            release.resolve();
+            claimed.resolve();
+        }
+    });
+
+    it("holds a new durable wait briefly, then advertises it even with no incoming event", async () => {
+        const { addWorker, hooks, addresses, errors, records } = await lab();
+        hooks.residency = 450;
+        const a = target(), b = target();
+        const { worker, faux } = addWorker();
+        faux.setResponses([runJob(), msg("B"), msg("A")]);
+        const first = await start(a);
+        await expect.poll(() => toolWrites(records).some(x => x.state.status === "sleeping")).toBe(true);
+        const second = await start(b);
+        expect(worker.reclaimableSlots).toBe(0);
+        expect((await turns.active(b.sessionId))?.state).toBe("queued");
+        await expect.poll(() => mail.status(b, second.id)).toMatchObject({ submissionStatus: "done" });
+        expect(worker.stats.parks).toBe(1);
+        expect(await replies.accept(addresses[0], "reply")).toBe("saved");
+        await expect.poll(() => mail.status(a, first.id)).toMatchObject({ submissionStatus: "done" });
+        expect(errors).toEqual([]);
+    });
+
+    it("finishes a short sleep in the same Harness when the reply beats the residency timer", async () => {
+        const { addWorker, hooks, addresses, errors, records } = await lab();
+        hooks.residency = 60_000;
+        const a = target(), b = target();
+        const { worker, faux } = addWorker();
+        faux.setResponses([runJob(), msg("A"), msg("B")]);
+        const first = await start(a);
+        await expect.poll(() => toolWrites(records).some(x => x.state.status === "sleeping")).toBe(true);
+        const other = await start(b);
+        await delay(100);
+        expect((await turns.active(b.sessionId))?.state).toBe("queued");
+        expect(await replies.accept(addresses[0], "on time")).toBe("saved");
+        await expect.poll(() => mail.status(a, first.id)).toMatchObject({ submissionStatus: "done" });
+        await expect.poll(() => mail.status(b, other.id)).toMatchObject({ submissionStatus: "done" });
+        expect(worker.stats.parks).toBe(0);
+        expect(worker.stats.harnessOpens).toBe(2);
+        expect(errors).toEqual([]);
+    });
+
+    it("allows urgent memory reclamation during the residency interval", async () => {
+        const { addWorker, hooks, addresses, errors, records } = await lab();
+        hooks.residency = 60_000;
+        const a = target();
+        const { worker, faux } = addWorker();
+        faux.setResponses([runJob(), msg("done")]);
+        const first = await start(a);
+        await expect.poll(() => toolWrites(records).some(x => x.state.status === "sleeping")).toBe(true);
+        expect(worker.reclaimableSlots).toBe(0);
+        hooks.pressure = true;
+        await expect.poll(() => turns.active(a.sessionId)).toMatchObject({ state: "sleeping" });
+        expect(await replies.accept(addresses[0], "reply")).toBe("saved");
+        hooks.pressure = false;
+        await expect.poll(() => mail.status(a, first.id)).toMatchObject({ submissionStatus: "done" });
+        expect(errors).toEqual([]);
+    });
 
     it("does not reclaim a running model, even under memory pressure", async () => {
         const { addWorker, hooks, errors } = await lab();

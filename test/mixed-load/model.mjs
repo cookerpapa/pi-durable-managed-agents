@@ -7,6 +7,7 @@ import { generation, plan } from "./workload.mjs";
 
 const { dir, seed, roots, pace, model, lateReplies } = config();
 const owners = new Map(roots.map((row) => [row.id, row]));
+let burstAt;
 let draining = false,
     inFlight = 0,
     next = 0;
@@ -90,13 +91,14 @@ async function respond(req, res) {
     };
     const start = now();
     const rush = draining;
-    const scheduled = start + (rush ? 20 : compact ? 300 : first * pace);
+    const burst = !!burstAt && !compact && !rush && start < burstAt;
+    const scheduled = burst ? burstAt : start + (rush ? 20 : compact ? 300 : first * pace);
     inFlight++;
     try {
         await wait(scheduled);
         firstAt = now();
         const output = [];
-        const count = rush ? 8 : compact ? 120 : tokens;
+        const count = rush || burst ? 8 : compact ? 120 : tokens;
         if (count) {
             const message = {
                 type: "message",
@@ -115,7 +117,7 @@ async function respond(req, res) {
                 emit("response.output_text.delta", { output_index: 0, item_id: message.id, content_index: 0, delta });
                 part.text += delta;
                 produced += n;
-                if (produced < count && !draining) await wait(firstAt + (produced * 1000 * pace) / rate);
+                if (produced < count && !draining && !burst) await wait(firstAt + (produced * 1000 * pace) / rate);
             }
             emit("response.output_text.done", {
                 output_index: 0,
@@ -166,6 +168,7 @@ async function respond(req, res) {
             start,
             firstAt,
             done,
+            burst,
             late: firstAt - scheduled,
             step,
             size,
@@ -192,6 +195,7 @@ server.listen(0, "127.0.0.1");
 await once(server, "listening");
 process.send({ port: server.address().port });
 process.on("message", async (cmd) => {
+    if (cmd.burstAt) burstAt = cmd.burstAt;
     if (cmd === "drain") draining = true;
     if (cmd === "stop") {
         server.close();
