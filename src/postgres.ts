@@ -80,7 +80,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; claim_turns: boolean; dispatch: boolean; legacy_dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; commandState: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            task_index: boolean; session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.schedules') IS NOT NULL AS schedules,
                 to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
@@ -107,6 +107,12 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                        AND attname='model_snapshot' AND NOT attisdropped) AS turn_model,
                 to_regclass('pma_platform.platform_turns_queued') IS NOT NULL
                     AND to_regclass('pma_platform.platform_turns_claimable') IS NULL AS queue_index,
+                to_regclass('pi_durable.tasks_active') IS NOT NULL
+                    AND to_regclass('pi_durable.tasks_by_status') IS NULL
+                    AND to_regclass('pi_durable.tasks_by_conversation') IS NULL
+                    AND to_regclass('pi_durable.tasks_by_kind') IS NULL
+                    AND to_regclass('pi_durable.tasks_by_abort_requested') IS NULL
+                    AND to_regclass('pi_durable.tasks_by_background') IS NULL AS task_index,
                 to_regclass('pma_platform.platform_messages_one_sending') IS NOT NULL AS single_reservation,
                 to_regclass('pi_durable.projection_offsets') IS NOT NULL AS projection,
                 to_regprocedure('pma_platform.settle_session_turn(uuid,boolean)') IS NOT NULL AS session_turns,
@@ -143,6 +149,12 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (schema.base && !schema.sleeping) await client.query(`
             ALTER TABLE pi_durable.tasks DROP CONSTRAINT tasks_status_check,
             ADD CONSTRAINT tasks_status_check CHECK (status IN ('pending','running','waiting','sleeping','completing','terminal'));
+        `);
+        if (schema.base && !schema.task_index) await client.query(`
+            CREATE INDEX IF NOT EXISTS tasks_active
+                ON pi_durable.tasks (session_id, status, id) WHERE status <> 'terminal';
+            DROP INDEX IF EXISTS pi_durable.tasks_by_status, pi_durable.tasks_by_conversation,
+                pi_durable.tasks_by_kind, pi_durable.tasks_by_abort_requested, pi_durable.tasks_by_background;
         `);
         if (schema.legacy_input) await client.query(`
             ALTER TABLE pma_platform.user_or_agent_messages DROP CONSTRAINT user_or_agent_messages_mode_check;

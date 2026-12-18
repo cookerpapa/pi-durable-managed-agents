@@ -1,10 +1,10 @@
 # Task index audit for managed Sessions
 
-Read-path audit on 2026-12-18 against [65fe914](https://github.com/cookerpapa/pi-durable-managed-agents/tree/65fe914b2027f1002d9a1c67c1f3a204eea43549). All schema trials used disposable PG 17.12 clusters. The installed schema is unchanged.
+Read-path audit on 2026-12-18 against [65fe914](https://github.com/cookerpapa/pi-durable-managed-agents/tree/65fe914b2027f1002d9a1c67c1f3a204eea43549). The audit used an isolated PG 17.12 cluster. The [matched upgrade](../../README.md#matched-upgrade) now installs the primary-key-plus-live-index layout.
 
-**Recommended hosted baseline** — retain the primary key on `(session_id,id)` and a live Task index on `(session_id,status,id)` restricted to `status <> 'terminal'`. Keep the stored columns and all query filters. Treat each additional historical index as a separate decision about scan latency.
+**Implemented hosted baseline** — retain the primary key on `(session_id,id)` and a live Task index on `(session_id,status,id)` restricted to `status <> 'terminal'`. Keep the stored columns and all query filters. Treat each additional historical index as a separate decision about scan latency.
 
-| Secondary index in the current schema | Consumer | Proposed treatment |
+| Previous secondary index | Consumer | Treatment |
 |---|---|---|
 | `tasks_by_status` | Kafka bootstrap, direct PG scans of unfinished Tasks, Turn admission, settlement, Stop and sleep | Restrict to nonterminal rows. Keep the key order. |
 | `tasks_by_conversation` | Historical per-Conversation scans and a root filter during history collection | Remove full coverage. Hosted subagents have their own Sessions. Embedded Pi can still have multiple Conversations. |
@@ -12,7 +12,7 @@ Read-path audit on 2026-12-18 against [65fe914](https://github.com/cookerpapa/pi
 | `tasks_by_abort_requested` | Explicit storage scans by flag | Retire full coverage. Stopping a Session uses the Turn, live tasks and native abort processing. |
 | `tasks_by_background` | Explicit storage scans by flag | Retire full coverage. Waiting for background work to finish checks live status across the Session. |
 
-The five secondary indexes mirror Pi Durable 1.10.0 SQLite's storage indexes, scoped by physical Session in [the PG schema](../../src/schema.sql). None of the five enforces identity or uniqueness. The four proposed removals together accounted for 1,048 MiB of relation-attributed WAL in the [earlier 4 MiB replay](wal-sources.md). That is historical attribution. The precise savings of the proposed baseline under sustained load remain unverified.
+The five original secondary indexes mirrored Pi Durable 1.10.0 SQLite's storage indexes, scoped by physical Session. None of the five enforced identity or uniqueness. The four removed non-status indexes together accounted for 1,048 MiB of relation-attributed WAL in the [earlier 4 MiB replay](wal-sources.md). That is historical attribution. The precise savings of the proposed baseline under sustained load remain unverified.
 
 ## Where reads go
 
@@ -26,7 +26,7 @@ In a traced run of 341 tests outside the dedicated storage suite, 1,045 Kafka-ba
 
 The fixture had 320,000 Tasks across 10,004 Sessions. Four had 50,000 Tasks each. One had two unfinished rows, one had none, one had rare historical matches near the beginning, and one had 2,500 waiting rows. The other 10,000 Sessions had 12 Tasks each. The synthetic rows included padding. There were 7,502 live Tasks in total.
 
-All six layouts returned the same results for 26 query shapes. Historical SQL was captured from `PostgresWork.scan` with its actual bounds. Times are warm server execution medians in ms from nine EXPLAIN ANALYZE runs after three warmups, with JIT and parallel gathering disabled. The cold-load row measures the SQL used when opening a Session on warm database pages. It excludes network, decoding and Pi initialization.
+In the audit tables, “current” refers to the six-index layout at the audited commit. All six layouts returned the same results for 26 query shapes. Historical SQL was captured from `PostgresWork.scan` with its actual bounds. Times are warm server execution medians in ms from nine EXPLAIN ANALYZE runs after three warmups, with JIT and parallel gathering disabled. The cold-load row measures the SQL used when opening a Session on warm database pages. It excludes network, decoding and Pi initialization.
 
 | Query | Current | Primary key only | Primary key + live index | Live + selective historical indexes |
 |---|---:|---:|---:|---:|
@@ -57,4 +57,8 @@ For a service that promises fast historical filters, the selective alternative a
 
 [PostgreSQL must recognize an index predicate](https://www.postgresql.org/docs/17/indexes-partial.html) at planning time. Forced generic plans for parameterized direct status and historical filters sometimes missed the partial indexes. The fixed live-set query remained fast. The current [SessionQueries](../../src/postgres.ts) uses unnamed parameterized queries. Recheck plans before adopting named prepared statements, especially for direct PG mode.
 
-The primary-key-plus-live-index fixture passed all 448 tests, the browser acceptance including a real Guest, and six Kafka recovery tests with two immediate restarts of the isolated PG instance. Index-only experiments do not establish stable latency for 10,000 simultaneous loops. No runtime, public protocol or database migration changed.
+The primary-key-plus-live-index fixture passed all 448 tests, the browser acceptance including a real Guest, and six Kafka recovery tests with two immediate restarts of the isolated PG instance. Index-only experiments do not establish stable latency for 10,000 simultaneous loops. The migration changes only the Task indexes and preserves the public Storage contract.
+
+## Upgrade check
+
+Both [fresh install](../../src/schema.sql) and [upgrade](../../src/postgres.ts) install `tasks_active`. On an isolated copy of the previous schema with 320,000 synthetic Tasks including 7,502 unfinished rows, an injected failure after dropping the old indexes rolled back the entire change. Four concurrent migration calls followed by a repeat left the original primary key and one valid partial index. The ordered digest of every column and the table file identity matched the pre-upgrade values. The [regression test](../../test/session-scheduler.test.ts) also checks historical filters after reopening the store.

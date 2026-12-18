@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, defineExtension, defineTool, Harness, LiveDoc, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { type ConversationId, type TaskId, createRegistry, defineExtension, defineTool, Harness, LiveDoc, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { Client, Pool } from "pg";
 import { Type } from "typebox";
 import { WebSocket } from "ws";
@@ -398,6 +398,64 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         } finally {
             connects.mockRestore();
             await harness.close(context);
+        }
+    });
+
+    it("keeps only the active Task index on fresh and upgraded databases without losing history", async () => {
+        const indexes = async () => (await pool.query(`
+            SELECT c.relname, c.oid, i.indisprimary, i.indisvalid, pg_get_indexdef(c.oid) AS definition
+            FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+            WHERE i.indrelid='pi_durable.tasks'::regclass ORDER BY c.relname
+        `)).rows;
+        const fresh = await indexes();
+        expect(fresh).toMatchObject([
+            { relname: "tasks_active", indisprimary: false, indisvalid: true },
+            { relname: "tasks_pkey", indisprimary: true, indisvalid: true },
+        ]);
+        expect(fresh[0].definition).toContain("(session_id, status, id) WHERE (status <> 'terminal'");
+        expect(fresh[1].definition).toContain("(session_id, id)");
+
+        await pool.query(`
+            DROP INDEX pi_durable.tasks_active;
+            CREATE INDEX tasks_by_status ON pi_durable.tasks(session_id, status, id);
+            CREATE INDEX tasks_by_conversation ON pi_durable.tasks(session_id, conversation_id, id);
+            CREATE INDEX tasks_by_kind ON pi_durable.tasks(session_id, kind, id);
+            CREATE INDEX tasks_by_abort_requested ON pi_durable.tasks(session_id, abort_requested, id);
+            CREATE INDEX tasks_by_background ON pi_durable.tasks(session_id, background, id);
+        `);
+        const session = randomUUID();
+        const other = 2 as ConversationId;
+        const storage = await PostgresStorage.open(pool, session);
+        const job = { kind: "test.job", version: 1, input: {}, background: false, abortRequested: false };
+        const live = { ...job, id: 3 as TaskId<null>, conversationId: ROOT_CONVERSATION_ID };
+        const done = { ...job, id: 4 as TaskId<null>, conversationId: other, background: true, abortRequested: true };
+        await commitWrites(storage, [
+            { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+            { type: "conversation", value: { id: other } },
+            { type: "task", value: { ...live, state: { status: "pending", checkpoint: {} } } },
+            { type: "task", value: { ...done, state: { status: "terminal", outcome: { status: "completed", result: null } } } },
+        ], context);
+        await storage.close(context);
+        const tasks = async () => (await pool.query("SELECT * FROM pi_durable.tasks ORDER BY id")).rows;
+        const before = await tasks();
+        expect(before).toHaveLength(2);
+        await migratePostgres(pool);
+        const upgraded = await indexes();
+        expect(upgraded.map(i => i.definition)).toEqual(fresh.map(i => i.definition));
+        expect(upgraded[1].oid).toBe(fresh[1].oid);
+
+        await pool.query("CREATE INDEX tasks_by_kind ON pi_durable.tasks(session_id, kind, id)");
+        await Promise.all([migratePostgres(pool), migratePostgres(pool)]);
+        expect(await indexes()).toEqual(upgraded);
+        expect(await tasks()).toEqual(before);
+        const reopened = await PostgresStorage.open(pool, session);
+        try {
+            expect((await reopened.scanTasks({ status: "pending" }, 10, undefined, context)).items).toMatchObject([live]);
+            expect((await reopened.scanTasks({
+                status: "terminal", conversationId: other, kind: "test.job", abortRequested: true, background: true,
+            }, 10, undefined, context)).items).toMatchObject([done]);
+        } finally {
+            await reopened.close(context);
         }
     });
 

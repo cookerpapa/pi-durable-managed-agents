@@ -476,6 +476,8 @@ For each projected partition the first retained offset is the lesser of its PG n
 
 ### Matched upgrade
 
+The [Task index migration](docs/performance/task-index-audit.md) keeps the primary key on `(session_id, id)` and builds `tasks_active` on `(session_id, status, id)` for rows where `status <> 'terminal'`. It drops the five former full secondary indexes in the same transaction. Drain writers and allow a maintenance window for the index build and table locks on large installations. Run `migratePostgres(pool)` before reopening traffic. No Task records, fields, lease state or partition offsets need conversion. All Storage filters remain available. Scanning a long history for a rare kind, non-root Conversation or true flag can take longer.
+
 For the agent tree cutover, drain the same work described below. Migration replaces the family name key with sibling uniqueness and keeps a root index. No paths are stored in the membership table. Existing names containing slash, control characters or dot segments require resolution before upgrading. A rollback to family-wide uniqueness requires reconciling duplicate names across branches first.
 
 For the [platform command upgrade](docs/adr/0010-platform-commands.md), suspend ingress and drain all queued, running and sleeping Turns, outstanding operations, history edits and fences. Check each projection cursor against the old writers’ final offsets. Stop the old roles and migrate before restarting them together. The migration replaces the empty operation table. With separate database roles, grant the scheduler command execution and result access, and allow the Projector to stage commands. Remove the previous direct Worker mutation grant.

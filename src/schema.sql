@@ -51,16 +51,8 @@ CREATE TABLE IF NOT EXISTS pi_durable.tasks (
     record text NOT NULL,
     PRIMARY KEY (session_id, id)
 );
-CREATE INDEX IF NOT EXISTS tasks_by_status
-    ON pi_durable.tasks (session_id, status, id);
-CREATE INDEX IF NOT EXISTS tasks_by_conversation
-    ON pi_durable.tasks (session_id, conversation_id, id);
-CREATE INDEX IF NOT EXISTS tasks_by_kind
-    ON pi_durable.tasks (session_id, kind, id);
-CREATE INDEX IF NOT EXISTS tasks_by_abort_requested
-    ON pi_durable.tasks (session_id, abort_requested, id);
-CREATE INDEX IF NOT EXISTS tasks_by_background
-    ON pi_durable.tasks (session_id, background, id);
+CREATE INDEX IF NOT EXISTS tasks_active
+    ON pi_durable.tasks (session_id, status, id) WHERE status <> 'terminal';
 
 CREATE TABLE IF NOT EXISTS pi_durable.submissions (
     session_id uuid NOT NULL,
