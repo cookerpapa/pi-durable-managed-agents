@@ -46,6 +46,10 @@ export class PartitionProjection {
         this.next = next;
     }
 
+    get nextOffset() {
+        return this.next;
+    }
+
     async apply(batch: readonly ProjectionRecord[]): Promise<void> {
         if (!batch.length) return;
         const expected = this.next;

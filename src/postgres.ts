@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import type { Pool, PoolClient } from "pg";
+import { DatabaseError, type Pool, type PoolClient } from "pg";
 
 export type SqlValue = string | number | boolean | null | readonly number[];
 
@@ -24,6 +24,12 @@ export class SessionQueries {
     async run(sql: string, ...values: SqlValue[]): Promise<void> {
         await this.all(sql, ...values);
     }
+}
+
+export class ProjectionLockTimeout extends Error {}
+
+function projectionTimeout(error: unknown): boolean {
+    return error instanceof DatabaseError && error.severity === "ERROR" && error.code === "55P03";
 }
 
 export async function inTransaction<T>(
@@ -59,6 +65,9 @@ export async function inTransaction<T>(
                 discard = true;
                 throw new AggregateError([error, rollbackError], "PostgreSQL rollback failed");
             }
+            if (mode === "projection" && !disconnected && projectionTimeout(error)) {
+                throw new ProjectionLockTimeout("Projection rolled back on lock timeout", { cause: error });
+            }
             throw error;
         }
         if (disconnected) throw disconnected;
@@ -66,6 +75,11 @@ export async function inTransaction<T>(
             await client.query("COMMIT");
         } catch (error) {
             discard = true;
+            // Deferred triggers and NOTIFY acquire locks during COMMIT. A server ERROR
+            // here aborts the transaction. A missing reply gives no such guarantee.
+            if (mode === "projection" && !disconnected && projectionTimeout(error)) {
+                throw new ProjectionLockTimeout("Projection commit rejected on lock timeout", { cause: error });
+            }
             throw new Error("PostgreSQL commit outcome is uncertain", { cause: error });
         }
         return result;
@@ -281,9 +295,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             );
         `);
         await client.query(await readFile(new URL("./turn-lease-expiry.sql", import.meta.url), "utf8"));
-        if (!schema.tenants || !schema.parking || !schema.routes || !schema.session_turns || !schema.turn_leases || !schema.initial_epoch) {
-            await client.query(await readFile(new URL("./mail-admission.sql", import.meta.url), "utf8"));
-        }
+        await install("mail-admission");
         if (schema.single_reservation) {
             await client.query(`
                 DROP INDEX pma_platform.platform_messages_one_sending;

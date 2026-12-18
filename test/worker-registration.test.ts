@@ -115,6 +115,19 @@ it("separates the 10 ms web hint from 25 ms owner hints on one connection", asyn
     }
 });
 
+it("coalesces member hints and keeps the family payload when ordinary mail overlaps", async () => {
+    const query = vi.spyOn(Pool.prototype, "query").mockResolvedValue(undefined as never);
+    const wake = new SessionWakeNotifier({});
+    const a = randomUUID(), b = randomUUID();
+    wake.markMembers([a, b, a]);
+    wake.markUserMail(a);
+    expect(query).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("notify_member"), [[a,b]]);
+    await wake.close();
+});
+
 it("preserves web destinations on Worker overflow and drains new mail behind a failed publish", async () => {
     const query = vi.spyOn(Pool.prototype, "query").mockResolvedValue(undefined as never);
     const errors: unknown[] = [];

@@ -134,7 +134,86 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         };
     }
 
-    it("sends web hints only for new mail on an existing Turn and survives a missing hint on another API", async () => {
+    it("repairs missing admission, claim and lease changes on open streams without leaking the lease", async () => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        const marks = vi.spyOn(SessionWakeNotifier.prototype, "markMembers").mockImplementation(() => {});
+        const wake = new SessionWakeNotifier(pool.options);
+        try {
+            await listen();
+            const a = await account("missed_open");
+            const root = "tenants/" + a.tenant + "/sessions";
+            const { sessionId } = await (await call(root, a.cookie, letter("first"))).json();
+            const turns = new PlatformTurns(pool);
+            await turns.requestStop(sessionId, (await turns.active(sessionId))!.id);
+            const path = root + "/" + sessionId;
+            const viewer = await stream(path + "/events?live=1", a.cookie);
+            const status = await stream(path + "/events", a.cookie);
+            expect((await status.next())?.data.state).toBe("idle");
+            expect((await viewer.next())?.data.state).toBe("idle");
+            expect((await viewer.next())?.event).toBe("session.snapshot");
+            marks.mockClear();
+            const request = letter("second");
+            const sent = await (await call(path + "/messages", a.cookie, request)).json();
+            expect(await (await call(path + "/messages", a.cookie, request)).json()).toEqual(sent);
+            expect(marks).toHaveBeenCalledExactlyOnceWith([sessionId]);
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect((await status.next())?.data.state).toBe("queued");
+            expect((await viewer.next())?.data.state).toBe("queued");
+            expect((await viewer.next())?.data.pending).toMatchObject([{ messageId: sent.messageId }]);
+            const claim = await new SessionLeases(pool, 60_000, wake, randomUUID()).claimNext();
+            await wake.close();
+            expect(marks).toHaveBeenCalledTimes(2);
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect((await status.next())?.data.state).toBe("running");
+            const state = await viewer.next();
+            expect(state?.data.state).toBe("running");
+            expect(JSON.stringify(state)).not.toContain(claim!.leaseId);
+            expect((await viewer.next())?.event).toBe("session.snapshot");
+            // The public state and Turn ID can be identical across a missed takeover.
+            await pool.query("UPDATE pma_platform.turns SET lease_id=gen_random_uuid() WHERE id=$1", [claim!.turn.id]);
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect((await viewer.next())?.event).toBe("session.snapshot");
+            await Promise.all([viewer.close(), status.close()]);
+        } finally {
+            await wake.close();
+            await service.close();
+            vi.restoreAllMocks();
+            vi.useRealTimers();
+        }
+    }, 10_000);
+
+    it("repairs a missed child claim for a viewer watching only the parent", async () => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        vi.spyOn(SessionWakeNotifier.prototype, "markMembers").mockImplementation(() => {});
+        const mail = vi.spyOn(LiveSessions.prototype, "reconcileMail");
+        const wake = new SessionWakeNotifier(pool.options);
+        try {
+            await listen();
+            const a = await account("missed_child");
+            const path = "tenants/" + a.tenant + "/sessions";
+            const root = (await (await call(path, a.cookie, letter("parent"))).json()).sessionId;
+            const child = (await (await call(path, a.cookie, letter("child"))).json()).sessionId;
+            await pool.query("INSERT INTO pma_platform.agent_links VALUES ($1,$2,$2,1,'helper')", [child, root]);
+            const viewer = await stream(path + "/" + root + "/events?live=1", a.cookie);
+            expect((await viewer.next())?.event).toBe("session.state");
+            expect((await viewer.next())?.event).toBe("session.snapshot");
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect((await viewer.next())?.event).toBe("family.changed");
+            await mail.mock.results[0].value;
+            const [lease] = await new SessionLeases(pool, 60_000, wake, randomUUID()).claimBatch(1, [], child);
+            expect(lease.sessionId).toBe(child);
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(await viewer.next()).toEqual({ event: "family.changed", data: {} });
+            await viewer.close();
+        } finally {
+            await wake.close();
+            await service.close();
+            vi.restoreAllMocks();
+            vi.useRealTimers();
+        }
+    }, 10_000);
+
+    it("sends directed web hints only for new mail on an existing Turn and repairs a missed hint on another API", async () => {
         vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
         const hints = vi.spyOn(SessionWakeNotifier.prototype, "markUserMail");
         const repairs = vi.spyOn(LiveSessions.prototype, "reconcileMail");

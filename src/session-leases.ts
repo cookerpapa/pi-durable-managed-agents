@@ -1,7 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
 import type { SessionRecord } from "./session-log.ts";
-import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
+import { membersCommitted, type SessionWakeNotifier } from "./session-wake-notifier.ts";
 import { turnFromRow, type PlatformTurn, type TurnRow } from "./turn-record.ts";
 
 export type SessionLease = Readonly<{ sessionId: string; epoch: string; leaseId: string }>;
@@ -125,17 +125,20 @@ export class SessionLeases {
             tenant_id: string | null; assigned_user_id: string | null;
         }>("SELECT * FROM pma_platform.claim_turns($1,$2,$3,$4,$5)", [
             limit, excludedSessions, preferredSession ?? null, storageBinding(this.kafkaTopic), this.durationMs,
-        ]).then(({ rows }) => rows.map(row => ({
-            sessionId: row.session_id,
-            agentPath: row.agent_path,
-            ...(row.tenant_id && row.assigned_user_id ? {
-                managed: { tenant_id: row.tenant_id, assigned_user_id: row.assigned_user_id },
-            } : {}),
-            epoch: row.epoch,
-            leaseId: row.lease_id,
-            projectedNextSeq: this.kafkaTopic ? row.projected_next_seq ?? undefined : undefined,
-            turn: turnFromRow(row),
-        })));
+        ]).then(({ rows }) => {
+            membersCommitted(this.pool, this.wake, rows.map(row => row.session_id));
+            return rows.map(row => ({
+                sessionId: row.session_id,
+                agentPath: row.agent_path,
+                ...(row.tenant_id && row.assigned_user_id ? {
+                    managed: { tenant_id: row.tenant_id, assigned_user_id: row.assigned_user_id },
+                } : {}),
+                epoch: row.epoch,
+                leaseId: row.lease_id,
+                projectedNextSeq: this.kafkaTopic ? row.projected_next_seq ?? undefined : undefined,
+                turn: turnFromRow(row),
+            }));
+        });
     }
 
     renewWorker(lease: TurnClaim, refresh: boolean): Promise<Renewal | undefined> {

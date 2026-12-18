@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { afterEach, expect, it, vi } from "vitest";
 import { runKafkaProjector } from "../src/kafka-projector.ts";
+import { ProjectionLockTimeout } from "../src/postgres.ts";
 import { PartitionProjection } from "../src/postgres-projector.ts";
 import { encodeSessionRecord } from "../src/session-log.ts";
 
@@ -86,6 +87,56 @@ it.each(["drain", "partial", "elapsed", "revoke", "stop", "rollback"])("serializ
         } else expect(errors).toEqual([]);
     } finally {
         finish();
+        stop.abort();
+        reader.release();
+        await running;
+    }
+});
+
+it.each(["repeat", "revoke", "stop", "position", "lost-response"])("handles projection retry %s", async mode => {
+    const key = randomUUID();
+    const value = encodeSessionRecord({ kind: "fence", sessionId: key, epoch: "1" });
+    reader.blocked = false;
+    reader.records = Array.from({ length: 256 }, (_, offset) => ({ key, value, partition: 0, offset }));
+    const stop = new AbortController();
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+    const pool = { on: vi.fn(), off: vi.fn(), query } as unknown as Pool;
+    const seen: bigint[] = [], retries: number[] = [], errors: unknown[] = [];
+    const uncertain = new Error("commit outcome is uncertain", { cause: { code: "55P03" } });
+    const apply = vi.spyOn(PartitionProjection.prototype, "apply").mockImplementation(async batch => {
+        seen.push(batch[0].offset);
+        if (mode === "lost-response") throw uncertain;
+        if (seen.length <= 2) throw new ProjectionLockTimeout("rolled back");
+    });
+    const running = runKafkaProjector({
+        pool, topic: "test", brokers: "test", signal: stop.signal,
+        onLockRetry(_, attempt) {
+            retries.push(attempt);
+            if (mode === "position") query.mockResolvedValue({ rows: [{ next_offset: "1" }] });
+            if (mode === "revoke") reader.revoke();
+            if (mode === "stop") stop.abort();
+        },
+        onError(e) { errors.push(e); stop.abort(); },
+    });
+    try {
+        await vi.waitFor(() => expect(reader.blocked || stop.signal.aborted).toBeTruthy());
+        if (mode === "repeat") {
+            await vi.waitFor(() => expect(seen).toEqual([0n, 0n, 0n, 128n]));
+            expect(retries).toEqual([1, 2]);
+            expect(apply.mock.calls[0][0]).toBe(apply.mock.calls[2][0]);
+            expect(apply.mock.contexts[0]).not.toBe(apply.mock.contexts[2]);
+        } else {
+            if (mode !== "lost-response") await vi.waitFor(() => expect(retries).toEqual([1]));
+            if (mode === "position") await vi.waitFor(() => expect(query).toHaveBeenCalledTimes(2));
+            if (mode === "revoke") await new Promise(resolve => setTimeout(resolve, 150));
+            expect(seen).toEqual([0n]);
+        }
+        if (mode === "position" || mode === "lost-response") {
+            reader.release();
+            await running;
+            expect(errors).toEqual([mode === "position" ? new Error("Kafka projection position changed after rollback") : uncertain]);
+        } else expect(errors).toEqual([]);
+    } finally {
         stop.abort();
         reader.release();
         await running;

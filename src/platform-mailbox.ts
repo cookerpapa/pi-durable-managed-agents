@@ -3,7 +3,7 @@ import { ROOT_CONVERSATION_ID, type ConversationId, type SubmissionRecord, type 
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
 import { SessionLeaseLost, lockSessionFencing, type SessionLease } from "./session-leases.ts";
-import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
+import { membersCommitted, type SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { UserMailMode } from "./user-mailbox.ts";
 
 export type MailTarget = { sessionId: string; conversationId?: ConversationId };
@@ -95,7 +95,10 @@ export class PlatformMailbox {
             [target.sessionId, draft.source, draft.senderId, draft.requestKey,
                 draft.mode, JSON.stringify(draft.content), id],
         );
-        if (saved.id === id) this.wake?.markDirty(saved.opened ? undefined : target);
+        if (saved.id === id) {
+            this.wake?.markDirty(saved.opened ? undefined : target);
+            if (saved.opened && draft.source === "user") membersCommitted(this.pool, this.wake, [target.sessionId]);
+        }
         return message(saved);
     }
 

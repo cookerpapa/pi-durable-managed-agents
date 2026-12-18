@@ -196,6 +196,37 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
+    it("sends member hints after admission and claim on the separate notifier connection", async () => {
+        const listener = new Client({ connectionString: databaseUrl });
+        const hint = new SessionWakeNotifier({ connectionString: databaseUrl, application_name: "member-hints" });
+        const box = new PlatformMailbox(pool, hint);
+        const leases = new SessionLeases(pool, 30_000, hint, "members");
+        const root = target(), child = target();
+        const received: number[] = [];
+        try {
+            await turns.configure(root, defaultConfiguration);
+            await turns.configure(child, defaultConfiguration);
+            await pool.query("INSERT INTO pma_platform.agent_links VALUES ($1,$2,$2,1,'child')", [child.sessionId, root.sessionId]);
+            await listener.connect();
+            listener.on("notification", ({ payload, processId }) => {
+                if (payload === child.sessionId + ":" + root.sessionId) received.push(processId);
+            });
+            await listener.query("LISTEN pma_session_changed");
+            await box.accept(child, input);
+            await expect.poll(() => received.length).toBe(1);
+            const { rows: [sender] } = await pool.query(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name='member-hints'",
+            );
+            await box.accept(child, input);
+            expect((await leases.claimNext())?.sessionId).toBe(child.sessionId);
+            await hint.close();
+            await expect.poll(() => received).toEqual([sender.pid, sender.pid]);
+        } finally {
+            await hint.close();
+            await listener.end();
+        }
+    });
+
     it("coalesces 384 marks into one notice", async () => {
         const scheduler = await startWakeScheduler({ databaseUrl, secret: "test", pollMs: 60_000 });
         const listener = new Client({ connectionString: databaseUrl });

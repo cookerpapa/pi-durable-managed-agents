@@ -214,6 +214,7 @@ if (mode === "accounts" || mode === "create-user" || mode === "create-organizati
         brokers: required("PMA_KAFKA_BROKERS"),
         topic: required("PMA_KAFKA_TOPIC"),
         signal: controller.signal,
+        onLockRetry: (partition, attempt) => console.warn("Projection lock timeout, retrying partition", partition, attempt),
         onError: (error) => console.error(error instanceof Error ? error.message : "Kafka projection failed"),
     });
     onShutdown(async () => {

@@ -56,3 +56,38 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+
+-- All three writers hold the same Session lock. Only mail an idle Conversation can adopt counts.
+CREATE OR REPLACE FUNCTION pma_platform.check_parked_turn() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    s uuid := NEW.session_id;
+BEGIN
+    IF TG_TABLE_NAME='turns' THEN
+        IF TG_OP='INSERT' AND NEW.id::text=current_setting('pma.user_mail_turn',true) THEN RETURN NULL; END IF;
+        IF TG_OP='UPDATE' AND OLD.state='queued' AND NEW.state='running' THEN RETURN NULL; END IF;
+        PERFORM pma_platform.notify_member(s);
+        IF NEW.state <> 'sleeping' THEN RETURN NULL; END IF;
+    END IF;
+    IF NOT EXISTS (SELECT FROM pma_platform.turns WHERE session_id=s AND state='sleeping') THEN RETURN NULL; END IF;
+    UPDATE pma_platform.turns SET state='queued',wake_at=NULL
+    WHERE session_id=s AND state='sleeping' AND (
+        stop_requested OR wake_at<=clock_timestamp()
+        OR EXISTS (
+            SELECT FROM pma_platform.tool_operations p
+            JOIN pi_durable.tasks t ON t.session_id=p.session_id AND t.id=p.task_id
+            WHERE p.session_id=s AND p.state='completed' AND t.status='sleeping' AND t.kind='"pi.tool"'
+              AND t.record::json #>> '{memos,pma.operation,id}'=p.operation_id::text
+        )
+        OR EXISTS (
+            SELECT FROM pma_platform.user_or_agent_messages m
+            WHERE m.session_id=s AND m.state IN ('pending','sending')
+              AND NOT EXISTS (
+                SELECT FROM pi_durable.tasks t WHERE t.session_id=s AND t.conversation_id=1
+                    AND t.kind='"pi.generation"' AND t.status<>'terminal'
+              )
+        )
+    );
+    IF FOUND AND TG_TABLE_NAME='turns' THEN PERFORM pg_notify('pma_turn_ready',''); END IF;
+    RETURN NULL;
+END
+$$;

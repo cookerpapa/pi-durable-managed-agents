@@ -412,6 +412,7 @@ const summary = {
         results: publish.flatMap((e) => e.entries).filter((k) => k === "pi.tool-result").length,
         publish: publish.length,
         project: total(project.map((r) => r.n)),
+        projectionLockRetries: (events.lockRetry ?? []).length,
         runtimeErrors: (events.error ?? []).length,
     },
 };

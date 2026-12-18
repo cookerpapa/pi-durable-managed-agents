@@ -6,7 +6,7 @@ import { editInTransaction } from "./history-edits.ts";
 import { PlatformMailbox } from "./platform-mailbox.ts";
 import type { Pool, PoolClient } from "pg";
 import { inTransaction } from "./postgres.ts";
-import type { SessionWakeNotifier } from "./session-wake-notifier.ts";
+import { membersCommitted, type SessionWakeNotifier } from "./session-wake-notifier.ts";
 import type { AgentSettings } from "./turn-record.ts";
 import { manageSchedule } from "./schedules.ts";
 import { changeSettings, type SessionDefaults } from "./agent-settings.ts";
@@ -467,8 +467,10 @@ export class TenantControl {
             this.wake?.markDirty({ sessionId: parts[1] });
         if (response.notify !== undefined) {
             if (response.notify) {
-                if (response.opened) this.wake?.markDirty();
-                else this.wake?.markUserMail(response.sessionId);
+                if (response.opened) {
+                    this.wake?.markDirty();
+                    membersCommitted(this.pool, this.wake, [response.sessionId]);
+                } else this.wake?.markUserMail(response.sessionId);
             }
             return { sessionId: response.sessionId, messageId: response.messageId };
         }

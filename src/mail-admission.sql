@@ -7,6 +7,7 @@ LANGUAGE plpgsql VOLATILE
 AS $$
 DECLARE
     accepted pma_platform.user_or_agent_messages%ROWTYPE;
+    new_turn uuid;
 BEGIN
     PERFORM set_config('synchronous_commit', 'on', true);
     IF mail_source NOT IN ('user','schedule') THEN
@@ -53,7 +54,12 @@ BEGIN
     VALUES (proposed_id, target_session, mail_source, sender, client_key, mail_mode, mail_content)
     RETURNING * INTO accepted;
     IF NOT EXISTS (SELECT 1 FROM pma_platform.turns WHERE session_id=target_session AND state IN ('queued','running','sleeping')) THEN
-        RETURN QUERY SELECT accepted, pma_platform.open_next_turn(target_session) IS NOT NULL;
+        new_turn := pma_platform.open_next_turn(target_session);
+        IF mail_source='user' AND new_turn IS NOT NULL THEN
+            -- Only this insertion has a caller that will publish the member hint after commit.
+            PERFORM set_config('pma.user_mail_turn', new_turn::text, true);
+        END IF;
+        RETURN QUERY SELECT accepted, new_turn IS NOT NULL;
     ELSE
         RETURN QUERY SELECT accepted, false;
     END IF;

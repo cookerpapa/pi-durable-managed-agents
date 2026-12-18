@@ -5,6 +5,7 @@ export const SESSION_WAKE_CHANNEL = "pma_turn_ready";
 export const MAIL_REFRESH_FRAME = "mail-refresh";
 const notificationWindowMs = 25;
 const webWindowMs = 10;
+const notifyMembers = "SELECT pma_platform.notify_member(id) FROM unnest($1::uuid[]) AS batch(id)";
 // UUID and safe-integer pairs stay well below the PostgreSQL payload limit.
 const maxMailTargets = 96;
 
@@ -52,6 +53,7 @@ export class SessionWakeNotifier {
     private readonly onError?: (error: unknown) => void;
     private readonly targets = new Map<string, [string, number | "reply"]>();
     private readonly webSessions = new Set<string>();
+    private readonly members = new Set<string>();
     private readonly wakes: HintBatch;
     private readonly web: HintBatch;
     private mailOverflow = false;
@@ -71,11 +73,20 @@ export class SessionWakeNotifier {
             this.mailOverflow = false;
             return this.publish("SELECT pg_notify($1, $2)", [SESSION_WAKE_CHANNEL, payload]);
         });
-        this.web = new HintBatch(webWindowMs, () => {
-            const ids = [...this.webSessions];
+        this.web = new HintBatch(webWindowMs, async () => {
+            const members = [...this.members];
+            const ids = [...this.webSessions].filter(id => !this.members.has(id));
+            this.members.clear();
             this.webSessions.clear();
-            return this.publish("SELECT pg_notify('pma_session_changed', id) FROM unnest($1::text[]) AS batch(id)", [ids]);
+            if (members.length) await this.publish(notifyMembers, [members]);
+            if (ids.length) await this.publish("SELECT pg_notify('pma_session_changed', id) FROM unnest($1::text[]) AS batch(id)", [ids]);
         });
+    }
+
+    markMembers(ids: readonly string[]): void {
+        if (this.closing || !ids.length) return;
+        for (const id of ids) this.members.add(id);
+        this.web.mark();
     }
 
     markUserMail(sessionId: string): void {
@@ -118,4 +129,11 @@ export class SessionWakeNotifier {
         this.closing ??= Promise.all([this.wakes.close(), this.web.close()]).then(() => this.pool.end());
         return this.closing;
     }
+}
+
+/** Standalone storage clients can publish a committed batch without owning a long-lived notifier. */
+export function membersCommitted(pool: Pool, wake: SessionWakeNotifier | undefined, ids: string[]) {
+    if (!ids.length) return;
+    if (wake) wake.markMembers(ids);
+    else void pool.query(notifyMembers, [ids]).catch(() => { /* The viewer reconciles on heartbeat. */ });
 }

@@ -101,7 +101,10 @@ if (role === "control") {
         });
     };
     const stop = new AbortController();
-    const running = runKafkaProjector({ pool, topic, brokers, signal: stop.signal, onError });
+    const running = runKafkaProjector({
+        pool, topic, brokers, signal: stop.signal, onError,
+        onLockRetry: (partition, attempt) => write("lockRetry", { role, partition, attempt }),
+    });
     done.push(async () => {
         stop.abort();
         await running;

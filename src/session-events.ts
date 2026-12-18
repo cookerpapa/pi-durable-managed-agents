@@ -22,6 +22,7 @@ type Viewer = {
     replayed?: Set<string>;
     dirty: boolean;
     previous?: string;
+    lease?: string | null;
     transcript: boolean;
     watchMail?: boolean;
 };
@@ -52,7 +53,9 @@ function write(viewer: Viewer, frame: string) {
     res.write(frame);
 }
 
-function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent, workspace, control }: State) {
+function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent, workspace, control, leaseId }: State) {
+    const rebind = viewer.lease !== leaseId;
+    viewer.lease = leaseId;
     viewer.watchMail = viewer.transcript && state !== "idle";
     const data = JSON.stringify({
         sessionId,
@@ -63,9 +66,10 @@ function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent,
         agent: viewer.transcript ? agent : undefined,
         workspace: viewer.transcript ? workspace : undefined,
     });
-    if (viewer.previous === data) return;
+    if (viewer.previous === data) return rebind;
     viewer.previous = data;
     write(viewer, `event: session.state\ndata: ${data}\n\n`);
+    return true;
 }
 
 function read(viewer: Viewer, value: Read) {
@@ -83,8 +87,9 @@ export class SessionEvents {
     private readonly live: LiveSessions;
     private readonly viewers = new Map<string, Set<Viewer>>();
     private readonly families = new Map<string, Set<Viewer>>();
+    private readonly activeFamily = new Map<string, string>();
     private readonly pendingFamilies = new Set<string>();
-    private readonly dirty = new Set<string>();
+    private readonly dirty = new Map<string, boolean>();
     private listener?: { client: Client; ready: Promise<unknown> };
     private refreshing = false;
     private closed = false;
@@ -92,6 +97,7 @@ export class SessionEvents {
     private readonly heartbeat = setInterval(() => {
         const viewed: [string, string][] = [];
         for (const [id, group] of this.viewers) {
+            this.queueState(id, false);
             let sender: string | undefined;
             for (const viewer of group) {
                 if (viewer.initial) continue;
@@ -101,10 +107,10 @@ export class SessionEvents {
             }
             if (sender) viewed.push([id, sender]);
         }
-        if (viewed.length && !this.repairing) {
-            this.repairing = this.live.reconcileMail(viewed)
-                .catch(() => { /* Retry on the next heartbeat without disrupting streaming. */ })
-                .finally(() => { this.repairing = undefined; });
+        if (this.families.size && !this.repairing) {
+            const repairs = [this.reconcileFamilies()];
+            if (viewed.length) repairs.push(this.live.reconcileMail(viewed));
+            this.repairing = Promise.allSettled(repairs).then(() => { this.repairing = undefined; });
         }
     }, 15_000).unref();
 
@@ -195,7 +201,10 @@ export class SessionEvents {
             if (family) {
                 const subscribers = this.families.get(family);
                 subscribers?.delete(viewer);
-                if (!subscribers?.size) this.families.delete(family);
+                if (!subscribers?.size) {
+                    this.families.delete(family);
+                    this.activeFamily.delete(family);
+                }
             }
             group.delete(viewer);
             if (!group.size && this.viewers.get(sessionId) === group) this.viewers.delete(sessionId);
@@ -272,10 +281,38 @@ export class SessionEvents {
         this.pendingFamilies.add(root);
     }
 
+    private async reconcileFamilies() {
+        const roots = [...this.families.keys()];
+        for (let i = 0; i < roots.length; i += 256) {
+            const batch = roots.slice(i, i + 256);
+            const { rows } = await this.pool.query<{ root: string; active: string }>(`
+                WITH children AS (
+                    SELECT root_session_id root, child_session_id member
+                    FROM pma_platform.agent_links WHERE root_session_id=ANY($1::uuid[])
+                ), members AS (
+                    SELECT root, member FROM children UNION ALL SELECT DISTINCT root, root FROM children
+                )
+                SELECT root, string_agg(t.id::text || t.state, ',' ORDER BY t.id) active
+                FROM members m JOIN pma_platform.turns t ON t.session_id=m.member
+                WHERE t.state IN ('queued','running','sleeping') GROUP BY root
+            `, [batch]);
+            const latest = new Map(rows.map(r => [r.root, r.active]));
+            for (const id of batch) {
+                if (!this.families.has(id)) continue;
+                const active = latest.get(id) ?? "";
+                if ((this.activeFamily.get(id) ?? "") !== active) this.familyChanged(id);
+                this.activeFamily.set(id, active);
+            }
+        }
+    }
+
     private changed(sessionId: string) {
         if (!this.viewers.has(sessionId)) return;
-        this.live.changed(sessionId);
-        this.dirty.add(sessionId);
+        this.queueState(sessionId, true);
+    }
+
+    private queueState(sessionId: string, notified: boolean) {
+        if (notified || !this.dirty.has(sessionId)) this.dirty.set(sessionId, notified);
         if (this.refreshing) return;
         this.refreshing = true;
         setImmediate(() => void this.refresh());
@@ -284,8 +321,8 @@ export class SessionEvents {
     private async refresh() {
         try {
             while (this.dirty.size) {
-                const groups = new Map<string, Viewer[]>();
-                for (const id of this.dirty) {
+                const groups = new Map<string, { viewers: Viewer[]; notified: boolean }>();
+                for (const [id, notified] of this.dirty) {
                     this.dirty.delete(id);
                     const viewers = this.viewers.get(id);
                     if (!viewers) continue;
@@ -294,18 +331,20 @@ export class SessionEvents {
                         if (viewer.initial) viewer.dirty = true;
                         else ready.push(viewer);
                     }
-                    if (ready.length) groups.set(id, ready);
+                    if (ready.length) groups.set(id, { viewers: ready, notified });
                     if (groups.size === 256) break;
                 }
                 if (!groups.size) continue;
                 const { rows } = await this.pool.query<State>(stateQuery, [[...groups.keys()]]);
                 const latest = new Map(rows.map((s) => [s.sessionId, s]));
-                for (const [id, viewers] of groups) {
+                for (const [id, { viewers, notified }] of groups) {
                     const current = latest.get(id);
+                    let repair = false;
                     for (const viewer of viewers) {
-                        if (current) state(viewer, current);
-                        else viewer.res.end();
+                        if (!current) viewer.res.end();
+                        else if (state(viewer, current) && viewer.transcript) repair = true;
                     }
+                    if (current && (notified || repair)) this.live.changed(id);
                 }
             }
         } catch {

@@ -18,9 +18,13 @@ it.skipIf(!databaseUrl || !brokers)("flushes partial batches independently and r
     const producer = client.producer({ kafkaJS: { acks: -1, allowAutoTopicCreation: false } });
     const ids = [randomUUID(), randomUUID()];
     const errors: unknown[] = [];
+    const retries: [number, number][] = [];
     const launch = () => {
         const stop = new AbortController();
-        const running = runKafkaProjector({ pool, topic, brokers: brokers!, signal: stop.signal, onError: e => errors.push(e) });
+        const running = runKafkaProjector({
+            pool, topic, brokers: brokers!, signal: stop.signal, onError: e => errors.push(e),
+            onLockRetry: (partition, attempt) => retries.push([partition, attempt]),
+        });
         return async () => { stop.abort(); await running; };
     };
     const send = (partition: number, count: number) => {
@@ -58,6 +62,12 @@ it.skipIf(!databaseUrl || !brokers)("flushes partial batches independently and r
             await send(1, 1);
             await expect.poll(() => position(1), { timeout: 4000 }).toBe(1n);
             expect(await position(0)).toBe(1n);
+            await expect.poll(() => retries.length, { timeout: 5_000 }).toBeGreaterThan(0);
+            await send(1, 1);
+            await expect.poll(() => position(1), { timeout: 4000 }).toBe(2n);
+            expect(retries[0]).toEqual([0, 1]);
+            expect(assign).toHaveBeenCalledTimes(1);
+            expect(await position(0)).toBe(1n);
         } finally {
             await lock.query("ROLLBACK");
             lock.release();
@@ -67,13 +77,13 @@ it.skipIf(!databaseUrl || !brokers)("flushes partial batches independently and r
         close.push(second);
         await expect.poll(() => assign.mock.calls.filter(([a]) => a.length === 1).length, { timeout: 16000 }).toBeGreaterThanOrEqual(2);
         await send(1, 259);
-        await expect.poll(() => position(1), { timeout: 5000 }).toBe(260n);
+        await expect.poll(() => position(1), { timeout: 5000 }).toBe(261n);
         await second();
         close.pop();
         await expect.poll(() => assign.mock.calls.at(-1)?.[0].length, { timeout: 16000 }).toBe(2);
         await send(0, 1);
         await send(1, 1);
-        await expect.poll(() => Promise.all([position(0), position(1)]), { timeout: 5000 }).toEqual([514n, 261n]);
+        await expect.poll(() => Promise.all([position(0), position(1)]), { timeout: 5000 }).toEqual([514n, 262n]);
         expect(errors).toEqual([]);
         const sizes = reads.mock.calls as unknown as [number][];
         expect(sizes.some(([count]) => count > 1)).toBe(true);

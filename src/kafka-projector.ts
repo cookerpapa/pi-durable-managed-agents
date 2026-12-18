@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import kafka, { type Assignment, type Message, type WatermarkOffsets } from "@confluentinc/kafka-javascript";
 import type { Pool } from "pg";
 import { PartitionProjection, projectionOffset } from "./postgres-projector.ts";
+import { ProjectionLockTimeout } from "./postgres.ts";
 import { decodeSessionRecord } from "./session-log.ts";
 
 const { CODES, KafkaConsumer } = kafka;
@@ -35,10 +36,12 @@ export type ProjectorOptions = Readonly<{
     brokers: string;
     topic: string;
     signal: AbortSignal;
+    onLockRetry?: (partition: number, attempt: number) => void;
     onError?: (error: unknown) => void;
 }>;
 
 type Partition = {
+    id: number;
     projection: PartitionProjection;
     queue: Message[];
     bytes: number;
@@ -112,7 +115,7 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
         if (assignment !== current || options.signal.aborted || failure) return;
         consumer.assign(loaded.map(({ topic, partition, offset }) => ({ topic, partition, offset })));
         for (const { partition, projection } of loaded) {
-            partitions.set(partition, { projection, queue: [], bytes: 0, readyAt: 0 });
+            partitions.set(partition, { id: partition, projection, queue: [], bytes: 0, readyAt: 0 });
         }
     }
     function ready(partition: Partition, now: number) {
@@ -121,11 +124,30 @@ async function consumeAssignment(options: ProjectorOptions): Promise<void> {
     }
 
     async function drain(partition: Partition, generation: number) {
+        const current = () => generation === assignment && !failure && !options.signal.aborted;
         do {
             const { batch, bytes } = takeProjectionBatch(partition.queue);
-            await partition.projection.apply(batch);
+            let attempt = 0;
+            for (;;) {
+                try {
+                    await partition.projection.apply(batch);
+                    break;
+                } catch (error) {
+                    if (!(error instanceof ProjectionLockTimeout)) throw error;
+                    if (!current()) return;
+                    attempt++;
+                    options.onLockRetry?.(partition.id, attempt);
+                    await delay(Math.min(1000, 100 * 2 ** (attempt - 1)), undefined,
+                        { signal: options.signal }).catch(() => {});
+                    if (!current()) return;
+                    const next = await projectionOffset(options.pool, options.topic, partition.id);
+                    if (!current()) return;
+                    if (next !== partition.projection.nextOffset) throw new Error("Kafka projection position changed after rollback");
+                    partition.projection = new PartitionProjection(options.pool, options.topic, partition.id, next);
+                }
+            }
             partition.bytes -= bytes;
-        } while (generation === assignment && !failure && !options.signal.aborted && ready(partition, performance.now()));
+        } while (current() && ready(partition, performance.now()));
     }
 
     function schedule(partition: Partition, now: number): void {
