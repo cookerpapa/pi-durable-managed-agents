@@ -123,3 +123,5 @@ Relation-filtered WAL confirms where most savings came from. Task heap records f
 The index-only follow-up preserved almost all the reduction at lower space cost. Task WAL fell 45.7% and total WAL position advance fell 18.1% from the current layout. Task heap WAL was 127.8 MiB and index WAL was 42.1 MiB. That result favors testing the selective indexes at default fill first. Workloads with many uncommon types, aborts or background tasks can have different costs. The index-only follow-up used a fresh broker cluster, so its small latency difference cannot be attributed solely to indexes.
 
 Keep the 16-lease cap and measure WAL waits under sustained I/O independently. Do not interpret a zero buffer-full count as evidence that a writer never waited for a WAL flush.
+
+The [Task index audit](task-index-audit.md) traces managed and embedded reads, compares actual admission and settlement plans and measures the impact of removing secondary indexes.
