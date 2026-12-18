@@ -147,7 +147,7 @@ async function respond(req, res) {
                 arguments: item.arguments,
             });
             emit("response.output_item.done", { output_index, item });
-            calls.push({ key, name: spec.name, ms: spec.ms, bytes: spec.bytes });
+            calls.push({ key, callId: item.call_id + "|" + item.id, name: spec.name, ms: spec.ms, bytes: spec.bytes });
             output.push(item);
         }
         const input = Math.ceil(size / 4);

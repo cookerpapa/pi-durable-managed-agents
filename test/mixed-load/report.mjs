@@ -2,11 +2,13 @@ import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import assert from "node:assert/strict";
+import { auditTools } from "./tool-trace.mjs";
 
 const dir = process.argv[2];
 const json = (name) => JSON.parse(readFileSync(join(dir, name + ".json"), "utf8"));
 const {
     roots,
+    toolTrace,
     rate = 0,
     lateReplies,
     order,
@@ -420,12 +422,22 @@ try {
     for (const stats of Object.values(roles)) {
         if (stats.maxOccupied !== undefined) assert(stats.maxOccupied <= slots, "Worker exceeded its hard limit");
     }
-    assert.equal(summary.totals.assignments, summary.totals.results, "Tool result count differs from model calls");
-    assert.equal(
-        summary.totals.guest,
-        summary.totals.assignments - (summary.totals.tools.subagent ?? 0) - (summary.totals.tools.send_message ?? 0),
-        "Expected one Guest start per workspace call",
-    );
+    if (toolTrace === 1) {
+        const audit = auditTools({ model, guest, publish, post, claim, dispatchStopped: events.dispatchStopped });
+        summary.toolAudit = audit;
+        assert.equal(audit.proposed, audit.accepted + audit.beforeTask);
+        assert.equal(audit.accepted, audit.platform + audit.guest + audit.beforeGuest);
+        assert.equal(audit.results, summary.totals.results);
+    } else {
+        // Archived traces have no identities. Keep their original count checks strict.
+        assert.equal(toolTrace, undefined, "Unsupported tool trace version");
+        assert.equal(summary.totals.assignments, summary.totals.results, "Tool result count differs from model calls");
+        assert.equal(
+            summary.totals.guest,
+            summary.totals.assignments - (summary.totals.tools.subagent ?? 0) - (summary.totals.tools.send_message ?? 0),
+            "Expected one Guest start per workspace call",
+        );
+    }
     assert.equal(summary.totals.unsent, 0);
     assert.equal(summary.totals.refused, 0);
     assert.equal(summary.totals.publish, summary.totals.project);
@@ -454,6 +466,7 @@ console.log(
             toolP95: summary.all.toolStart.p95,
             visibleP95: summary.all.visibleMs.p95,
             totals: summary.totals,
+            toolAudit: summary.toolAudit,
         },
         null,
         2,

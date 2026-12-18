@@ -259,6 +259,7 @@ try {
     const burstAt = v.burst ? start + 1000 : undefined;
     if (burstAt) children.get("model").send({ burstAt });
     save("run", {
+        toolTrace: 1,
         ...admission,
         burstAt,
         node: process.version,

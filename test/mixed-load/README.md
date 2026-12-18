@@ -59,3 +59,17 @@ At the end the simulator finishes pending operations early and answers new reque
 Use the [measured baselines](../../docs/performance/mixed-load.md) for the parameters behind the examples.
 
 The [capacity study](../../docs/performance/worker-capacity.md) includes commands for the adaptive and burst cases. The per-Worker report includes the target and the maximum sampled total of active plus reserved slots. `fastReclaims` counts confirmed parks in the measurement followed within 500 ms by another claim of the same Turn, also inside the window. The burst report measures Guest starts for calls in the held responses, commits started during the first two seconds and commits after five seconds.
+
+## Tool acceptance
+
+See the [controlled Stop results and sustained retest](../../docs/performance/tool-trace-and-soak.md).
+
+Runs with `toolTrace: 1` in `run.json` collect an identity trace in the benchmark processes. No application table or Kafka value changes. Model proposals carry the simulator key and the Responses call ID as represented by the pinned Pi adapter. The Worker extracts references from the original acknowledged Storage writes. It records no tool arguments or result bodies.
+
+- Match proposals to Assistant Entries by Session and call ID. Match pending and terminal Task updates by Session, call ID, Task ID and Assistant Entry ID. Require the terminal outcome to reference the actual result Entry in the same Kafka record. A parallel batch may finish in any order.
+- Match workspace executions to the proposal by its unique simulator key and tool name. Platform commands use the same Task and result checks and never enter the simulated Guest.
+- An accepted Stop must target the Turn that owned the model request. Confirm the interruption in the native history for that Turn. Only an unadopted final response with no Guest or Task evidence can count as `beforeTask`. For `beforeGuest`, require a matching error result, no Guest execution and either an aborted Task or a completed Task with separate evidence of local send prevention or stopped admission. The benchmark observes the workspace channel directly and stores only the decision, Session, Task and call IDs. The `refused` count is a subset of `beforeGuest`. A Stop next to an unrelated discrepancy cannot make it pass.
+- The report retains the raw proposal, result, error and Guest counts. In `toolAudit`, `proposed = beforeTask + accepted`, `accepted = platform + beforeGuest + guest` and `accepted = results`. These totals accompany per-call validation. A Guest key proves entry into the simulated provider and cannot prove an external side effect.
+- Earlier archives lack these identities. Their original count checks remain strict. Recreate a trace with the new driver to validate individual calls.
+
+Run `npm test -- test/mixed-load` for the positive, interrupted, cross-Session, duplicate, missing and crossed-result cases.

@@ -16,6 +16,7 @@ import { startFencePublisher } from "../../src/fence-publisher.ts";
 import { createAccountServer } from "../../src/account-api.ts";
 import { openaiDefaults } from "../../src/agent-settings.ts";
 import { config, meter, now } from "./meter.mjs";
+import { observeWorkspace, toolTrace } from "./tool-trace.mjs";
 
 const role = process.argv[2];
 const {
@@ -147,6 +148,7 @@ if (role === "control") {
                 (w) => w.type === "document.change" && w.content.kind === "delta" && w.content.ops.some(isDraftOp),
             ),
             entries: entries.map((e) => e.kind),
+            tools: toolTrace(changes),
             failed: entries.filter((e) => e.model?.some((m) => m.isError)).length,
         });
         return pos;
@@ -189,7 +191,7 @@ if (role === "control") {
         memoryBudgetBytes: memoryMiB * 1024 * 1024,
         onError,
         live: { secret, host: "127.0.0.1", port: 0 },
-        sessionExtensions: (jobs) => [sandboxTools(jobs, sandbox)],
+        sessionExtensions: (jobs) => [sandboxTools(observeWorkspace(jobs, write), sandbox)],
     });
     done.push(
         () => worker.stop(10000),

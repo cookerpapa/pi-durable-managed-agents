@@ -97,7 +97,7 @@ export function traffic(cfg, owners, write, fail) {
                       ...(kind === "start" ? { sessionId: sid, workspaceId: r.workspaceId } : {}),
                   };
         const { data } = await request(origin, url, body, r.cookie);
-        write("post", { sid, kind, due, from, status: data.status });
+        write("post", { sid, kind, due, from, status: data.status, turn: turnId });
         if (kind === "start") {
             r.started = true;
             r.sentAt = now();
