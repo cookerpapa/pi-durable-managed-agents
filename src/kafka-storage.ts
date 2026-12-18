@@ -48,7 +48,7 @@ export class KafkaSessionStorage implements Storage {
     }
 
     static async open(pool: Pool, writer: KafkaWriter, lease: SessionLease, signal: AbortSignal): Promise<KafkaSessionStorage> {
-        const initial = await KafkaStorageView.load(pool, writer, lease, signal);
+        const initial = await KafkaStorageView.load(pool, writer.topic, lease, signal);
         if (!initial) throw new Error("No initial Kafka storage snapshot");
         return new KafkaSessionStorage(pool, writer, { lease, signal }, initial.nextId, initial.nextSeq, initial.view);
     }
@@ -197,8 +197,8 @@ export class KafkaSessionStorage implements Storage {
         const attempt = this.refreshing = new AbortController();
         const signal = AbortSignal.any([attempt.signal, owner.signal]);
         try {
-            const candidate = await KafkaStorageView.load(this.pool, this.writer, owner.lease, signal, {
-                nextId: this.nextObjectId, nextSeq: this.nextSequence,
+            const candidate = await KafkaStorageView.load(this.pool, this.writer.topic, owner.lease, signal, {
+                nextId: this.nextObjectId, nextSeq: this.nextSequence, previous: original.memory,
             });
             if (!candidate) return false;
             if (signal.aborted || !eligible() || candidate.nextId !== this.nextObjectId || candidate.nextSeq !== this.nextSequence) {

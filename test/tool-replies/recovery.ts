@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { KafkaJS } from "@confluentinc/kafka-javascript";
+import kafka, { KafkaJS, type Message } from "@confluentinc/kafka-javascript";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage as msg, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -14,13 +14,14 @@ import { PlatformMailbox, PlatformTurns, platformMailRequestId, SessionLeases, t
 import { KafkaSessionStorage } from "../../src/kafka-storage.ts";
 import { connectKafkaWriter, type KafkaWriter } from "../../src/kafka-writer.ts";
 import { PartitionProjection, projectionOffset, type ProjectionRecord } from "../../src/postgres-projector.ts";
+import { decodeSessionRecord } from "../../src/session-log.ts";
 import { trial } from "./database.ts";
 
 const Ready = defineSignal({ name: "trial.ready", version: 1, schema: Type.Boolean() });
 const restart = process.env.PMA_TEST_RESTART_POSTGRES;
 const cases = ["early", "offline", "beforeFence", "afterFence", "lateWake", "lateReply", "noReply", "nativeDeadline", "pgCrash"] as const;
 
-async function scenario(pool: Pool, out: KafkaWriter, mode: typeof cases[number]) {
+async function scenario(pool: Pool, brokers: string, out: KafkaWriter, mode: typeof cases[number]) {
     const sessionId = randomUUID();
     const target = { sessionId, conversationId: ROOT_CONVERSATION_ID };
     const agent = { model: { provider: "faux", modelId: "faux-1" } };
@@ -38,7 +39,25 @@ async function scenario(pool: Pool, out: KafkaWriter, mode: typeof cases[number]
         const from = await projectionOffset(pool, out.topic, 0);
         if (from === end) return;
         const batch: ProjectionRecord[] = [];
-        for await (const record of out.readSession(sessionId, from, { partition: 0, offset: end }, timeout)) batch.push(record);
+        const reader = new kafka.KafkaConsumer({
+            "metadata.broker.list": brokers, "group.id": out.topic, "enable.auto.commit": false, "auto.offset.reset": "error",
+        });
+        reader.setDefaultConsumeTimeout(100);
+        try {
+            await new Promise<void>((resolve, reject) => reader.connect(undefined, e => e ? reject(e) : resolve()));
+            reader.assign([{ topic: out.topic, partition: 0, offset: Number(from) }]);
+            while (from + BigInt(batch.length) < end) {
+                timeout.throwIfAborted();
+                const messages = await new Promise<Message[]>((resolve, reject) =>
+                    reader.consume(Number(end - from) - batch.length, (e, items) => e ? reject(e) : resolve(items)));
+                for (const m of messages) {
+                    assert.equal(m.key?.toString(), sessionId);
+                    batch.push({ offset: BigInt(m.offset), record: decodeSessionRecord(m.key, m.value) });
+                }
+            }
+        } finally {
+            if (reader.isConnected()) await new Promise<void>(resolve => reader.disconnect(() => resolve()));
+        }
         assert.equal(BigInt(batch.length), end - from);
         await new PartitionProjection(pool, out.topic, 0, from).apply(batch);
     }
@@ -191,7 +210,7 @@ await trial(async pool => {
         try {
             const writer = await connectKafkaWriter(brokers, topic);
             try {
-                for (const name of cases) if (name !== "pgCrash" || restart) await scenario(pool, writer, name);
+                for (const name of cases) if (name !== "pgCrash" || restart) await scenario(pool, brokers, writer, name);
             } finally {
                 await writer.disconnect();
             }

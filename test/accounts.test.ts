@@ -416,9 +416,6 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
         const writer = {
             topic,
             async disconnect() {},
-            async *readSession(): AsyncGenerator<ProjectionRecord> {
-                throw Error("Unexpected replay");
-            },
             async publish(record: ProjectionRecord["record"]) {
                 const offset = BigInt(log.length);
                 log.push({ record, offset });
@@ -1028,7 +1025,7 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
                 async execute() { return { output: [{ type: "text", text: "ok" }] }; },
             })] })],
             kafka: {
-                topic, async disconnect() {}, async *readSession() { throw new Error("unexpected draft"); },
+                topic, async disconnect() {},
                 async publish(record) {
                     const i = offset++;
                     await projection.apply([{ offset: i, record }]);

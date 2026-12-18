@@ -295,12 +295,10 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
     const docId = await first.mintId<DocumentId>();
     const textPath = ["generation", "message", "content", 0, "text"] as const;
     const base = { kind: "base", version: 1, value: {} } as const;
-    const readDraft = async () => (await pool.query<{ start: { seq: number; offset: string } | null; count: number }>(
-        `SELECT d.kafka_draft_start AS start,
-                (SELECT count(*)::int FROM pi_durable.document_revisions r
-                 WHERE (r.session_id,r.document_id)=(d.session_id,d.id)) AS count
-         FROM pi_durable.documents d WHERE d.session_id=$1 AND d.id=$2`, [sessionId, docId],
-    )).rows[0];
+    const projectedLive = async () => (await pool.query<{ kind: string; content: string }>(
+        "SELECT kind,content FROM pi_durable.document_revisions WHERE session_id=$1 AND document_id=$2 ORDER BY seq",
+        [sessionId, docId],
+    )).rows.map(row => ({ kind: row.kind, content: JSON.parse(row.content) }));
     const readPostmaster = async () => (await pool.query<{ started: string }>(
         "SELECT pg_postmaster_start_time()::text AS started",
     )).rows[0].started;
@@ -322,16 +320,20 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
         const draftSeq = await commitWrites(first, [{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
             ops: [["s", ["generation", "message"], { content: [{ type: "text", text: "first" }] }]] } }], context);
         await first.waitUntilProjected(signal);
-        const anchor = await readDraft();
-        expect(anchor).toMatchObject({ start: { seq: draftSeq }, count: 1 });
+        const durable = { generation: { attempt: 1 } };
+        const anchor = [{ kind: "base", content: durable }];
+        expect(await projectedLive()).toEqual(anchor);
+        const { rows: [owner] } = await pool.query(
+            "SELECT kafka_partition FROM pma_platform.session_fencing WHERE session_id=$1", [sessionId],
+        );
         const preview = await retainSessionLog(pool, admin, writer.topic);
-        const boundary = preview.find(r => r.keepFrom < r.next)!;
-        expect(boundary.keepFrom).toBe(Number(anchor.start!.offset));
-        expect(boundary.earliest).toBe(0);
+        const boundary = preview.find(r => r.partition === owner.kafka_partition)!;
+        expect(boundary.keepFrom).toBe(boundary.next);
+        expect(boundary.next).toBeGreaterThan(boundary.earliest);
         expect(await retainSessionLog(pool, admin, writer.topic, true)).toEqual(preview);
         if (crashPostgres) {
             await promisify(execFile)(crashPostgres, []);
-            expect(await readDraft()).toEqual(anchor);
+            expect(await projectedLive()).toEqual(anchor);
             expect(await projectionOffset(pool, writer.topic, boundary.partition)).toBe(BigInt(boundary.next));
             await expect.poll(async () => (await pool.query(
                 "SELECT FROM pg_stat_activity WHERE application_name=$1 AND datname=current_database()", [applicationName],
@@ -348,7 +350,7 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
         expect((await first.document(docId, "current", context))?.value).toMatchObject({
             generation: { message: { content: [{ text: "first" }] } },
         });
-        expect(await readDraft()).toEqual(anchor);
+        expect(await projectedLive()).toEqual(anchor);
 
         const started = await readPostmaster();
         const { rows: disconnected } = await pool.query<{ closed: boolean }>(
@@ -360,42 +362,39 @@ async function runDraftHandoff(pool: Pool, writer: Awaited<ReturnType<typeof con
             ops: [["a", textPath, " second"]] } }], context);
         await first.waitUntilProjected(signal);
         expect(await readPostmaster()).toBe(started);
-        expect(await readDraft()).toEqual(anchor);
+        expect(await projectedLive()).toEqual(anchor);
 
+        expect((await first.document(docId, "current", context))?.value).toMatchObject({
+            generation: { message: { content: [{ text: "first second" }] } },
+        });
         expect(await first.park(firstLease)).toBe(true);
         await expect(commitWrites(first, [], context)).rejects.toThrow("no active Turn lease");
         await first.close(context);
         const reopened = await KafkaSessionStorage.open(pool, writer, firstLease, signal);
         try {
-            expect((await reopened.document(docId, "current", context))?.value).toMatchObject({
-                generation: { message: { content: [{ text: "first second" }] } },
-            });
+            expect((await reopened.document(docId, "current", context))?.value).toEqual(durable);
         } finally {
             await reopened.close(context);
         }
 
         const second = await open("2");
         try {
-            expect((await second.document(docId, "current", context))?.value).toMatchObject({
-                generation: { message: { content: [{ text: "first second" }] } },
-            });
-            const thirdDraft: StorageWrite = { type: "document.change", id: docId, content: { kind: "delta", version: 1,
-                ops: [["a", textPath, " third"]] } };
-            const stale = { ...thirdDraft, content: { kind: "delta", version: 1, ops: [["a", textPath, " stale"]] } } as const;
+            expect((await second.document(docId, "current", context))?.value).toEqual(durable);
+            const stale: StorageWrite = { type: "document.change", id: docId, content: { kind: "base", version: 1,
+                value: { generation: { attempt: 99 } } } };
             await writer.publish({ kind: "commit", sessionId, epoch: "1", nextId: docId+1,
                 seq: (draftSeq+2) as Seq, writes: [stale] });
-            await commitWrites(second, [thirdDraft], context);
+            await commitWrites(second, [{ type: "document.change", id: docId, content: { kind: "delta", version: 1,
+                ops: [["s", ["generation","message"], {content: [{type:"text", text:"replacement"}]}]] } }], context);
             await second.waitUntilProjected(signal);
-            expect(await readDraft()).toEqual(anchor);
+            expect(await projectedLive()).toEqual(anchor);
 
             const third = await open("3");
             try {
-                expect((await third.document(docId, "current", context))?.value).toMatchObject({
-                    generation: { message: { content: [{ text: "first second third" }] } },
-                });
+                expect((await third.document(docId, "current", context))?.value).toEqual(durable);
                 await commitWrites(third, [{ type: "document.change", id: docId, content: base }], context);
                 await third.waitUntilProjected(signal);
-                expect(await readDraft()).toEqual({ start: null, count: 1 });
+                expect(await projectedLive()).toEqual([{ kind: "base", content: {} }]);
                 const final = await retainSessionLog(pool, admin, writer.topic, true);
                 expect(final.every(row => row.keepFrom === row.next)).toBe(true);
                 expect((await retainSessionLog(pool, admin, writer.topic)).every(row => row.earliest === row.next)).toBe(true);
@@ -669,6 +668,60 @@ it.skipIf(!databaseUrl)("recovers the committed position after losing the COMMIT
              WHERE session_id=$1`, [sessionId],
         );
         expect(rows).toEqual([{ epoch: "2", epoch_reserved: false, next_seq: "2" }]);
+    } finally {
+        await pool.end();
+    }
+});
+
+it.skipIf(!databaseUrl)("keeps execution state and tool results when a deferred draft shares a commit", async () => {
+    const pool = new Pool({ connectionString: databaseUrl });
+    const topic = randomUUID(), sessionId = randomUUID();
+    const live = 2 as DocumentId, other = 3 as DocumentId;
+    const scope = { kind: "conversation", conversationId: ROOT_CONVERSATION_ID } as const;
+    const base = { kind: "base", version: 1, value: { generation: { attempt: 1 } } } as const;
+    const commit = (seq: number, ...writes: StorageWrite[]) => ({
+        offset: BigInt(seq - 1),
+        record: { sessionId, epoch: "1", kind: "commit" as const, seq: seq as Seq, nextId: 7, writes },
+    });
+    try {
+        await migratePostgres(pool);
+        const lease = await grantTestLease(pool, sessionId, topic);
+        const projector = new PartitionProjection(pool, topic, 0, 0n);
+        const head = commit(2, { type: "document.change", id: live, content: { kind: "delta", version: 1,
+            ops: [["s", ["generation", "message"], { content: [{ text: "transient" }] }]] } });
+        await projector.apply([commit(1,
+            { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+            { type: "document.create", record: { id: live, kind: "pi.live", history: "latest", fork: "initial", scope }, content: base },
+            { type: "document.create", record: { id: other, kind: "pi.live", key: "other", history: "rewindable", fork: "asOf", scope }, content: base },
+        ), head]);
+        const batch = commit(3,
+            { type: "document.change", id: live, content: { kind: "delta", version: 1, ops: [
+                ["a", ["generation","message","content",0,"text"], " suffix"],
+                ["s", ["generation","attempt"], 2],
+            ] } },
+            { type: "entry", value: { id: 4 as EntryId, kind: "pi.tool-result", conversationId: ROOT_CONVERSATION_ID, data: "kept" } },
+            { type: "task", value: { id: 5 as TaskId<null>, kind: "pi.generation", version: 1, conversationId: ROOT_CONVERSATION_ID,
+                input: {}, abortRequested: false, background: false, state: { status: "running", checkpoint: { phase: "request" } } } },
+            { type: "submission", value: { id: 6 as SubmissionId, type: "input", conversationId: ROOT_CONVERSATION_ID,
+                requestId: "input", status: "placed", entry: 4 as EntryId } },
+        );
+        const original = structuredClone(batch);
+        const replacement = new PartitionProjection(pool, topic, 0, 2n);
+        await replacement.apply([batch, commit(4, { type: "document.change", id: other, content: { kind: "delta", version: 1,
+            ops: [["s", ["generation", "message"], "durable"]] } })]);
+        expect(batch).toEqual(original);
+        expect(await projectionOffset(pool, topic, 0)).toBe(4n);
+        const writer = { topic, async disconnect() {}, async publish(): Promise<never> { throw Error("unexpected write"); } };
+        const restored = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
+        try {
+            expect((await restored.document(live, "current", context))?.value).toEqual({ generation: { attempt: 2 } });
+            expect((await restored.document(other, "current", context))?.value).toMatchObject({ generation: { message: "durable" } });
+            expect((await restored.entry(4 as EntryId, context))?.entry.data).toBe("kept");
+            expect((await restored.task(5 as TaskId<null>, context))?.state.status).toBe("running");
+            expect((await restored.submission(6 as SubmissionId, context))?.status).toBe("placed");
+        } finally {
+            await restored.close(context);
+        }
     } finally {
         await pool.end();
     }

@@ -383,7 +383,6 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
         const kafka: KafkaWriter = {
             topic,
             async disconnect() {},
-            async *readSession() { throw Error("Unexpected draft"); },
             async publish(record) {
                 const entry = { record, offset: offset++ };
                 if (hold) queue.push(entry);
@@ -438,7 +437,6 @@ describe.skipIf(!connectionString)("scheduling progress", () => {
                 return { partition: 0, offset: position };
             },
             async disconnect() {},
-            async *readSession() { throw new Error("Unexpected draft"); },
         };
         let releaseTool!: () => void, answer!: () => void;
         const tool = new Promise<void>((resolve) => { releaseTool = resolve; });

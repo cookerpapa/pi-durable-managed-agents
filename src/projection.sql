@@ -1,5 +1,3 @@
-ALTER TABLE pi_durable.documents ADD COLUMN kafka_draft_start jsonb;
-
 CREATE TABLE pi_durable.projection_offsets (
     topic text NOT NULL,
     partition integer NOT NULL CHECK (partition >= 0),

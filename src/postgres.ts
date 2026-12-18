@@ -80,7 +80,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; claim_turns: boolean; dispatch: boolean; legacy_dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; commandState: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            history_indexes: boolean; task_index: boolean; session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            history_indexes: boolean; task_index: boolean; session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; legacy_draft_start: boolean;
         }>(`
             SELECT to_regclass('pma_platform.schedules') IS NOT NULL AS schedules,
                 to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
@@ -132,7 +132,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 to_regprocedure('pi_durable.apply_native_projection(jsonb)') IS NOT NULL AS native_projection,
                 EXISTS(SELECT 1 FROM pg_attribute
                     WHERE attrelid=to_regclass('pi_durable.documents') AND attname='kafka_draft_start'
-                      AND NOT attisdropped) AS kafka_drafts,
+                      AND NOT attisdropped) AS legacy_draft_start,
                 EXISTS(SELECT 1 FROM information_schema.columns
                     WHERE table_schema='pma_platform' AND table_name='session_fencing'
                       AND column_name='epoch' AND column_default='1') AS initial_epoch,
@@ -168,7 +168,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                 CHECK(mode IN ('steer','followUp'));
         `);
         if (!schema.projection) await client.query(await readFile(new URL("./projection.sql", import.meta.url), "utf8"));
-        else if (!schema.kafka_drafts) await client.query("ALTER TABLE pi_durable.documents ADD COLUMN kafka_draft_start jsonb");
+        if (schema.legacy_draft_start) await client.query("ALTER TABLE pi_durable.documents DROP COLUMN kafka_draft_start");
         if (!schema.sleeping || !schema.document_delta || !schema.projection || schema.legacy_projection_state) await client.query(await readFile(new URL("./document-delta.sql", import.meta.url), "utf8"));
         if (!schema.turn_recovery) await client.query(await readFile(new URL("./turn-recovery.sql", import.meta.url), "utf8"));
         if (schema.turn_model) await client.query(`

@@ -48,7 +48,6 @@ describe.skipIf(!connectionString)("mail across Kafka ACK and PG projection", ()
                 return { offset, partition: 0 };
             },
             async disconnect() {},
-            async *readSession() { throw new Error("Unexpected draft"); },
         };
         const projector = new PartitionProjection(pool, writer.topic, 0, 0n);
         let projected = 0;

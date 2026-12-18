@@ -401,6 +401,33 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
+    it("retires legacy draft pointers without changing document identity or projection progress", async () => {
+        const schema = async () => (await pool.query(`
+            SELECT to_regclass('pi_durable.documents_with_live_drafts') AS idx,
+                EXISTS (SELECT FROM pg_attribute WHERE attrelid='pi_durable.documents'::regclass
+                    AND attname='kafka_draft_start' AND NOT attisdropped) AS pointer
+        `)).rows[0];
+        expect(await schema()).toEqual({ idx: null, pointer: false });
+        const sessionId = randomUUID(), topic = randomUUID();
+        await pool.query(`
+            ALTER TABLE pi_durable.documents ADD COLUMN kafka_draft_start jsonb;
+            CREATE INDEX documents_with_live_drafts ON pi_durable.documents(session_id) WHERE kafka_draft_start IS NOT NULL;
+        `);
+        await pool.query(`
+            INSERT INTO pi_durable.documents
+              (session_id,id,kind,family,key_value,scope_kind,owner_id,created_at,record,kafka_draft_start)
+            VALUES ($1,2,'"pi.live"',false,'""','conversation',1,1,'{"id":2}','{"offset":"10","epoch":"1","seq":7}')
+        `, [sessionId]);
+        await pool.query("INSERT INTO pi_durable.projection_offsets VALUES ($1,0,20)", [topic]);
+        await migratePostgres(pool);
+        await migratePostgres(pool);
+        expect(await schema()).toEqual({ idx: null, pointer: false });
+        expect((await pool.query("SELECT record FROM pi_durable.documents WHERE session_id=$1 AND id=2", [sessionId])).rows)
+            .toEqual([{ record: '{"id":2}' }]);
+        expect((await pool.query("SELECT next_offset FROM pi_durable.projection_offsets WHERE topic=$1", [topic])).rows)
+            .toEqual([{ next_offset: "20" }]);
+    });
+
     it("installs the same partial history indexes on clean and upgraded databases only once", async () => {
         const keys = {
             conversations_by_owner_conversation: "(session_id, owner_conversation_id, id) WHERE (owner_conversation_id IS NOT NULL)",
@@ -992,7 +1019,6 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: e => errors.push(e),
             kafka: {
                 topic, async disconnect() {},
-                async *readSession(_id, start, before) { yield* records.slice(Number(start), Number(before.offset)); },
                 async publish(record) {
                     const offset = BigInt(records.length);
                     const r = {record, offset};
@@ -1062,7 +1088,7 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
             viewGrowthLimitBytes: 128 * 1024 * 1024,
             schedulerUrl: `ws://127.0.0.1:${scheduler.port}/worker`, onError: error => errors.push(error),
             kafka: {
-                topic, async disconnect() {}, async *readSession() { throw new Error("Unexpected draft"); },
+                topic, async disconnect() {},
                 async publish(record) {
                     const current = offset++;
                     await projection.apply([{ offset: current, record }]);

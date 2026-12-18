@@ -35,3 +35,9 @@ A simulated model drove a real Pi Harness through 24 echo calls. Each recording 
 | 271 commits including 25 draft updates per Session | 46.02 MiB | 44.75 MiB | 2.77% |
 
 These are isolated replay measurements. They exclude broker latency and live model requests. The draft locator remains indexed for retention and the document scope indexes still cover direct Storage pagination. All eight Turn indexes are unchanged.
+
+## Follow-up on draft writes
+
+The [provisional draft policy](../adr/0001-session-leases-and-directed-wakes.md#recovery-and-retention) removes the draft pointer and its index. A new isolated comparison used edb24b6 as the baseline with all six partial indexes already installed. One Pi 1.10.0 recording contained 271 commits, including 25 drafts and 24 echo calls. We replayed it for 128 Sessions in batches of 128, in both layout orders. The two baseline runs averaged 44.76 MiB of WAL. Omitting the pointer updates averaged 40.56 MiB, a 9.4% reduction. Updates to the documents table fell from 6,400 to zero in this workload. Final row counts and fingerprints across the nine native tables matched after excluding the retired field. All 128 Turns completed and the partition cursor reached 34,688 in each replay. The experiment measured projection write volume only.
+
+With a real three-broker Kafka cluster, a simulated model and a completed echo tool, we killed the first Worker after its second projected draft. The replacement received the original input and the tool result, retried generation and completed the same Turn. The tool ran once. Stop on the original live Worker retained an interrupted Entry. Stop after the process died prevented a retry and left no partial answer.

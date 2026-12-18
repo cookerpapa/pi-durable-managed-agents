@@ -10,30 +10,28 @@ describe.skipIf(!url)("Kafka retention", () => {
     beforeAll(() => migratePostgres(pool));
     afterAll(() => pool.end());
 
-    it("protects the earliest draft in each partition and never deletes past the projected prefix", async () => {
+    it("uses only this topic’s projected prefix and leaves partitions without a cursor alone", async () => {
         const topic = randomUUID();
         await pool.query("INSERT INTO pi_durable.projection_offsets VALUES ($1,0,90),($1,1,30)", [topic]);
         const admin = {
-            fetchTopicOffsets: async () => [0, 1].map(partition => ({ partition, low:"0", high:"120", offset:"120" })),
+            fetchTopicOffsets: async () => [0, 1, 2].map(partition => ({ partition, low:"0", high:"120", offset:"120" })),
             deleteTopicRecords: vi.fn(async () => []),
         };
-        for (const [binding, offset] of [[topic, 21], [topic, 55], [randomUUID(), 6]] as const) {
-            const id = randomUUID();
-            await pool.query("INSERT INTO pma_platform.session_fencing(session_id,storage_binding,kafka_partition) VALUES($1,$2,0)",
-                [id,"kafka:"+binding]);
-            await pool.query(`INSERT INTO pi_durable.documents
-                (session_id,id,kind,family,key_value,scope_kind,owner_id,created_at,record,kafka_draft_start)
-                VALUES ($1,2,'"pi.live"',false,'""','conversation',1,1,'{}',$2)`,
-                [id,{offset:String(offset),seq:4,epoch:"2"}]);
-        }
-        expect(await retainSessionLog(pool,admin,topic)).toMatchObject([{keepFrom:21},{keepFrom:30}]);
+        await pool.query("INSERT INTO pi_durable.projection_offsets VALUES ($1,2,60)", [randomUUID()]);
+        expect(await retainSessionLog(pool,admin,topic)).toEqual([
+            {partition: 0, earliest: 0, next: 90, keepFrom: 90},
+            {partition: 1, earliest: 0, next: 30, keepFrom: 30},
+        ]);
         expect(admin.deleteTopicRecords).not.toHaveBeenCalled();
         await retainSessionLog(pool,admin,topic,true);
         expect(admin.deleteTopicRecords).toHaveBeenCalledWith({topic, partitions:[
-            { partition:0,offset:"21" },{ partition:1,offset:"30" },
+            { partition:0,offset:"90" },{ partition:1,offset:"30" },
         ]});
         admin.deleteTopicRecords.mockClear();
-        admin.fetchTopicOffsets = async () => [{ partition:0,low:"22",high:"120",offset:"120" }];
+        admin.fetchTopicOffsets = async () => [
+            {partition: 0, low:"0", high:"120", offset:"120"},
+            {partition: 1, low:"31", high:"120", offset:"120"},
+        ];
         await expect(retainSessionLog(pool,admin,topic,true)).rejects.toThrow("unavailable");
         expect(admin.deleteTopicRecords).not.toHaveBeenCalled();
     });

@@ -420,9 +420,6 @@ describe.skipIf(!url)("pressure-driven Turn parking", () => {
         const writer: KafkaWriter = {
             topic,
             async disconnect() {},
-            async *readSession() {
-                throw Error("Unexpected draft");
-            },
             async publish(record) {
                 const offset = BigInt(records.length);
                 const r = { offset, record: decodeSessionRecord(record.sessionId, encodeSessionRecord(record)) };

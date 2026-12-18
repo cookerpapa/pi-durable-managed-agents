@@ -23,7 +23,7 @@ import { PartitionProjection, type ProjectionRecord } from "../src/postgres-proj
 import { displayEntry, type TranscriptEntry } from "../src/transcript.ts";
 import { WorkerPreviews } from "../src/worker-preview.ts";
 import type { KafkaWriter } from "../src/kafka-writer.ts";
-import { draftChange } from "../src/kafka-drafts.ts";
+import { isDraftOp } from "../src/kafka-drafts.ts";
 
 const origin = "https://chat.example",
     base = process.env.PMA_TEST_DATABASE_URL;
@@ -171,11 +171,9 @@ describe.skipIf(!base)("live transcript", () => {
         const kafka: KafkaWriter = {
             topic,
             async disconnect() {},
-            async *readSession() {
-                throw Error("no replay");
-            },
             async publish(record) {
-                const draft = record.kind === "commit" && draftChange(record.writes);
+                const draft = record.kind === "commit" && record.writes.some(w =>
+                    w.type === "document.change" && w.content.kind === "delta" && w.content.ops.some(isDraftOp));
                 if (draft && !held) {
                     held = true;
                     await gate;
@@ -261,9 +259,6 @@ describe.skipIf(!base)("live transcript", () => {
         const kafka: KafkaWriter = {
             topic,
             async disconnect() {},
-            async *readSession() {
-                throw Error("unexpected replay");
-            },
             async publish(record) {
                 const offset = BigInt(log.length);
                 log.push({ record, offset });

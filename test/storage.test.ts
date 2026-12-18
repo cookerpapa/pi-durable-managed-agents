@@ -48,7 +48,7 @@ describe.skipIf(!connectionString)("PostgreSQL", () => {
             VALUES (gen_random_uuid(),$1,'running',$2,clock_timestamp()+interval '5 minutes')
         `, [sessionId, leaseId,"kafka:"+topic]);
         const lease = { sessionId, leaseId, epoch: "1" };
-        const writer = { topic, publish, async disconnect() {}, async *readSession() {} };
+        const writer = { topic, publish, async disconnect() {} };
         const storage = await KafkaSessionStorage.open(pool, writer, lease, new AbortController().signal);
         try {
             await use(storage, lease, writer);

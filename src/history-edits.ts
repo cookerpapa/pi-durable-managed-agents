@@ -123,7 +123,6 @@ export async function editInTransaction(
                 AND (state IN ('queued','running','sleeping') OR lease_id IS NOT NULL))
             OR EXISTS(SELECT FROM pi_durable.tasks WHERE session_id=f.session_id AND status<>'terminal')
             OR EXISTS(SELECT FROM pi_durable.submissions WHERE session_id=f.session_id AND status IN ('queued','placed'))
-            OR EXISTS(SELECT FROM pi_durable.documents WHERE session_id=f.session_id AND kafka_draft_start IS NOT NULL)
             OR EXISTS(SELECT FROM pma_platform.tool_operations WHERE session_id=f.session_id)
             OR EXISTS(SELECT FROM pma_platform.user_or_agent_messages WHERE session_id=f.session_id
                 AND (state='sending' OR (state='pending' AND source='user')))

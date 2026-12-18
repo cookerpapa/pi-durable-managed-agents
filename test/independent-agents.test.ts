@@ -103,9 +103,6 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
         const writer: KafkaWriter = {
             topic,
             async disconnect() {},
-            async *readSession() {
-                throw new Error("Unexpected draft");
-            },
             async publish(record) {
                 const offset = BigInt(log.length);
                 log.push({ record, offset });

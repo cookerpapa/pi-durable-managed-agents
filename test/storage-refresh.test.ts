@@ -35,9 +35,6 @@ describe.skipIf(!connectionString)("Kafka storage refresh", () => {
                 // Cross the growth threshold without sending a multi-megabyte fixture on every test.
                 return { offset, partition: 0, bytes: 3 * 1024 * 1024 };
             },
-            async *readSession(_sessionId, from, before) {
-                yield* records.slice(Number(from), Number(before.offset));
-            },
             async disconnect() {},
         };
         const leases = new SessionLeases(pool, 60_000, undefined, topic);

@@ -76,9 +76,6 @@ END $$;
 CREATE TRIGGER retain_branch_history BEFORE UPDATE OR DELETE ON pi_durable.entries
     FOR EACH ROW EXECUTE FUNCTION pma_platform.retain_branch_history();
 
-CREATE INDEX documents_with_live_drafts ON pi_durable.documents (session_id)
-    WHERE kafka_draft_start IS NOT NULL;
-
 CREATE FUNCTION pma_platform.guard_history_link() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP='UPDATE' OR EXISTS (SELECT FROM pma_platform.session_settings WHERE session_id=OLD.session_id)

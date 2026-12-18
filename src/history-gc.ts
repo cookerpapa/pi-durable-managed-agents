@@ -105,7 +105,6 @@ export async function collectHistory(pool: Pool, limit = 512) {
                 WHERE session_id=f.session_id AND state IN ('queued','running','sleeping'))
               AND NOT EXISTS (SELECT FROM pma_platform.turns
                 WHERE session_id=f.session_id AND lease_id IS NOT NULL)
-              AND NOT EXISTS (SELECT FROM pi_durable.documents WHERE session_id=f.session_id AND kafka_draft_start IS NOT NULL)
             ORDER BY f.session_id FOR UPDATE OF f SKIP LOCKED LIMIT 1
         `);
         let removed = 0;
