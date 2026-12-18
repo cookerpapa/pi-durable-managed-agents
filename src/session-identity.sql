@@ -83,7 +83,7 @@ CREATE FUNCTION pma_platform.guard_history_link() RETURNS trigger LANGUAGE plpgs
 BEGIN
     IF TG_OP='UPDATE' OR EXISTS (SELECT FROM pma_platform.session_settings WHERE session_id=OLD.session_id)
        OR EXISTS (SELECT FROM pma_platform.history_links WHERE source_session_id=OLD.session_id)
-       OR EXISTS (SELECT FROM pma_platform.turns WHERE session_id=OLD.session_id AND state<>'completed') THEN
+       OR EXISTS (SELECT FROM pma_platform.turns WHERE session_id=OLD.session_id AND state IN ('queued','running','sleeping')) THEN
         RAISE EXCEPTION 'Existing Session or descendant still uses this history' USING ERRCODE='23503';
     END IF;
     RETURN OLD;

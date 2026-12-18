@@ -21,10 +21,6 @@ CREATE TABLE IF NOT EXISTS pi_durable.conversations (
     record text NOT NULL,
     PRIMARY KEY (session_id, id)
 );
-CREATE INDEX IF NOT EXISTS conversations_by_owner_conversation
-    ON pi_durable.conversations (session_id, owner_conversation_id, id);
-CREATE INDEX IF NOT EXISTS conversations_by_owner_task
-    ON pi_durable.conversations (session_id, owner_task_id, id);
 
 CREATE TABLE IF NOT EXISTS pi_durable.entries (
     session_id uuid NOT NULL,
@@ -35,8 +31,6 @@ CREATE TABLE IF NOT EXISTS pi_durable.entries (
     record text NOT NULL,
     PRIMARY KEY (session_id, id)
 );
-CREATE INDEX IF NOT EXISTS entries_by_conversation
-    ON pi_durable.entries (session_id, conversation_id, id DESC);
 CREATE INDEX IF NOT EXISTS entry_heads_by_conversation
     ON pi_durable.entries (session_id, conversation_id, id DESC) WHERE head IS NOT NULL;
 
@@ -65,10 +59,6 @@ CREATE TABLE IF NOT EXISTS pi_durable.submissions (
 );
 CREATE INDEX IF NOT EXISTS submissions_by_request
     ON pi_durable.submissions (session_id, conversation_id, request_id);
-CREATE INDEX IF NOT EXISTS submissions_by_conversation
-    ON pi_durable.submissions (session_id, conversation_id, id);
-CREATE INDEX IF NOT EXISTS submissions_by_status
-    ON pi_durable.submissions (session_id, status, id);
 
 CREATE TABLE IF NOT EXISTS pi_durable.documents (
     session_id uuid NOT NULL,
@@ -99,8 +89,6 @@ CREATE TABLE IF NOT EXISTS pi_durable.document_revisions (
     content text NOT NULL,
     PRIMARY KEY (session_id, document_id, seq)
 );
-CREATE INDEX IF NOT EXISTS document_revisions_by_kind
-    ON pi_durable.document_revisions (session_id, document_id, kind, seq DESC);
 
 CREATE SCHEMA IF NOT EXISTS pma_platform;
 

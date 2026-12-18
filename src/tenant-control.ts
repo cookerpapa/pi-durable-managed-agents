@@ -377,7 +377,7 @@ export class TenantControl {
                     `SELECT pma_platform.request_turn_stop(s.session_id,t.id)
                      FROM pma_platform.sessions s JOIN pma_platform.turns t USING (session_id)
                      WHERE s.tenant_id=$1 AND s.assigned_user_id=$2 AND s.workspace_id=$3
-                       AND t.state<>'completed' AND t.workspace_snapshot->>'workspaceId'=$3
+                       AND t.state IN ('queued','running','sleeping') AND t.workspace_snapshot->>'workspaceId'=$3
                      ORDER BY s.session_id`,
                     [tenantId, userId, uuid(target)],
                 );

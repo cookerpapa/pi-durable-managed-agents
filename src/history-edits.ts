@@ -119,7 +119,8 @@ export async function editInTransaction(
         `
         SELECT session_id FROM pma_platform.session_fencing f WHERE session_id=ANY($1) AND (
             epoch_reserved OR retired_at IS NOT NULL OR pma_platform.edit_pending(session_id)
-            OR EXISTS(SELECT FROM pma_platform.turns WHERE session_id=f.session_id AND (state<>'completed' OR lease_id IS NOT NULL))
+            OR EXISTS(SELECT FROM pma_platform.turns WHERE session_id=f.session_id
+                AND (state IN ('queued','running','sleeping') OR lease_id IS NOT NULL))
             OR EXISTS(SELECT FROM pi_durable.tasks WHERE session_id=f.session_id AND status<>'terminal')
             OR EXISTS(SELECT FROM pi_durable.submissions WHERE session_id=f.session_id AND status IN ('queued','placed'))
             OR EXISTS(SELECT FROM pi_durable.documents WHERE session_id=f.session_id AND kafka_draft_start IS NOT NULL)

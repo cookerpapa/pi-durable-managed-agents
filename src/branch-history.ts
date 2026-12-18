@@ -126,7 +126,7 @@ export async function forkInTransaction(
         if (!existing.rowCount) throw new HistoryConflict("Fork target already exists");
         return sessionId;
     }
-    if (await db.get("SELECT id FROM pma_platform.turns WHERE session_id=$1 AND state<>'completed'"))
+    if (await db.get("SELECT id FROM pma_platform.turns WHERE session_id=$1 AND state IN ('queued','running','sleeping')"))
         throw new HistoryConflict("Fork requires an idle source Session");
     const { model, thinkingLevel, instructions, workspace } = config;
     await client.query("INSERT INTO pi_durable.sessions(session_id,next_id) VALUES ($1,$2)", [

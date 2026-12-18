@@ -401,6 +401,43 @@ describe.skipIf(!connectionString)("Session scheduler and fencing", () => {
         }
     });
 
+    it("installs the same partial history indexes on clean and upgraded databases only once", async () => {
+        const keys = {
+            conversations_by_owner_conversation: "(session_id, owner_conversation_id, id) WHERE (owner_conversation_id IS NOT NULL)",
+            conversations_by_owner_task: "(session_id, owner_task_id, id) WHERE (owner_task_id IS NOT NULL)",
+            entries_by_conversation: "(session_id, conversation_id, id DESC) WHERE (conversation_id <> 1)",
+            submissions_by_conversation: "(session_id, conversation_id, id) WHERE (conversation_id <> 1)",
+            submissions_by_status: "(session_id, status, id) WHERE (status <> 'done'::text)",
+            document_revisions_by_kind: "(session_id, document_id, seq DESC) WHERE (kind = 'base'::text)",
+        };
+        const indexes = async () => (await pool.query<{ name: keyof typeof keys; oid: number; definition: string }>(`
+            SELECT c.relname AS name, c.oid, pg_get_indexdef(c.oid) AS definition
+            FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+            WHERE c.relnamespace='pi_durable'::regnamespace AND i.indisvalid
+              AND c.relname=ANY($1) ORDER BY c.relname
+        `, [Object.keys(keys)])).rows;
+        const fresh = await indexes();
+        expect(fresh).toHaveLength(6);
+        for (const row of fresh) expect(row.definition).toContain(keys[row.name]);
+
+        await pool.query(`
+            DROP INDEX pi_durable.conversations_by_owner_conversation, pi_durable.conversations_by_owner_task,
+                pi_durable.entries_by_conversation, pi_durable.submissions_by_conversation,
+                pi_durable.submissions_by_status, pi_durable.document_revisions_by_kind;
+            CREATE INDEX conversations_by_owner_conversation ON pi_durable.conversations(session_id,owner_conversation_id,id);
+            CREATE INDEX conversations_by_owner_task ON pi_durable.conversations(session_id,owner_task_id,id);
+            CREATE INDEX entries_by_conversation ON pi_durable.entries(session_id,conversation_id,id DESC);
+            CREATE INDEX submissions_by_conversation ON pi_durable.submissions(session_id,conversation_id,id);
+            CREATE INDEX submissions_by_status ON pi_durable.submissions(session_id,status,id);
+            CREATE INDEX document_revisions_by_kind ON pi_durable.document_revisions(session_id,document_id,kind,seq DESC);
+        `);
+        await migratePostgres(pool);
+        const upgraded = await indexes();
+        expect(upgraded.map(row => row.definition)).toEqual(fresh.map(row => row.definition));
+        await Promise.all([migratePostgres(pool), migratePostgres(pool)]);
+        expect(await indexes()).toEqual(upgraded);
+    });
+
     it("keeps only the active Task index on fresh and upgraded databases without losing history", async () => {
         const indexes = async () => (await pool.query(`
             SELECT c.relname, c.oid, i.indisprimary, i.indisvalid, pg_get_indexdef(c.oid) AS definition

@@ -25,3 +25,34 @@ BEGIN
     RETURN 'requested';
 END
 $$;
+
+CREATE OR REPLACE FUNCTION pma_platform.pause_member() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE running record;
+BEGIN
+    PERFORM pg_notify('pma_stream_revoked', NEW.tenant_id::text || '/' || NEW.user_id::text);
+    PERFORM FROM pma_platform.sessions s JOIN pma_platform.session_fencing f USING(session_id)
+        WHERE tenant_id=NEW.tenant_id AND assigned_user_id=NEW.user_id ORDER BY s.session_id FOR UPDATE OF f;
+    UPDATE pma_platform.sessions SET auto_wake_paused=true
+        WHERE tenant_id=NEW.tenant_id AND assigned_user_id=NEW.user_id;
+    FOR running IN SELECT t.id,t.session_id FROM pma_platform.turns t JOIN pma_platform.sessions s USING(session_id)
+        WHERE s.tenant_id=NEW.tenant_id AND s.assigned_user_id=NEW.user_id AND t.state IN ('queued','running','sleeping')
+    LOOP
+        PERFORM pma_platform.request_turn_stop(running.session_id,running.id);
+    END LOOP;
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION pma_platform.guard_assignment() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP='UPDATE' AND (NEW.tenant_id,NEW.assigned_user_id) IS DISTINCT FROM (OLD.tenant_id,OLD.assigned_user_id) THEN
+        RAISE EXCEPTION 'Session assignment cannot be changed by configuration';
+    END IF;
+    IF NEW.tenant_id IS NOT NULL THEN
+        IF NOT pma_platform.available(NEW) THEN RAISE EXCEPTION 'Unavailable workspace' USING ERRCODE='PMA07'; END IF;
+        IF TG_OP='UPDATE' AND (NEW.workspace_id,NEW.cwd) IS DISTINCT FROM
+            (OLD.workspace_id,OLD.cwd) AND EXISTS (
+            SELECT FROM pma_platform.turns WHERE session_id=NEW.session_id AND state IN ('queued','running','sleeping')
+        ) THEN RAISE EXCEPTION 'Workspace changes require an idle Session' USING ERRCODE='PMA08'; END IF;
+    END IF;
+    RETURN NEW;
+END $$;

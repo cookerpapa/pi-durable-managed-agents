@@ -979,6 +979,37 @@ describe.skipIf(!process.env.PMA_TEST_DATABASE_URL)("independently scheduled age
     const change = async (id: string, kind: "delete" | "clear") =>
         changeHistory(pool, id, { kind, version: await version(id), requestId: randomUUID() });
 
+    it("protects active history and checks outstanding leases independently during edits and GC", async () => {
+        const { create, open } = setup(false);
+        const id = randomUUID();
+        await create(id, "input");
+        const a = await open(id);
+        a.faux.setResponses([msg("answer")]);
+        await a.start();
+        const answer = (await a.root.entries({}, 1, undefined, ctx)).items[0].id;
+        await a.harness.close(ctx);
+        await pool.query(`
+            INSERT INTO pma_platform.history_edits(request_id,root_session_id,session_id,epoch,next_seq,finished_at,gc_sources)
+            VALUES(gen_random_uuid(),$1,$1,1,1,now()-interval '8 days',ARRAY[$1]::uuid[])
+        `, [id]);
+        const protectedHistory = async () => {
+            await expect(change(id, "clear")).rejects.toThrow("idle");
+            expect((await collectHistory(pool)).processed).toBe(false);
+        };
+        for (const state of ["queued", "running", "sleeping"]) {
+            const turn = randomUUID();
+            await pool.query("INSERT INTO pma_platform.turns(id,session_id,state) VALUES($1,$2,$3)", [turn,id,state]);
+            await expect(forkSession(pool, id, answer, randomUUID(), config)).rejects.toThrow("idle");
+            await protectedHistory();
+            await pool.query("DELETE FROM pma_platform.turns WHERE id=$1", [turn]);
+        }
+        await pool.query("UPDATE pma_platform.turns SET lease_id=gen_random_uuid(),lease_until=now() WHERE session_id=$1", [id]);
+        await protectedHistory();
+        await pool.query("UPDATE pma_platform.turns SET lease_id=NULL,lease_until=NULL WHERE session_id=$1", [id]);
+        expect((await collectHistory(pool)).processed).toBe(true);
+        expect((await change(id, "clear")).state).toBe("completed");
+    });
+
     it.each([false, true])("prunes, clears and retires an independent history (Kafka %s)", async (kafka) => {
         const { create, open, writer, flush } = setup(kafka);
         const id = randomUUID(),

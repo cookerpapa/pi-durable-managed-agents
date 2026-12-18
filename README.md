@@ -476,6 +476,8 @@ For each projected partition the first retained offset is the lesser of its PG n
 
 ### Matched upgrade
 
+The [history indexes](docs/performance/history-indexes.md) cover non-root Entries and Submissions, unfinished and unanswered receipts, Conversation owners and document bases. Drain writers and let the Projector catch up before upgrading. Run `migratePostgres(pool)` once before reopening traffic. Allow time for six index builds and exclusive table locks on existing databases. The transaction preserves records, primary keys and partition positions. No Turn or draft index changes are required.
+
 The [Task index migration](docs/performance/task-index-audit.md) keeps the primary key on `(session_id, id)` and builds `tasks_active` on `(session_id, status, id)` for rows where `status <> 'terminal'`. It drops the five former full secondary indexes in the same transaction. Drain writers and allow a maintenance window for the index build and table locks on large installations. Run `migratePostgres(pool)` before reopening traffic. No Task records, fields, lease state or partition offsets need conversion. All Storage filters remain available. Scanning a long history for a rare kind, non-root Conversation or true flag can take longer.
 
 For the agent tree cutover, drain the same work described below. Migration replaces the family name key with sibling uniqueness and keeps a root index. No paths are stored in the membership table. Existing names containing slash, control characters or dot segments require resolution before upgrading. A rollback to family-wide uniqueness requires reconciling duplicate names across branches first.

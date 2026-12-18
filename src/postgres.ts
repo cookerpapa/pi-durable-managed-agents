@@ -80,7 +80,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         await client.query("SELECT pg_advisory_xact_lock(795281, 1)");
         const { rows: [schema] } = await client.query<{
             mcp: boolean; schedules: boolean; tree: boolean; agentCommands: boolean; claim_turns: boolean; dispatch: boolean; legacy_dispatch: boolean; sandboxes: boolean; base: boolean; history: boolean; tenants: boolean; legacy_sandbox_type: boolean; session_settings: boolean; parking: boolean; continuation: boolean; operations: boolean; commandState: boolean; routes: boolean; turn_model: boolean; queue_index: boolean; projection: boolean; initial_epoch: boolean; turn_recovery: boolean; session_turns: boolean; turn_leases: boolean;
-            task_index: boolean; session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
+            history_indexes: boolean; task_index: boolean; session_events: boolean; sleeping: boolean; turn_task_settlement: boolean; single_reservation: boolean; legacy_projection_state: boolean; legacy_handoff_offset: boolean; legacy_input: boolean; legacy_fence_position: boolean; document_delta: boolean; native_projection: boolean; kafka_drafts: boolean;
         }>(`
             SELECT to_regclass('pma_platform.schedules') IS NOT NULL AS schedules,
                 to_regprocedure('pma_platform.agent_path(uuid)') IS NOT NULL AS tree,
@@ -107,6 +107,11 @@ export async function migratePostgres(pool: Pool): Promise<void> {
                        AND attname='model_snapshot' AND NOT attisdropped) AS turn_model,
                 to_regclass('pma_platform.platform_turns_queued') IS NOT NULL
                     AND to_regclass('pma_platform.platform_turns_claimable') IS NULL AS queue_index,
+                (SELECT count(*)=6 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+                 WHERE c.relnamespace=to_regnamespace('pi_durable') AND i.indisvalid AND i.indpred IS NOT NULL
+                   AND c.relname IN ('conversations_by_owner_conversation','conversations_by_owner_task',
+                                     'entries_by_conversation','submissions_by_conversation',
+                                     'submissions_by_status','document_revisions_by_kind')) AS history_indexes,
                 to_regclass('pi_durable.tasks_active') IS NOT NULL
                     AND to_regclass('pi_durable.tasks_by_status') IS NULL
                     AND to_regclass('pi_durable.tasks_by_conversation') IS NULL
@@ -175,6 +180,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
         if (!schema.turn_leases) await client.query(await readFile(new URL("./turn-leases.sql", import.meta.url), "utf8"));
         if (!schema.parking) await client.query(await readFile(new URL("./turn-parking.sql", import.meta.url), "utf8"));
         const install = async (name: string) => client.query(await readFile(new URL("./" + name + ".sql", import.meta.url), "utf8"));
+        if (!schema.history_indexes) await install("history-indexes");
         if (!schema.session_settings) {
             await install("session-identity");
         }
@@ -187,7 +193,7 @@ export async function migratePostgres(pool: Pool): Promise<void> {
             (!schema.commandState || !schema.agentCommands || !schema.tree || (schema.sandboxes && !schema.dispatch) || schema.legacy_dispatch)) await client.query(`
             LOCK TABLE pma_platform.turns IN SHARE ROW EXCLUSIVE MODE;
             DO $$ BEGIN
-                IF EXISTS (SELECT FROM pma_platform.turns WHERE state<>'completed' OR lease_id IS NOT NULL)
+                IF EXISTS (SELECT FROM pma_platform.turns WHERE state IN ('queued','running','sleeping') OR lease_id IS NOT NULL)
                     OR EXISTS (SELECT FROM pma_platform.session_fencing WHERE epoch_reserved)
                     OR EXISTS (SELECT FROM pma_platform.history_edits WHERE finished_at IS NULL)
                     OR EXISTS (SELECT FROM pma_platform.tool_operations)

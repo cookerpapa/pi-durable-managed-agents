@@ -36,21 +36,6 @@ CREATE CONSTRAINT TRIGGER recheck_park AFTER INSERT OR UPDATE OF state,stop_requ
 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
 EXECUTE FUNCTION pma_platform.check_parked_turn();
 
-CREATE OR REPLACE FUNCTION pma_platform.pause_member() RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE running record;
-BEGIN
-    PERFORM pg_notify('pma_stream_revoked', NEW.tenant_id::text || '/' || NEW.user_id::text);
-    PERFORM FROM pma_platform.sessions s JOIN pma_platform.session_fencing f USING(session_id)
-        WHERE tenant_id=NEW.tenant_id AND assigned_user_id=NEW.user_id ORDER BY s.session_id FOR UPDATE OF f;
-    UPDATE pma_platform.sessions SET auto_wake_paused=true
-        WHERE tenant_id=NEW.tenant_id AND assigned_user_id=NEW.user_id;
-    FOR running IN SELECT t.id,t.session_id FROM pma_platform.turns t JOIN pma_platform.sessions s USING(session_id)
-        WHERE s.tenant_id=NEW.tenant_id AND s.assigned_user_id=NEW.user_id AND t.state<>'completed'
-    LOOP
-        PERFORM pma_platform.request_turn_stop(running.session_id,running.id);
-    END LOOP;
-    RETURN NULL;
-END $$;
 CREATE OR REPLACE TRIGGER pause_member AFTER UPDATE OF disabled_at ON pma_platform.tenant_members
     FOR EACH ROW WHEN (OLD.disabled_at IS NULL AND NEW.disabled_at IS NOT NULL)
     EXECUTE FUNCTION pma_platform.pause_member();
