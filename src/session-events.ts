@@ -23,6 +23,7 @@ type Viewer = {
     dirty: boolean;
     previous?: string;
     transcript: boolean;
+    watchMail?: boolean;
 };
 
 const stateQuery = `
@@ -52,6 +53,7 @@ function write(viewer: Viewer, frame: string) {
 }
 
 function state(viewer: Viewer, { sessionId, state, paused, stopRequested, agent, workspace, control }: State) {
+    viewer.watchMail = viewer.transcript && state !== "idle";
     const data = JSON.stringify({
         sessionId,
         state,
@@ -86,11 +88,24 @@ export class SessionEvents {
     private listener?: { client: Client; ready: Promise<unknown> };
     private refreshing = false;
     private closed = false;
+    private repairing?: Promise<void>;
     private readonly heartbeat = setInterval(() => {
-        for (const group of this.viewers.values())
+        const viewed: [string, string][] = [];
+        for (const [id, group] of this.viewers) {
+            let sender: string | undefined;
             for (const viewer of group) {
-                if (!viewer.initial) write(viewer, ": keep-alive\n\n");
+                if (viewer.initial) continue;
+                write(viewer, ": keep-alive\n\n");
+                if (viewer.watchMail && !viewer.res.destroyed && !viewer.res.writableEnded)
+                    sender = viewer.access.userId;
             }
+            if (sender) viewed.push([id, sender]);
+        }
+        if (viewed.length && !this.repairing) {
+            this.repairing = this.live.reconcileMail(viewed)
+                .catch(() => { /* Retry on the next heartbeat without disrupting streaming. */ })
+                .finally(() => { this.repairing = undefined; });
+        }
     }, 15_000).unref();
 
     constructor(pool: Pool, access?: LiveAccess) {
@@ -145,6 +160,7 @@ export class SessionEvents {
             const { sessionId, messageId, entryId } = receipt;
             const group = this.viewers.get(sessionId);
             if (group) for (const viewer of group) read(viewer, { sessionId, messageId, entryId });
+            this.live.placed(sessionId, messageId);
         });
         const ready = client
             .connect()
@@ -322,5 +338,6 @@ export class SessionEvents {
         const listener = this.listener;
         this.listener = undefined;
         await listener?.client.end();
+        await this.repairing;
     }
 }

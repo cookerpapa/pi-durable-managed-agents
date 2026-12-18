@@ -83,3 +83,59 @@ it("sends the leading wake promptly, merges subsequent targets and stays idle af
         await wake.close();
     }
 });
+
+it("separates the 10 ms web hint from 25 ms owner hints on one connection", async () => {
+    const query = vi.spyOn(Pool.prototype, "query").mockResolvedValue(undefined as never);
+    const wake = new SessionWakeNotifier({});
+    const a = randomUUID(), b = randomUUID();
+    try {
+        wake.markUserMail(a);
+        expect(query).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(query).toHaveBeenCalledTimes(2);
+        expect(query.mock.calls[0][1]).toEqual(["pma_turn_ready", JSON.stringify([[a, 1]])]);
+        expect(query.mock.calls[1][1]).toEqual([[a]]);
+        expect(query.mock.contexts[1]).toBe(query.mock.contexts[0]);
+        wake.markUserMail(b);
+        wake.markUserMail(a);
+        wake.markUserMail(b);
+        await vi.advanceTimersByTimeAsync(8);
+        expect(query).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(query.mock.calls[2][1]).toEqual([[b, a]]);
+        await vi.advanceTimersByTimeAsync(15);
+        expect(query.mock.calls[3][1]).toEqual(["pma_turn_ready", JSON.stringify([[b, 1], [a, 1]])]);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(query).toHaveBeenCalledTimes(4);
+        wake.markUserMail(a);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(query).toHaveBeenCalledTimes(6);
+    } finally {
+        await wake.close();
+    }
+});
+
+it("preserves web destinations on Worker overflow and drains new mail behind a failed publish", async () => {
+    const query = vi.spyOn(Pool.prototype, "query").mockResolvedValue(undefined as never);
+    const errors: unknown[] = [];
+    const wake = new SessionWakeNotifier({}, e => errors.push(e));
+    const ids = Array.from({ length: 384 }, () => randomUUID());
+    let fail!: (e: Error) => void;
+    const blocked = new Promise<never>((_, reject) => { fail = reject; });
+    query.mockResolvedValueOnce(undefined as never).mockReturnValueOnce(blocked as never);
+    for (const id of ids) wake.markUserMail(id);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(query.mock.calls[0][1]).toEqual(["pma_turn_ready", "mail-refresh"]);
+    expect(query.mock.calls[1][1]).toEqual([ids]);
+    wake.markUserMail(ids[0]);
+    const close = wake.close();
+    const failure = Error("offline");
+    fail(failure);
+    await close;
+    expect(errors).toEqual([failure]);
+    expect(query.mock.calls.slice(2).map(c => c[1])).toContainEqual([[ids[0]]]);
+    expect(query).toHaveBeenCalledTimes(4);
+    wake.markUserMail(ids[0]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(query).toHaveBeenCalledTimes(4);
+});

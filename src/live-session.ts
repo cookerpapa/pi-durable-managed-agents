@@ -4,6 +4,7 @@ import { historyWindow, transcriptPage, type Reader } from "./transcript.ts";
 import type { Preview } from "./worker-preview.ts";
 
 export type LiveAccess = { schedulerUrl: string; secret: string };
+type Pending = { messageId: string; mode: string; editable: boolean };
 type Send = (frame: string) => void;
 type Links = { url: string; routes: LiveConnections<string | null>; workers: LiveConnections<Preview> };
 
@@ -30,6 +31,7 @@ class SessionFeed {
     private seq = -1;
     private reading = false;
     private dirty = false;
+    private pending: Pending[] = [];
 
     constructor(pool: Pool, actor: Reader, id: string, links: Links | undefined, failed: () => void) {
         this.pool = pool;
@@ -126,6 +128,22 @@ class SessionFeed {
         if (!this.joining) this.refresh();
     }
 
+    placed(messageId: string) {
+        if (this.tail.some(({ item }) => item.type === "input" && item.messageId === messageId)) {
+            this.pending = this.pending.filter(m => m.messageId !== messageId);
+        } else {
+            // A placement receipt carries no text. It can precede both the hint and the preview.
+            this.refresh();
+        }
+    }
+
+    reconcile(rows: Pending[]) {
+        if (rows.length !== this.pending.length || rows.some((row, i) => {
+            const shown = this.pending[i];
+            return row.messageId !== shown.messageId || row.mode !== shown.mode || row.editable !== shown.editable;
+        })) this.refresh();
+    }
+
     private async load() {
         do {
             this.dirty = false;
@@ -141,6 +159,8 @@ class SessionFeed {
                 this.seq = snapshot.lastAnswer;
             }
             const { page, nextSeq } = snapshot;
+            // Compare against the PG snapshot before hiding entries also visible in the Worker preview.
+            this.pending = page.pending.map(({ messageId, mode, editable }) => ({ messageId, mode, editable }));
             const preview = this.tail.filter((e) => e.seq >= nextSeq).map((e) => e.item);
             const shown = new Set(preview.flatMap((e) => (e.type === "input" && e.messageId ? [e.messageId] : [])));
             this.emit(
@@ -203,6 +223,35 @@ export class LiveSessions {
     changed(sessionId: string) {
         this.feeds.get(sessionId)?.refresh();
     }
+
+    placed(sessionId: string, messageId: string) {
+        this.feeds.get(sessionId)?.placed(messageId);
+    }
+
+    async reconcileMail(viewed: [string, string][]) {
+        for (let i = 0; i < viewed.length; i += 256) {
+            const batch = viewed.slice(i, i + 256).filter(([id]) => this.feeds.has(id));
+            if (!batch.length) continue;
+            const feeds = new Map(batch.map(([id]) => [id, this.feeds.get(id)!]));
+            const { rows } = await this.pool.query<Pending & { session_id: string }>(`
+                SELECT m.session_id, m.id AS "messageId", m.mode, m.state='pending' AS editable
+                FROM unnest($1::uuid[], $2::text[]) AS v(id, sender)
+                JOIN pma_platform.user_or_agent_messages m ON m.session_id=v.id AND m.sender_id=v.sender
+                WHERE m.source='user' AND m.state IN ('pending','sending') AND m.content IS NOT NULL
+                ORDER BY m.session_id, m.position
+            `, [batch.map(([id]) => id), batch.map(([, user]) => user)]);
+            const bySession = new Map<string, Pending[]>();
+            for (const row of rows) {
+                const pending = bySession.get(row.session_id) ?? [];
+                pending.push(row);
+                bySession.set(row.session_id, pending);
+            }
+            for (const [id, feed] of feeds) {
+                if (this.feeds.get(id) === feed) feed.reconcile(bySession.get(id) ?? []);
+            }
+        }
+    }
+
     close() {
         for (const feed of this.feeds.values()) feed.close();
         this.feeds.clear();

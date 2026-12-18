@@ -1,3 +1,5 @@
+import { LiveSessions } from "../src/live-session.ts";
+import { SessionWakeNotifier } from "../src/session-wake-notifier.ts";
 import { executeNextCommand } from "../src/platform-executor.ts";
 import { commandHash, ToolExecutor } from "../src/tool-executor.ts";
 import { defineExtension, defineTool, ROOT_CONVERSATION_ID, type EntryId, type Seq, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
@@ -131,6 +133,102 @@ describe.skipIf(!base)("account and tenant boundaries", () => {
             close: () => reader.cancel(),
         };
     }
+
+    it("sends web hints only for new mail on an existing Turn and survives a missing hint on another API", async () => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        const hints = vi.spyOn(SessionWakeNotifier.prototype, "markUserMail");
+        const repairs = vi.spyOn(LiveSessions.prototype, "reconcileMail");
+        const refreshes = vi.spyOn(LiveSessions.prototype, "changed");
+        const peerPool = new Pool({ connectionString: databaseUrl });
+        const peer = createAccountServer({ ...settings(), pool: peerPool });
+        try {
+            await listen();
+            peer.server.listen(0, "127.0.0.1");
+            await once(peer.server, "listening");
+            const a = await account("other_replica");
+            const root = "tenants/" + a.tenant + "/sessions";
+            const first = letter("opening");
+            const id = first.sessionId;
+            const second = letter("state only");
+            await call(root, a.cookie, first);
+            await call(root, a.cookie, second);
+            expect(hints).not.toHaveBeenCalled();
+            const path = root + "/" + id;
+            const send = (body: object) => fetch(
+                "http://127.0.0.1:" + (peer.server.address() as AddressInfo).port + "/v1/" + path + "/messages",
+                { method: "POST", headers: { "content-type": "application/json", origin, cookie: a.cookie }, body: JSON.stringify(body) },
+            );
+            const stateOnly = await stream(root + "/" + second.sessionId + "/events", a.cookie);
+            const view = await stream(path + "/events?live=1", a.cookie);
+            expect((await view.next())?.data.state).toBe("queued");
+            expect((await view.next())?.data.pending).toHaveLength(1);
+            const injected = { ...letter("steer now"), mode: "steer" };
+            const receipt = await (await send(injected)).json();
+            expect((await view.next())?.data.pending).toMatchObject([{}, { messageId: receipt.messageId, mode: "steer" }]);
+            expect(await (await send(injected)).json()).toEqual(receipt);
+            expect((await send({ ...injected, content: "changed" })).status).toBe(409);
+            expect(hints).toHaveBeenCalledExactlyOnceWith(id);
+
+            // Simulate losing both post-commit hints. The second API still has the original SSE connection.
+            hints.mockImplementationOnce(() => {});
+            refreshes.mockClear();
+            const saved = await (await send(letter("still waiting"))).json();
+            await peer.close();
+            const snapshot = (await (await call(path + "/messages", a.cookie)).json()).pending;
+            expect(snapshot).toHaveLength(3);
+            expect(snapshot.at(-1)).toMatchObject({ messageId: saved.messageId, text: "still waiting" });
+            expect(refreshes).not.toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(15_000);
+            expect(repairs).toHaveBeenCalledExactlyOnceWith([[id, a.userId]]);
+            expect((await view.next())?.data.pending).toEqual(snapshot);
+            const reads = vi.spyOn(PlatformMailbox.prototype, "pendingUser");
+            await vi.advanceTimersByTimeAsync(15_000);
+            await repairs.mock.results.at(-1)!.value;
+            expect(reads).not.toHaveBeenCalled();
+            await view.close();
+            await stateOnly.close();
+        } finally {
+            await peer.close();
+            await peerPool.end();
+            await service.close();
+            vi.restoreAllMocks();
+            vi.useRealTimers();
+        }
+    }, 12_000);
+
+    it("recovers a user entry placed before the first mailbox check, without a preview or refresh hint", async () => {
+        await listen();
+        const a = await account("quick_adoption");
+        const root = "tenants/" + a.tenant + "/sessions";
+        const { sessionId } = await (await call(root, a.cookie, letter("start"))).json();
+        const path = root + "/" + sessionId;
+        await new SessionLeases(pool, 30_000).claimNext();
+        const viewer = await stream(path + "/events?live=1", a.cookie);
+        const hints = vi.spyOn(SessionWakeNotifier.prototype, "markUserMail").mockImplementation(() => {});
+        try {
+            expect((await viewer.next())?.data.state).toBe("running");
+            expect((await viewer.next())?.data.pending).toHaveLength(1);
+            const { messageId } = await (await call(path + "/messages", a.cookie, letter("adopted"))).json();
+            const entry = { id: 7, kind: "pma.mail", conversationId: 1, data: { messageId, source: "user", senderId: a.userId },
+                model: [{ role: "user", content: "adopted" }] };
+            await pool.query(`
+                WITH entry AS (
+                    INSERT INTO pi_durable.entries(session_id,id,conversation_id,commit_seq,record)
+                    VALUES ($1,7,1,1,$2)
+                )
+                INSERT INTO pi_durable.submissions(session_id,id,conversation_id,request_id,status,record)
+                VALUES ($1,8,1,$3,'placed','{"entry":7}')
+            `, [sessionId, JSON.stringify(entry), JSON.stringify("platform-mail:" + messageId)]);
+            expect(await viewer.next()).toEqual({ event: "mail.read", data: { sessionId, messageId, entryId: 7 } });
+            const snapshot = await viewer.next();
+            expect(snapshot?.event).toBe("session.snapshot");
+            expect(snapshot?.data.entries).toMatchObject([{ type: "input", messageId, text: "adopted" }]);
+            expect(snapshot?.data.pending).toHaveLength(1);
+        } finally {
+            hints.mockRestore();
+            await viewer.close();
+        }
+    }, 10_000);
 
     it("shares a listener and reconciles only the viewer's own missed read receipts", async () => {
         await listen();

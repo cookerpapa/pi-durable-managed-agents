@@ -45,4 +45,17 @@ We isolated the [active mail transaction](../../src/tenant-control.ts) with 1,20
 
 Both measurements start at submission. Listener timing excludes SSE and rendering. With one sender and 25 ms spacing the three mail p95s were 4.42, 4.37 and 4.29 ms respectively. The batched listener p95 rose to 14.09 ms. This isolated control does not prove the mixed-load timeouts would disappear.
 
-Keep the present delivery contract until missed hints can be repaired. A process can die between committing mail and sending the hint. The [SSE heartbeat](../../src/session-events.ts) sends keep-alives. A useful next trial is to send the first hint immediately, coalesce bursts, and verify that a second connected client converges after losing a hint. Keep scheduling, authorization and revocation out of this optimization.
+## First hint and burst coalescing
+
+Follow-up measurement on the implementation of [the post-commit notifier](../../src/session-wake-notifier.ts), compared with 0086c2e. Each arm sent 1,200 distinct letters to already claimed Sessions at concurrency ten. We ran the two arms in both orders and verified each committed letter and matching PG listener payload. This control exercised the actual notifier, including the independent Worker wakes on its single connection.
+
+| Variant | Submission p95, ms | Listener p95, ms | Web hint SQL per 1,200 letters |
+|---|---:|---:|---:|
+| Previous inline notification | 25.04–26.01 | 25.05–26.05 | 1,200 inline calls |
+| First hint promptly, then coalesce for 10 ms | 5.91–5.92 | 13.89–14.27 | 50 statements |
+
+Each Session ID remained a separate PG notification. A single sender with 25 ms spacing had submission p95 of 4.49 ms before and 4.46 ms after. Listener p95 was 4.53 and 5.97 ms respectively. This isolates submission and listener performance. It does not measure browser rendering or the end-to-end overload cases above.
+
+A second test connected two SSE viewers through independent API processes. The sender was killed just after the database commit and before queuing either hint. The other connection received the pending letter on its original SSE stream after 14.1 seconds. Retrying with the same request key returned the existing letter. The [heartbeat repair](../../src/session-events.ts) also handles an active Session without an assigned Worker.
+
+With 240,000 historical mailbox rows and 7,120 pending letters, a warm metadata pass over 1,200 Sessions used five queries and read 4,234 pending rows. Across 40 measured passes, the median was 9.05 ms and p95 was 10.07 ms. The plan used the existing partial index on pending and sending mail. This measurement covered fetching and grouping metadata. It excluded transcript reads and SSE delivery.

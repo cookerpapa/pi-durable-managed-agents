@@ -146,8 +146,7 @@ async function send(
         rows: [receipt],
     } = await db.query<{ id: string; opened: boolean }>(
         `
-        SELECT (a.mail).id,a.opened,
-               CASE WHEN NOT a.opened AND (a.mail).id=$6 THEN pg_notify('pma_session_changed',$1::uuid::text) END
+        SELECT (a.mail).id,a.opened
         FROM pma_platform.accept_mail($1,'user',$2,$3,$4,$5,$6) a
     `,
         [sessionId, userId, key, mode, JSON.stringify(content), proposed],
@@ -467,8 +466,10 @@ export class TenantControl {
         if (parts[2] === "mail" && body.action === "mode" && response.status === "updated")
             this.wake?.markDirty({ sessionId: parts[1] });
         if (response.notify !== undefined) {
-            if (response.notify)
-                this.wake?.markDirty(response.opened ? undefined : { sessionId: response.sessionId });
+            if (response.notify) {
+                if (response.opened) this.wake?.markDirty();
+                else this.wake?.markUserMail(response.sessionId);
+            }
             return { sessionId: response.sessionId, messageId: response.messageId };
         }
         return response;
